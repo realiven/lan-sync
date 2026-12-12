@@ -1,0 +1,56 @@
+[package]
+name = "lansync"
+version = "1.0.0"
+edition = "2021"
+description = "LanSync 局域网文件夹同步"
+build = "build.rs"
+
+[[bin]]
+name = "lan-sync"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tiny_http = "0.12"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+blake2 = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+socket2 = { version = "0.5", features = ["all"] }
+ureq = { version = "2", default-features = false, features = ["native-tls", "gzip", "json"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+getrandom = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+# 单个畸形协议帧/请求的 panic 不应杀死整个同步进程。
+panic = "unwind"
+strip = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Services",
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+] }
+# 内嵌 WebView2 窗口。锁 0.37/0.26：这一代依赖 windows 0.52 体系，
+# 导入库预生成，本机 GNU 工具链（x86_64-pc-windows-gnu）可直接编过。
+wry = "0.37"
+tao = "0.26"

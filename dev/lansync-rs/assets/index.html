@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LanSync · 局域网文件夹同步</title>
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <img src="/static/logo.svg" alt="" />
+        </div>
+        <div class="brand-text">
+          <h1>LanSync</h1>
+          <div class="device-line"><span id="deviceName">…</span><span class="sep">·</span><span id="deviceMeta" class="muted">正在连接</span><span id="connPill" class="pill pill-wait">连接中</span></div>
+        </div>
+      </div>
+
+      <div class="global">
+        <div class="global-head">
+          <span id="globalLabel">正在加载…</span>
+          <span id="globalPct" class="mono">—</span>
+        </div>
+        <div class="bar bar-lg" role="progressbar" aria-label="总进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="globalBar" class="bar-fill"></div></div>
+        <div class="global-meta">
+          <span id="globalBytes" class="mono">—</span>
+          <span id="globalSpeed" class="mono">—</span>
+          <span id="globalEta" class="mono">—</span>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="btnCheckUpdate" class="btn" title="手动检查是否有新版本">检测更新</button>
+        <button id="btnUpdate" class="btn btn-update hidden">有新版本</button>
+        <button id="btnSync" class="btn btn-primary" title="立即扫描并同步所有文件夹">立即同步</button>
+        <button id="btnSettings" class="btn" title="设置">设置</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <aside class="sidebar">
+        <section class="panel">
+          <div class="section-head">
+            <h2>共享文件夹</h2>
+            <button id="btnAddFolder" class="btn btn-sm">＋ 添加</button>
+          </div>
+          <div id="folders" class="folder-list"></div>
+        </section>
+
+        <section class="panel">
+          <div class="section-head">
+            <h2>局域网设备</h2>
+            <span id="peerCount" class="muted small"></span>
+          </div>
+          <div id="topology" class="topology"></div>
+          <div id="peers" class="peer-list"></div>
+          <form id="peerForm" class="inline-form">
+            <input id="peerInput" aria-label="手动添加对端，格式 地址:端口" placeholder="192.168.1.8:8788" autocomplete="off" spellcheck="false" />
+            <button class="btn btn-sm" type="submit">手动添加</button>
+          </form>
+        </section>
+      </aside>
+
+      <section class="content">
+        <div class="toolbar">
+          <div class="quick-filters">
+            <button class="chip active" data-quick="all">全部</button>
+            <button class="chip" data-quick="conflict">冲突</button>
+            <button class="chip" data-quick="failed">失败</button>
+            <button class="chip" data-quick="active">进行中</button>
+          </div>
+          <input id="filterInput" class="filter" aria-label="筛选传输条目" placeholder="筛选路径…" autocomplete="off" spellcheck="false" />
+          <label class="check"><input type="checkbox" id="onlyActive" /> 只看活跃</label>
+          <span id="itemSummary" class="muted small"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="items">
+            <thead>
+              <tr>
+                <th class="col-dir" data-sort="direction">方向</th>
+                <th class="col-folder" data-sort="folder_name">文件夹</th>
+                <th data-sort="relpath">路径</th>
+                <th class="num col-size" data-sort="size">大小</th>
+                <th class="col-progress" data-sort="percent">进度</th>
+                <th class="num col-speed" data-sort="speed">速度</th>
+                <th class="col-status" data-sort="status">状态</th>
+              </tr>
+            </thead>
+            <tbody id="itemsBody"></tbody>
+          </table>
+          <div id="emptyState" class="empty">
+            <div class="empty-icon">⇅</div>
+            <div class="empty-title">暂无传输任务</div>
+            <div class="empty-hint">点左上角「＋ 添加」选择要同步的文件夹；其他电脑添加<b>同名</b>文件夹后会自动同步。</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="logbar">
+      <div class="log-head">
+        <span>活动日志</span>
+        <input id="logFilter" class="log-filter" aria-label="筛选日志" placeholder="筛选日志…" autocomplete="off" spellcheck="false" />
+        <button id="btnLogFull" class="link">全屏</button>
+        <button id="btnExportLog" class="link">导出</button>
+        <button id="btnClearLog" class="link">清空</button>
+      </div>
+      <div id="logs" class="logs"></div>
+    </footer>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="toastRoot" class="toast-root"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

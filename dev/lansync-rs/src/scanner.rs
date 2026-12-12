@@ -1,0 +1,501 @@
+//! 目录扫描：清单、哈希缓存、缺失检测。
+//!
+//! 扫描在后台线程执行；哈希并行但受 workers 限制，防止机械盘被随机寻道拖垮。
+//! 命中忽略/超限/符号链接/读不到/仍在变化的路径绝不进入“缺失”判定。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Instant, UNIX_EPOCH};
+
+use anyhow::{anyhow, Result};
+use serde::Serialize;
+
+use crate::config::FolderConfig;
+use crate::hashing::{hash_file, new_hasher, HashError, CHUNK};
+use crate::ignore::IgnoreMatcher;
+use crate::store::{FileRecord, Store};
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct FileEntry {
+    pub relpath: String,
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub hash: String,
+}
+
+#[derive(Debug)]
+pub struct ScanResult {
+    pub folder_id: String,
+    pub manifest: BTreeMap<String, FileEntry>,
+    pub missing: Vec<String>,
+    pub errors: Vec<(String, String)>,
+    pub files: usize,
+    pub total_bytes: i64,
+    pub hashed: usize,
+    pub skipped_large: usize,
+    pub duration: f64,
+    pub digest: String,
+    /// 本轮未进入 manifest、但也不能当作“已删除”的路径。
+    pub excluded: HashSet<String>,
+    pub unreadable: HashSet<String>,
+    pub skipped_symlinks: usize,
+}
+
+#[derive(Clone)]
+struct Candidate {
+    relpath: String,
+    size: i64,
+    mtime_ns: i64,
+    cached: Option<String>,
+}
+
+struct WalkState {
+    candidates: Vec<Candidate>,
+    errors: Vec<(String, String)>,
+    excluded: HashSet<String>,
+    unreadable: HashSet<String>,
+    skipped_large: usize,
+    skipped_symlinks: usize,
+}
+
+pub fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+pub fn scan_folder(
+    store: &Store,
+    folder: &FolderConfig,
+    matcher: &IgnoreMatcher,
+    cancel: &AtomicBool,
+    max_workers: usize,
+    on_progress: Option<&(dyn Fn(usize, usize) + Sync)>,
+) -> Result<ScanResult> {
+    let started = Instant::now();
+    let root = PathBuf::from(&folder.path);
+    if !root.is_dir() {
+        return Err(anyhow!("共享文件夹不可用: {}", root.display()));
+    }
+    let cached_rows = store.list_files(&folder.id)?;
+
+    let mut state = WalkState {
+        candidates: Vec::new(),
+        errors: Vec::new(),
+        excluded: HashSet::new(),
+        unreadable: HashSet::new(),
+        skipped_large: 0,
+        skipped_symlinks: 0,
+    };
+    walk(
+        &root,
+        "",
+        matcher,
+        cancel,
+        &cached_rows,
+        &mut state,
+    )?;
+
+    let mut manifest: BTreeMap<String, FileEntry> = BTreeMap::new();
+    let mut pending: Vec<Candidate> = Vec::new();
+    for candidate in state.candidates {
+        if let Some(hash) = candidate.cached.clone() {
+            manifest.insert(
+                candidate.relpath.clone(),
+                FileEntry {
+                    relpath: candidate.relpath,
+                    size: candidate.size,
+                    mtime_ns: candidate.mtime_ns,
+                    hash,
+                },
+            );
+        } else {
+            pending.push(candidate);
+        }
+    }
+
+    let total = pending.len();
+    let mut hashed = 0usize;
+    if total > 0 {
+        let next = AtomicUsize::new(0);
+        let results: Mutex<Vec<(String, Option<String>, Option<String>)>> = Mutex::new(Vec::new());
+        let workers = max_workers.clamp(1, 8).min(total);
+        let pending_ref = &pending;
+        let results_ref = &results;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    if index >= pending_ref.len() {
+                        break;
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let candidate = &pending_ref[index];
+                    let path = root.join(&candidate.relpath);
+                    let outcome = match hash_file(&path, CHUNK, cancel) {
+                        Ok(digest) => match std::fs::metadata(&path) {
+                            Ok(meta)
+                                if meta.len() as i64 == candidate.size
+                                    && mtime_ns(&meta) == candidate.mtime_ns =>
+                            {
+                                (candidate.relpath.clone(), Some(digest), None)
+                            }
+                            Ok(_) => (
+                                candidate.relpath.clone(),
+                                None,
+                                Some("文件仍在变化，等待下一轮".to_string()),
+                            ),
+                            Err(err) => (candidate.relpath.clone(), None, Some(err.to_string())),
+                        },
+                        Err(HashError::Cancelled) => (candidate.relpath.clone(), None, None),
+                        Err(HashError::Io(err)) => {
+                            (candidate.relpath.clone(), None, Some(err.to_string()))
+                        }
+                    };
+                    results_ref.lock().unwrap().push(outcome);
+                });
+            }
+        });
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("扫描已取消"));
+        }
+        for (relpath, digest, error) in results.lock().unwrap().drain(..) {
+            if let Some(digest) = digest {
+                if let Some(candidate) = pending.iter().find(|c| c.relpath == relpath) {
+                    manifest.insert(
+                        relpath.clone(),
+                        FileEntry {
+                            relpath,
+                            size: candidate.size,
+                            mtime_ns: candidate.mtime_ns,
+                            hash: digest,
+                        },
+                    );
+                    hashed += 1;
+                }
+            } else if let Some(error) = error {
+                state.unreadable.insert(relpath.clone());
+                state.errors.push((relpath, error));
+            }
+        }
+        if let Some(progress) = on_progress {
+            progress(hashed, total);
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("扫描已取消"));
+    }
+
+    let covered = |rel: &str| -> bool {
+        if state.unreadable.contains("") {
+            return true;
+        }
+        for prefix in state.excluded.iter().chain(state.unreadable.iter()) {
+            if prefix.is_empty() {
+                continue;
+            }
+            if rel == prefix || rel.starts_with(&format!("{}/", prefix.trim_end_matches('/'))) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut missing: Vec<String> = cached_rows
+        .keys()
+        .filter(|rel| !manifest.contains_key(*rel) && !covered(rel))
+        .cloned()
+        .collect();
+    missing.sort();
+
+    let mut hasher = new_hasher();
+    use blake2::Digest;
+    for (rel, entry) in &manifest {
+        blake2::digest::Update::update(
+            &mut hasher,
+            format!("{rel}\0{}:{}:{}\n", entry.size, entry.mtime_ns, entry.hash).as_bytes(),
+        );
+    }
+    let digest = hex::encode(hasher.finalize());
+    let total_bytes = manifest.values().map(|e| e.size).sum();
+    Ok(ScanResult {
+        folder_id: folder.id.clone(),
+        files: manifest.len(),
+        manifest,
+        missing,
+        errors: state.errors,
+        total_bytes,
+        hashed,
+        skipped_large: state.skipped_large,
+        duration: started.elapsed().as_secs_f64(),
+        digest,
+        excluded: state.excluded,
+        unreadable: state.unreadable,
+        skipped_symlinks: state.skipped_symlinks,
+    })
+}
+
+fn walk(
+    root: &Path,
+    rel_dir: &str,
+    matcher: &IgnoreMatcher,
+    cancel: &AtomicBool,
+    cached_rows: &HashMap<String, FileRecord>,
+    state: &mut WalkState,
+) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("扫描已取消"));
+    }
+    let dir_path = if rel_dir.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel_dir)
+    };
+    let entries = match std::fs::read_dir(&dir_path) {
+        Ok(entries) => entries,
+        Err(_) => {
+            // 读不到的目录整棵子树都不能当作“已删除”。
+            state.unreadable.insert(rel_dir.to_string());
+            return Ok(());
+        }
+    };
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                state.unreadable.insert(rel_dir.to_string());
+                state.errors.push((rel_dir.to_string(), err.to_string()));
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if rel_dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_dir}/{name}")
+        };
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                state.unreadable.insert(rel.clone());
+                state.errors.push((rel, err.to_string()));
+                continue;
+            }
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            state.excluded.insert(rel);
+            state.skipped_symlinks += 1;
+            continue;
+        }
+        if file_type.is_dir() {
+            if matcher.ignored_dir(&name, &rel) {
+                state.excluded.insert(rel);
+            } else {
+                dirs.push((name, path));
+            }
+            continue;
+        }
+        if !file_type.is_file() {
+            state.excluded.insert(rel);
+            continue;
+        }
+        let size = meta.len() as i64;
+        let mtime = mtime_ns(&meta);
+        if matcher.ignored_file(&name, &rel, size as u64) {
+            if matcher.max_bytes() > 0 && size as u64 > matcher.max_bytes() {
+                state.skipped_large += 1;
+            }
+            state.excluded.insert(rel);
+            continue;
+        }
+        let cached = cached_rows
+            .get(&rel)
+            .filter(|row| row.size == size && row.mtime_ns == mtime)
+            .map(|row| row.hash.clone());
+        state.candidates.push(Candidate {
+            relpath: rel,
+            size,
+            mtime_ns: mtime,
+            cached,
+        });
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, _path) in dirs {
+        let child_rel = if rel_dir.is_empty() {
+            name
+        } else {
+            format!("{rel_dir}/{name}")
+        };
+        walk(root, &child_rel, matcher, cancel, cached_rows, state)?;
+    }
+    Ok(())
+}
+
+pub fn manifest_as_records(manifest: &BTreeMap<String, FileEntry>) -> Vec<FileRecord> {
+    manifest
+        .values()
+        .map(|e| FileRecord {
+            relpath: e.relpath.clone(),
+            size: e.size,
+            mtime_ns: e.mtime_ns,
+            hash: e.hash.clone(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ignore::IgnoreMatcher;
+    use std::sync::atomic::AtomicBool;
+
+    fn setup(name: &str) -> (PathBuf, PathBuf, Store, FolderConfig) {
+        let dir = crate::testutil::test_dir(name);
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(shared.join("sub")).unwrap();
+        let store = Store::open(&dir.join("data").join("state.db")).unwrap();
+        let folder = FolderConfig {
+            id: "f".to_string(),
+            path: shared.to_string_lossy().into_owned(),
+            name: "f".to_string(),
+            enabled: true,
+            peers: Vec::new(),
+        };
+        (dir, shared, store, folder)
+    }
+
+    #[test]
+    fn scans_and_hashes_respecting_ignore() {
+        let (dir, shared, store, folder) = setup("scanner-basic");
+        std::fs::write(shared.join("a.txt"), b"aaa").unwrap();
+        std::fs::write(shared.join("junk.tmp"), b"tmp").unwrap();
+        std::fs::write(shared.join("sub").join("b.txt"), b"bbb").unwrap();
+        std::fs::create_dir_all(shared.join(".git")).unwrap();
+        std::fs::write(shared.join(".git").join("config"), b"x").unwrap();
+        let matcher = IgnoreMatcher::new(&["*.tmp".to_string(), ".git/".to_string()], 0);
+        let cancel = AtomicBool::new(false);
+        let result = scan_folder(&store, &folder, &matcher, &cancel, 2, None).unwrap();
+        assert_eq!(result.files, 2);
+        assert_eq!(result.hashed, 2);
+        assert!(result.manifest.contains_key("a.txt"));
+        assert!(result.manifest.contains_key("sub/b.txt"));
+        assert!(!result.manifest.contains_key("junk.tmp"));
+        assert_eq!(
+            result.manifest.get("a.txt").unwrap().hash,
+            crate::hashing::hash_bytes(b"aaa")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_scan_uses_hash_cache() {
+        let (dir, shared, store, folder) = setup("scanner-cache");
+        std::fs::write(shared.join("a.txt"), b"aaa").unwrap();
+        let matcher = IgnoreMatcher::new(&[], 0);
+        let cancel = AtomicBool::new(false);
+        let first = scan_folder(&store, &folder, &matcher, &cancel, 2, None).unwrap();
+        store
+            .upsert_files(&folder.id, &manifest_as_records(&first.manifest))
+            .unwrap();
+        let second = scan_folder(&store, &folder, &matcher, &cancel, 2, None).unwrap();
+        assert_eq!(second.hashed, 0);
+        assert_eq!(second.files, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_changes() {
+        let (dir, shared, store, folder) = setup("scanner-change");
+        let path = shared.join("a.txt");
+        std::fs::write(&path, b"aaa").unwrap();
+        let matcher = IgnoreMatcher::new(&[], 0);
+        let cancel = AtomicBool::new(false);
+        let first = scan_folder(&store, &folder, &matcher, &cancel, 2, None).unwrap();
+        store
+            .upsert_files(&folder.id, &manifest_as_records(&first.manifest))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, b"aab").unwrap();
+        let second = scan_folder(&store, &folder, &matcher, &cancel, 2, None).unwrap();
+        assert_eq!(second.hashed, 1);
+        assert_eq!(
+            second.manifest.get("a.txt").unwrap().hash,
+            crate::hashing::hash_bytes(b"aab")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reports_missing() {
+        let (dir, shared, store, folder) = setup("scanner-missing");
+        let path = shared.join("a.txt");
+        std::fs::write(&path, b"aaa").unwrap();
+        let matcher = IgnoreMatcher::new(&[], 0);
+        let cancel = AtomicBool::new(false);
+        let first = scan_folder(&store, &folder, &matcher, &cancel, 2, None).unwrap();
+        store
+            .upsert_files(&folder.id, &manifest_as_records(&first.manifest))
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let second = scan_folder(&store, &folder, &matcher, &cancel, 2, None).unwrap();
+        assert_eq!(second.missing, vec!["a.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_ignore_rule_does_not_delete() {
+        let (dir, shared, store, folder) = setup("scanner-ignore-new");
+        std::fs::write(shared.join("a.tmp"), b"aaa").unwrap();
+        let allow = IgnoreMatcher::new(&[], 0);
+        let cancel = AtomicBool::new(false);
+        let first = scan_folder(&store, &folder, &allow, &cancel, 2, None).unwrap();
+        store
+            .upsert_files(&folder.id, &manifest_as_records(&first.manifest))
+            .unwrap();
+        let deny = IgnoreMatcher::new(&["*.tmp".to_string()], 0);
+        let second = scan_folder(&store, &folder, &deny, &cancel, 2, None).unwrap();
+        assert!(second.missing.is_empty());
+        assert!(second.excluded.contains("a.tmp"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignored_directory_hides_children_without_delete() {
+        let (dir, shared, store, folder) = setup("scanner-ignore-dir");
+        std::fs::write(shared.join("sub").join("a.txt"), b"aaa").unwrap();
+        let allow = IgnoreMatcher::new(&[], 0);
+        let cancel = AtomicBool::new(false);
+        let first = scan_folder(&store, &folder, &allow, &cancel, 2, None).unwrap();
+        store
+            .upsert_files(&folder.id, &manifest_as_records(&first.manifest))
+            .unwrap();
+        let deny = IgnoreMatcher::new(&["sub/".to_string()], 0);
+        let second = scan_folder(&store, &folder, &deny, &cancel, 2, None).unwrap();
+        assert!(second.missing.is_empty());
+        assert!(second.excluded.contains("sub"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_file_is_skipped_not_deleted() {
+        let (dir, shared, store, folder) = setup("scanner-oversize");
+        std::fs::write(shared.join("big.bin"), vec![7u8; 2 * 1024 * 1024]).unwrap();
+        let matcher = IgnoreMatcher::new(&[], 1);
+        let cancel = AtomicBool::new(false);
+        let result = scan_folder(&store, &folder, &matcher, &cancel, 2, None).unwrap();
+        assert_eq!(result.skipped_large, 1);
+        assert!(result.excluded.contains("big.bin"));
+        assert!(result.missing.is_empty());
+        assert_eq!(result.files, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
