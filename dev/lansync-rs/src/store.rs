@@ -1,6 +1,6 @@
 //! SQLite 台账：文件/墓碑/每对端基线/对端/冲突/历史/meta。
 //!
-//! 表结构与 Python 版完全一致，Rust 版可以直接接管现有 `state.db`。
+//! 表结构沿用既有 `state.db` 格式，可直接接管。
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -440,7 +440,7 @@ impl Store {
     }
 
     // ------------------------------------------------------------------ 同步基线
-    /// 取本机与指定对端的基线；旧版共享基线（peer_id=''）兜底合并。
+    /// 取本机与指定对端的基线；共享基线（peer_id=''）兜底合并。
     pub fn get_base_map(&self, folder_id: &str, peer_id: &str) -> Result<BTreeMap<String, String>> {
         let db = self.lock();
         let mut out = BTreeMap::new();

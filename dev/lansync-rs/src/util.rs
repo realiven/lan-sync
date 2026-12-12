@@ -1,6 +1,6 @@
 //! 通用工具：路径安全、原子替换、冲突命名、单实例锁、格式化。
 //!
-//! 与 Python 版 `util.py` 逐条对齐；Windows 是唯一发布目标。
+//! 与既有行为逐条对齐；Windows 是唯一发布目标。
 
 use std::fs;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -29,8 +29,7 @@ pub fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// 去掉 Windows `\\?\` / `\\?\UNC\` 前缀，得到普通路径（与 Python 的
-/// `Path.resolve()` 观感一致，方便写进 config.json）。
+/// 去掉 Windows `\\?\` / `\\?\UNC\` 前缀，得到普通路径，方便写进 config.json。
 pub fn clean_path(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -447,7 +446,7 @@ pub fn resolve_data_dir(explicit: Option<&str>) -> PathBuf {
     localappdata_dir()
 }
 
-/// 进程级单实例锁（与 Python 版同一个 `lansync.lock`，新旧版本不会同时跑）。
+/// 进程级单实例锁（沿用同一把 `lansync.lock`，多进程不会同时跑）。
 pub struct InstanceLock {
     file: Option<fs::File>,
     path: PathBuf,
@@ -487,7 +486,7 @@ impl InstanceLock {
             Err(_) => return false,
         };
         let mut file = file;
-        // 与 Python 一致：文件为空时先写 1 字节，锁定第一个字节。
+        // 文件为空时先写 1 字节，锁定第一个字节。
         if file.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
             let _ = file.seek(SeekFrom::End(0));
             let _ = file.write_all(b"\0");

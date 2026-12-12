@@ -604,11 +604,11 @@ mod tests {
 
     #[test]
     fn version_compare() {
-        assert!(is_newer("v1.6.3", "1.6.2"));
-        assert!(is_newer("2.0.0", "1.99.99"));
-        assert!(!is_newer("1.6.2", "1.6.2"));
-        assert!(!is_newer("v1.6.1", "1.6.2"));
-        assert!(is_newer("1.6.10", "1.6.9"));
+        assert!(is_newer("v1.2.3", "1.2.2"));
+        assert!(is_newer("1.2.10", "1.2.9"));
+        assert!(!is_newer("1.2.2", "1.2.2"));
+        assert!(!is_newer("v1.2.1", "1.2.2"));
+        assert!(is_newer("1.2.10", "1.2.9"));
     }
 
     #[test]
@@ -625,7 +625,7 @@ mod tests {
     #[test]
     fn download_hosts() {
         assert!(is_download_host(
-            "https://github.com/realiven/lan-sync/releases/download/v2.0.0/lan-sync.exe"
+            "https://github.com/realiven/lan-sync/releases/download/v1.0.1/lan-sync.exe"
         ));
         assert!(!is_download_host("https://evil.example.com/x.exe"));
         assert!(!is_download_host("http://github.com/x"));

@@ -191,7 +191,7 @@ fn wait_headless(host: &Arc<Orchestrator>) {
     }
 }
 
-/// 第二个实例：优先让已有窗口回前台；旧版（无该接口）则打开其浏览器界面。
+/// 第二个实例：优先让已有窗口回前台；既有实例（无该接口）则打开其浏览器界面。
 fn focus_existing(cfg: &Config) -> bool {
     let token = &cfg.ui_token;
     let sync_port = cfg.sync_port;
@@ -209,7 +209,7 @@ fn focus_existing(cfg: &Config) -> bool {
             Ok(response) if response.status() == 200 => return true,
             Ok(_) => {}
             Err(ureq::Error::Status(404, _)) => {
-                // 旧 Python 版没有 /api/window/show，但界面可用。
+                // 既有实例没有 /api/window/show，但界面可用。
                 open_url(&format!("{base}/?t={token}"));
                 return true;
             }

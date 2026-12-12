@@ -134,7 +134,7 @@ fn rotate(inner: &mut Inner) {
     };
     inner.file = None;
     inner.size = 0;
-    // 与 Python RotatingFileHandler 一致：.1 最新，最多保留 3 个。
+    // 轮转命名：.1 最新，最多保留 3 个。
     for index in (1..=BACKUPS).rev() {
         let from = if index == 1 {
             path.clone()

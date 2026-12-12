@@ -1,6 +1,6 @@
 //! 本地 HTTP 控制台：API + SSE + 静态资源 + 令牌鉴权。
 //!
-//! 路由、事件名与响应形状与 Python 版保持一致，前端资源零改动。
+//! 路由、事件名与响应形状保持稳定，前端资源零改动。
 
 use std::collections::HashMap;
 use std::io::Read;

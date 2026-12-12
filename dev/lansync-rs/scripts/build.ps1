@@ -50,7 +50,7 @@ try {
   $sumFile = Join-Path $distDir 'SHA256SUMS.txt'
   [System.IO.File]::WriteAllText($sumFile, (($hashes -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
 
-  # 便携包：2.0.0 首次从旧版升级需要手动安装一次（旧更新器不会带 DLL）。
+  # 便携包：解压即用（已带 WebView2Loader.dll）。
   $versionLine = Select-String -LiteralPath (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
   $version = $versionLine.Matches[0].Groups[1].Value
   $zip = Join-Path $distDir "lan-sync-portable-$version.zip"

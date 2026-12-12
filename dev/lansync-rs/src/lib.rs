@@ -1,6 +1,6 @@
 //! LanSync 核心库。
 //!
-//! 模块划分与 Python 版一一对应，便于逐条对照行为：
+//! 模块划分与职责：
 //! - 基础：util / hashing / identity / config / ignore
 //! - 存储：sqlite（系统 winsqlite3 的薄封装）/ store
 //! - 文件：scanner / transfer / trash

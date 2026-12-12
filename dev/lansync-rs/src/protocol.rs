@@ -1,7 +1,7 @@
 //! 线协议：长度前缀帧 + gzip JSON + HMAC-SHA256 双向挑战应答。
 //!
 //! 帧头 9 字节：payload 长度(4) | 类型(1) | 流号(4)。流号让多个文件的
-//! 分块在同一 TCP 连接上复用，避免为并发单独建连。字节级与 Python 版一致。
+//! 分块在同一 TCP 连接上复用，避免为并发单独建连。字节级保持稳定。
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::TcpStream;

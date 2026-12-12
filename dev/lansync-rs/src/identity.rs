@@ -24,7 +24,7 @@ pub fn new_device_id() -> String {
     hex::encode(random_bytes(16))
 }
 
-/// URL-safe Base64（无填充），与 Python `secrets.token_urlsafe(n)` 的字符集一致。
+/// URL-safe Base64（无填充）。
 pub fn base64_urlsafe(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

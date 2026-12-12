@@ -1,4 +1,4 @@
-//! 哈希：流式 BLAKE2b（32 字节摘要），与 Python `hashlib.blake2b(digest_size=32)` 一致。
+//! 哈希：流式 BLAKE2b（32 字节摘要）。
 
 use std::fs::File;
 use std::io::{self, Read};

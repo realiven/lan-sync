@@ -1,7 +1,7 @@
 //! 配置模型：JSON 持久化、路径解析、原子保存、校验。
 //!
 //! 配置是唯一可信来源；UI 写入也只经 `save()`，避免内存与磁盘分叉。
-//! 字段名与 Python 版完全一致，未知字段原样保留，旧版本仍可读。
+//! 字段名保持稳定，未知字段原样保留。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

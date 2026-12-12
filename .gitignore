@@ -1,25 +1,21 @@
-__pycache__/
-*.pyc
-*.log
-
-# 本地运行/测试数据目录：含集群口令与界面令牌，绝不能提交
-.*/
-!.github/
-
-# 运行时根（标准 v3.0 §2，显式声明，避免以后改规则误伤）
+# 运行时根与构建产物
 .runtime/
-
-build/
 dist/
-*.spec
-.DS_Store
-Thumbs.db
-
-# Rust 构建/工具缓存（target/ 匹配任意层级，含 dev/lansync-rs/target）
 target/
+build/
 *.pdb
 *.ilk
 *.exp
 *.profraw
 *.profdata
 *.rs.bk
+
+# 日志与系统文件
+*.log
+.DS_Store
+Thumbs.db
+
+# 工具配置
+.zcode/
+.*/
+!.github/
