@@ -20,8 +20,8 @@
 
 - `dev/lansync-rs/`：Rust 源码、单元测试、构建脚本、内嵌前端资源（唯一源码区）
 - `.runtime/`：测试运行时根（`runs/ cache/ tmp/`），已 `.gitignore`；所有测试数据、报告、截图只放这里
+- 在用版：**当前已按用户要求删除**（程序、快捷方式、数据均不存在）；用户会自行从 GitHub 下载 1.0.0 安装。安装后仍与本工作区物理分离，绝不改动
 - `dist/`：构建产物（已 `.gitignore`，不入库）
-- 在用版在 `D:\apps-portable\lan-sync\`，**与本工作区物理分离，绝不改动**；升级由用户自己操作
 - **项目根不设 `test/`，也不设 `TEST-PROMPT.md`**：Rust 单测源码在 `dev/lansync-rs/src/**/tests`，入库维护；测试规则即本文件
 
 项目分类与目录规则以 `D:\Backup\Documents\agent-workspace\workspace-standards\STANDARD.md`（v4.1，A 类软件项目）为唯一来源；本文件只写项目事实与专属规则，通用部分一律引用标准。
@@ -32,7 +32,7 @@
 
 | 项 | 值 |
 |---|---|
-| 测试对象 | 开发版：`dist/lan-sync.exe` 拷贝到 `.runtime/cache/` 后启动 ｜ 发布件：Release 便携包 ｜ 在用版：`D:\apps-portable\lan-sync\`（只读，不启动） |
+| 测试对象 | 开发版：`dist/lan-sync.exe` 拷贝到 `.runtime/cache/` 后启动 ｜ 发布件：Release 便携包 ｜ 在用版：当前未安装（安装后只读，不启动） |
 | 启动方式 | 复制 `dist/lan-sync.exe` → `.runtime/cache/<副本>/lan-sync-test.exe`（连同 `WebView2Loader.dll`），带 `--data-dir <测试目录> --no-tray --no-browser --no-discovery`，测试端口 `18787/18788/18789`（备用 `18797/18798/18799`），绝不直接启动 `dist/` 原件 |
 | 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
 | 重点用例 | P0-01…P0-25（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
