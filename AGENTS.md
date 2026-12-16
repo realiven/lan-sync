@@ -1,0 +1,167 @@
+# LanSync · 项目说明
+
+## 项目身份
+
+- slug: `lan-sync`
+- display_name: `LanSync`（仅用于界面标题、托盘、日志、文档正文）
+- exe: `lan-sync.exe`
+- dev_exe: `lan-sync-dev.exe`（需要独立开发版入口时使用；日常直接运行 `target/debug/lan-sync.exe`）
+- repo: `realiven/lan-sync`
+- package_name: `lansync`（Rust crate 名；受标识符规则限制不能用连字符）
+- conversation: `lan-sync vX.Y.Z`
+
+### 兼容名与固定名
+
+- **发布包只含 `lan-sync.exe`**：2026-12-14 起不再提供 `LanSync.exe` 兼容副本，所有电脑按全新安装处理。
+- **Windows 服务名 / 登录自启注册名 `LanSync`**：用于服务管理器与自启项识别。
+- **数据目录**：全部运行时文件都在程序目录 `data\` 下（`<exe 所在目录>\data`：config.json、state.db、logs、exports、downloads、update、trash、tmp）；旧的 `%LOCALAPPDATA%\LanSync`（用户）/ `C:\ProgramData\LanSync`（服务）仅在首次启动且 `data\config.json` 不存在时复制迁移（只复制不删除），不再写入。
+
+## 目录约定
+
+- `dev/lansync-rs/`：Rust 源码、单元测试、构建脚本、内嵌前端资源（唯一源码区）
+- `.runtime/`：测试运行时根（`runs/ cache/ tmp/`），已 `.gitignore`；所有测试数据、报告、截图只放这里
+- 在用版：用户已安装 1.0.0（`D:\apps-portable\lan-sync\lan-sync.exe`，数据目录 `%LOCALAPPDATA%\LanSync`）；**只读，不启动、不改动、不写数据**，升级由用户自行完成
+- `dist/`：构建产物（已 `.gitignore`，不入库）
+- **项目根不设 `test/`，也不设 `TEST-PROMPT.md`**：Rust 单测源码在 `dev/lansync-rs/src/**/tests`，入库维护；测试规则即本文件
+
+项目分类与目录规则以 `D:\Backup\Documents\agent-workspace\workspace-standards\STANDARD.md`（v4.1，A 类软件项目）为唯一来源；本文件只写项目事实与专属规则，通用部分一律引用标准。
+
+## 测试要点（本文件即测试规则，无需另发提示词）
+
+> 通用规则（角色、红线、隔离语义、L0–L2/LR、S0–S3、记录格式、完成定义、门禁）以 `workspace-standards/STANDARD.md` 为准，本节只补项目专属内容。
+
+| 项 | 值 |
+|---|---|
+| 测试对象 | 开发版：`dist/lan-sync.exe` 拷贝到 `.runtime/cache/` 后启动 ｜ 发布件：Release 便携包 ｜ 在用版：已安装 1.0.0（只读，不启动） |
+| 启动方式 | 复制 `dist/lan-sync.exe` → `.runtime/cache/<副本>/lan-sync-test.exe`，带 `--data-dir <测试目录> --no-tray --no-browser --no-discovery`，测试端口 `18787/18788/18789`（备用 `18797/18798/18799`），绝不直接启动 `dist/` 原件 |
+| 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
+| 重点用例 | P0-01…P0-27（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
+| 项目基线 | 版本 `1.0.0`（2026-12-16，重构版 + v5 + UI 两轮大修 + 非 UI 审计修复 + 安全与生命周期加固 + 遗留项收尾）：单测 169 通过 / 1 ignored、selftest 61/61、隐藏桌面界面冒烟 27/27、非 UI 审计专项 13/13、发布件冒烟 9/9、P1 专项 25/25、P1-13 只读目录 3/3、身份冒充端到端 3/3、加密发现端到端 3/3、托盘真实图标 7/7、SSE/设置持久化 4/4、全窗口浅/深截图 16 张居中偏差 0–0.5px、空闲 5 分钟 CPU 0.052% 单核 / 工作集 12.2MB / 私有 2.2MB / 6 个自有线程、干净退出；自有常驻线程 7（窗口）/6（headless）；UI 走查清单 `dev/lansync-rs/docs/UI-100-FIXES.md`、`dev/lansync-rs/docs/UI-100-FIXES-2.md`；审计报告 `.runtime/runs/20261216-1326-non-ui-audit/`，加固报告 `.runtime/runs/20261216-2025-hardening/`，遗留项收尾 `.runtime/runs/20261216-2115-leftovers/`，质量复查 `.runtime/runs/20261216-2145-quality/`，不安全函数清理 `.runtime/runs/20261216-2323-unsafe-cleanup/` |
+
+### 项目事实
+
+| 项 | 值 |
+|---|---|
+| 源码 | `dev/lansync-rs/src/`（Rust 2021，crate `lansync`） |
+| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 169 项通过 + 1 ignored） |
+| 构建 | `dev/lansync-rs/scripts/build.ps1` → `dist/lan-sync.exe`、`dist/SHA256SUMS.txt`（一行）、`dist/lan-sync-portable-<版本>.zip`；**binutils 依赖 mingw 运行库**：`as.exe`/`dlltool.exe` 需要 `libintl-8.dll`、`libzstd.dll`、`libiconv-2.dll`，缺了在链接阶段报 `0xC0000135`，可从 `C:\Program Files\Git\ucrt64\bin` 复制进 `~/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/` |
+| 工具链 | 仅 `x86_64-pc-windows-gnu`；无 MSVC、无 NSIS；SQLite 动态加载 `winsqlite3.dll`，不需要 C 编译器 |
+| 端口 | 产品 `127.0.0.1:8787`、同步 `8788`、发现 `8789`；测试用 `18787/18788/18789` |
+| 数据目录 | 产品：`<exe 所在目录>\data`（全部运行时文件在程序目录内，不写系统目录/下载目录/临时目录）；旧 `%LOCALAPPDATA%\LanSync` / `C:\ProgramData\LanSync` 只用于首次启动迁移复制；测试只写 `.runtime/cache/` 或 `--data-dir` 指定的 `.runtime/` 目录 |
+| 版本来源 | `dev/lansync-rs/Cargo.toml` 单一来源；`/api/state` 用 `env!("CARGO_PKG_VERSION")`；`CHANGELOG.md` 同步记录 |
+| 同步协议 | 当前最高 v5（文件 + 目录清单 + 文件夹会话互斥 + 共享邀请 + 分桶摘要 + 大文件块级续传/差分）。握手要求 `auth: signed-v2`：完整 hello/challenge transcript（含 `protocol_max`、文件夹、摘要、分桶摘要、`device_pub`、端口、nonce）经 HMAC-SHA256 绑定，并由每设备 ECDSA P-256 私钥签名（Windows CNG），会话密钥派生也混入 transcript；旧版未签名握手直接拒绝（不再是静默降级）。`config.json` 保存本机 `device_key` 与已授权设备的 `peer_keys`（device_id→公钥）；授权/待授权设备首次合法握手自动绑定公钥，之后同 device_id 但公钥不符一律拒绝；未授权陌生设备不写入绑定表。`folder_busy` 只发给 v3+，`share_*` 只发给 v4，`bucket_digests`/`buckets`/`blocks`/`push_need`/`pull_plan`/`pull_need` 只发给 v5。1.0.0 起清单条目追加可选第 5 项 `seen`、`delete` 追加可选 `deleted_at`；v5 对已有墓碑又出现在磁盘的文件一律按 `seen=false` 通告。冲突副本清理只删除本程序登记在台账中的副本，不误删用户同名的「冲突副本」文件。UDP 发现报文用 `cluster_secret` 经 HKDF 派生的密钥做 ChaCha20-Poly1305 加密+认证（线格式 `LS2 + 12B nonce + 密文`），不明文广播 `device_id`/文件夹清单，错误口令或篡改/旧明文报文直接忽略。断点文件 `<data_dir>\tmp\resume`，7 天清理 |
+| 仓库 | `realiven/lan-sync`；**无 CI，全部验证必须本地完成**；`cargo clippy --release` 0 error（仅剩风格类 warning） |
+
+### 专属红线
+
+1. `dev/lansync-rs` 是唯一源码区；运行时产物一律 `.runtime/`。
+2. **系统级命令绝对禁止**：`install/install --user/uninstall`、`start`、`stop`、`service`、`shortcut --remove`、`sc create/delete`、写注册表 `Run`。均按固定名 `LanSync` 注册，会抢在用服务/自启。agent 只验证代码与拒绝分支，真实注册由用户手动执行。
+3. 不连真实局域网：不填真实 IP、不用真实配对码、不连真实电脑；多节点只用 `127.0.0.1` + `lansync.testbed`/`selftest`/`demo`。
+4. 启动必须带隔离参数：`--data-dir`（或 `LANSYNC_HOME`）+ `--no-tray --no-browser --no-discovery`，且从 `.runtime/` 副本启动。
+5. 不杀未知进程：禁止 `taskkill /IM LanSync.exe`、`Stop-Process -Name lan-sync`；只按记录 PID（含子进程树）结束，结束前核对进程名是 `lan-sync-test`。
+6. 报告与截图不得出现 `cluster_secret`、`ui_token` 明文。
+7. 不自动更新自己：开发/测试 exe 名称或路径会拒绝自更新（`updater::can_self_update`）。
+
+### 专属命令
+
+```bash
+cd /d/Backup/Documents/agent-workspace/lan-sync-dev
+git check-ignore -v .runtime/          # 应命中 .gitignore
+mkdir -p .runtime/{runs,cache,tmp}
+netstat -ano | grep -E ":(18787|18788|18789)\b" || echo "ports free"
+cd dev/lansync-rs && cargo test && cargo build
+```
+
+端口配置（ASCII，无 BOM）：`{"sync_port":18788,"ui_port":18787,"multicast_port":18789,"discovery_enabled":false}`。
+
+端口被占用：测试副本则换备用端口（不杀）；`lan-sync`/`LanSync` 则停手换端口并记录；其他程序也换。URL/配置/命令同步改；不占用 `8787/8788/8789`。
+
+进程管理：
+
+```powershell
+$p = Start-Process -FilePath "$run\lan-sync-test.exe" -WorkingDirectory $run -PassThru -ArgumentList `
+  'run','--data-dir',$data,'--no-tray','--no-browser','--no-discovery'
+$p.Id | Set-Content "$run\pid.txt"
+# 结束前核对 ProcessName -eq 'lan-sync-test'，再 taskkill /PID $testPid /T /F；勿用 $pid 作变量名
+```
+
+exe 冒烟：拷贝 `dist/lan-sync.exe` → `.runtime/cache/exe-smoke/`，记录 SHA256；验证版本、无令牌 401、正确令牌 200、favicon 200、单实例、退出干净、副本哈希不变、日志无令牌/口令。
+
+数据快照（仅专项要求时，只读）：从在用版数据目录（v1.0.2+ 为 `<exe 所在目录>\data`，旧版为 `%LOCALAPPDATA%\LanSync` / 服务 `C:\ProgramData\LanSync`）只复制 `config.json`、`state.db` 到 `.runtime/cache/data-snapshot/`；`state.db` 被占用则改用空数据。不复制日志/更新/锁文件与共享内容；不写回；用完删除；报告注明来源/时间/清单。
+
+### P0（每次必覆盖）
+
+| ID | 场景 | 要点 / 预期 |
+|---|---|---|
+| P0-01 | 产物完整性 | `lan-sync.exe` + `SHA256SUMS.txt` 齐全且匹配；便携 zip 可解压 |
+| P0-02 | 版本一致 | `Cargo.toml` / `CHANGELOG.md` / `/api/state` 三处一致 |
+| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 169 通过 + 1 ignored） |
+| P0-04 | 端到端自检 | `selftest` 全 PASS、退出码 0（当前 61 项，含三节点两文件夹并发、共享邀请/拒绝/撤销、空闲日志降噪、回收区恢复后再同步、手动放回（含发起方 A 场景）、同名修改大小不变、3MiB 块协商续传、回收区单条删除/清空） |
+| P0-05 | exe 冒烟 | 版本、401/200、静态/favicon 200、单实例、干净退出、副本哈希不变 |
+| P0-06 | 双节点演示 | `demo --duration 45`：A/B 双向同步；24MB 文件进度到 100% |
+| P0-07 | Web 鉴权 | 无令牌/错令牌/正确令牌 → 401/401/200；SSE 先发 `hello` |
+| P0-08 | 双向增改删 | 两侧目录树收敛；删除不复活 |
+| P0-09 | 冲突隔离 | 双方各留两份、内容不丢、`名称 (冲突副本 …)` 可辨认；同文件最多 10 份 |
+| P0-10 | 删除 vs 编辑 | 保留编辑内容并恢复文件（数据安全）；传播删除进回收区可恢复 |
+| P0-11 | 配对成功 | 同 secret → 在线、双向同步 |
+| P0-12 | 配对码不一致 | 握手拒绝、`online=False`、无数据传输（协议单测覆盖双向拒绝） |
+| P0-13 | 特殊文件名 | 中文/空格/emoji/空文件/长文件名 → 同步后路径内容不变 |
+| P0-14 | 忽略规则 | `.git/`、`*.tmp` 不同步，正常文件不受影响 |
+| P0-15 | 暂停/启用 | 暂停不传；恢复后追平 |
+| P0-16 | 断线重连 | 停 B → 改 A → 重启 B：自动补齐 |
+| P0-17 | 共享邀请跨路径 | A 勾选 B 后 B 收到邀请；B 选择与 A 不同的路径/目录名，仍按同步标识配对，不错位 |
+| P0-18 | 设置持久化 | 并发/扫描间隔重启后保留并生效；设备名无入口时记观察项 |
+| P0-19 | 关网页不断同步 | 不启动任何 UI 客户端，直接改目录仍同步 |
+| P0-20 | 界面走查 | 各页面无空白、无 `[object Object]`、无未捕获报错；设置/更新弹窗可用 |
+| P0-21 | 数据安全核对 | 真实目录指纹前后；命令行只指向 `.runtime/` |
+| P0-22 | 清理与端口 | 按 PID 停止；无残留；端口释放；临时目录清理 |
+| P0-23 | 规则变更不删除 | 新加忽略/超限/读不到/符号链接 → 只跳过，不向对端传播删除 |
+| P0-24 | 忽略语法 | `!` 例外在前、前导 `/` 锚定、`.lansyncignore` 生效，目录规则覆盖子文件 |
+| P0-25 | 冲突与回收 | 同文件冲突上限 10；传播删除在 `trash/` 30 天内可恢复 |
+| P0-26 | 共享授权 | 未勾选不同步；勾选后对方收到邀请；接受后同步；拒绝后不同步且邀请消失；取消勾选传播撤销 |
+| P0-27 | 删除后恢复 | 删除传播后，从回收区恢复 → 两端都恢复且多轮后仍存活；恢复后再次删除仍正常传播；手动把回收区文件复制回目录（模拟 Windows 回收站恢复）→ 同样恢复且不被二次删除；恢复接口拒绝覆盖已有同名文件 |
+
+### P1（发版前）
+
+P1-01 24MB+ 分块校验 · P1-02 多文件夹不串 · P1-03 部分设备勾选 · P1-04 手动对端 `127.0.0.1:18788` · P1-05 超限跳过 · P1-06 占用文件退避重试 · P1-07 目录重命名一致 · P1-08 1000×1KB 全同步 · P1-09 conflicts 解决不丢数据 · P1-10 update/check 只读 · P1-11 协议垃圾字节不崩 · P1-12 端口被占报错可读 · P1-13 只读目录错误可读 · P1-14 墓碑过期清理 · P1-15 令牌/配对码不明文 · P1-16 路径穿越不写出共享根 · P1-17 exe 前后哈希一致。
+
+### P2（体验/边界）
+
+P2-01 托盘（需桌面会话）· P2-02 桌面图标只建一次 · P2-03 配对码复制/粘贴后弹窗关闭 · P2-04 空状态/主题/窄窗不重叠 · P2-05 日志脱敏 · P2-06 空闲 5 分钟内存 CPU · P2-07 favicon 书签 · P2-08 快捷键/拖拽 · P2-09 日志轮转不膨胀 · P2-10 5000 文件首扫耗时。
+
+> 无桌面会话或涉及系统级注册时标「未覆盖」，不能算通过。
+
+### 已知缺陷与限制（1.0.0）
+
+- 目录删除/重命名通过协议 v2 的目录清单传播；非空目录仍不会被删（文件先同步、空目录后清）。
+- 多设备并发按文件夹会话串行（协议 v3+），所有现行对端均支持；同步会话占用文件夹期间后台扫描会跳过后在会话结束时补扫。
+- 握手已升级为签名 transcript（`signed-v2`）：**两端必须使用同一版本**；旧版未签名握手会被明确拒绝，不再静默降级。旧配置首次升级会在首次合法握手时自动绑定已授权设备的公钥（TOFU 一次）。
+- 服务安装会显式收紧数据目录与程序目录 ACL（SYSTEM/Administrators 完全控制、普通用户只读执行、带 `PROTECTED_DACL_SECURITY_INFORMATION` 禁用继承），阻止同机普通用户替换 exe/配置；ACL 应用/恢复由单测在 `.runtime/tmp` 临时目录实测。真实服务注册仍需管理员手动执行。
+- 冲突裁决基于 mtime，不维护版本向量；极端时钟异常退化为内容字典序。多机建议开启自动对时。
+- 删除后恢复：用界面的「回收区」恢复最稳妥（会刷新时间并推给对端）。若从 Windows 回收站手动放回，本版本也能识别并恢复；两端同版本时直接收敛。
+- 恢复保护窗口为 10 分钟：期间对端基于旧墓碑的删除请求会被拒绝；恢复之后对方重新发起的删除不受影响。
+- 设备离线超过墓碑保留期（默认 30 天）后重新加入，期间被删除的文件可能被带回。
+- 文件夹默认不授权任何设备：发起方勾选设备后，接收方必须接受共享邀请才会同步；取消勾选会通知对方撤销。
+- 目录同步只传播“存在/不存在”，不同步目录权限与时间戳。
+- 深色模式跟随系统「应用模式」，在进程启动时读取；运行中切换系统主题需重启程序。弹窗里的滚动条/系统消息框仍是 Windows 原生样式。
+- 进程线程总数包含 Windows 输入法/DWM/GDI 等系统线程（有窗口时明显更多）；程序自有常驻线程为 7（窗口）/6（headless）。
+- 无 CI；桌面交互需桌面会话；真多机需用户批准。
+- 每轮记录：`.runtime/runs/<YYYYMMDD-HHMM>-<scope>/`（`run.json`、`report.md`、`evidence/`、`logs/`），收尾跑 `audit.py` 门禁，报告含「门禁」节。
+- 回收区永久删除/清空不可通过回收区撤销（UI 有二次确认）；旧配置导入保留本机 `ui_token`/端口，只覆盖设备、配对码、共享文件夹、忽略规则等用户配置。
+
+## 构建与发版
+
+- 构建：`dev\lansync-rs\scripts\build.ps1` → `dist\lan-sync.exe`、一行 `dist\SHA256SUMS.txt`、`dist\lan-sync-portable-<版本>.zip`。
+- 发版：升 `Cargo.toml` 版本 → 同步 `CHANGELOG.md` / `README.md` / `AGENTS.md` → 提交 → 构建 → tag `v<版本>` → push → GitHub Release 上传产物。
+- Release 资产：便携 zip + **裸 `lan-sync.exe`** + `SHA256SUMS.txt`（不再需要 WebView2Loader.dll）。
+  裸 exe/dll 是自动更新所必需（`updater::resolve_assets` 只按 `.exe` 资产名查找，zip 不认）；
+  zip 供新用户下载。缺裸 exe 时老版本永远检测不到新版本。
+- 发版后把当前对话改名为 `lan-sync v<版本>`。
+
+## 同步行为与红线
+
+- 开发改动只落在 `dev/lansync-rs/`，构建产物输出到 `dist/`；测试运行时产物只写 `.runtime/`。
+- **绝不改动 / 覆盖 / 移动 / 删除在用版**（exe、快捷方式、服务、数据目录）。用户自己升级。
+- 测试需要真实数据时，只读复制快照到 `.runtime/cache/`，用完清理，不得写回。
+- 不变量：两次扫描才落墓碑（文件与目录同规则）；删除前双 hash 复核；删除先入 `trash/`；覆盖前先隔离冲突副本；冲突上限 10；原子写 + mtime；忽略规则 first-match-wins；目录删除只调用非递归 `remove_dir`，非空目录永不删。
+- 文件落点：产品正常运行时所有生成文件都只写在 `<exe 所在目录>\data\` 下，不写系统目录/下载目录/临时目录，不在桌面自动创建快捷方式（仅设置里「放到桌面」/`shortcut` 命令显式创建）；SQLite `temp_store=MEMORY`。

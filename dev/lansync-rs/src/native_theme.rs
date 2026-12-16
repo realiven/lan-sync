@@ -1,0 +1,1589 @@
+//! 原生界面统一主题（1.0.0）：浅色/深色配色、字体、自绘按钮与控件配色。
+//!
+//! 全部基于系统控件 + GDI 自绘，不引第三方 GUI 框架。配色在进程内首次
+//! 打开界面时读取系统「应用模式」决定，同一进程内保持不变。
+//! 设计基调：浅灰背景、白色卡片、蓝色主按钮、圆角、微软雅黑。
+
+#![cfg(windows)]
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC,
+    GetDeviceCaps, GetMonitorInfoW, GetStockObject, InvalidateRect, LineTo, MapWindowPoints,
+    MonitorFromWindow, MoveToEx, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH,
+    HDC, HGDIOBJ, LOGPIXELSY, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_PEN, PS_SOLID,
+    TRANSPARENT,
+};
+use windows_sys::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+};
+use windows_sys::Win32::UI::Controls::{
+    SetWindowTheme, DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_ESCAPE, VK_RETURN,
+};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DispatchMessageW, GetClassNameW, GetClientRect, GetDlgItem,
+    GetMessageW, GetParent, GetPropW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, IsChild, IsDialogMessageW, IsWindow, MoveWindow, PostMessageW,
+    SendMessageW, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    TranslateMessage, GWLP_USERDATA, GWL_STYLE, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_COMMAND, WM_KEYDOWN, WM_SETFONT,
+};
+
+pub const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+
+/// 统一配色。字段语义与主窗口原有常量一致。
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub bg: u32,
+    pub card: u32,
+    pub border: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub primary: u32,
+    pub primary_dark: u32,
+    pub primary_soft: u32,
+    pub success: u32,
+    pub warn: u32,
+    pub danger: u32,
+    pub track: u32,
+    pub soft_red: u32,
+    pub soft_green: u32,
+    pub divider: u32,
+    pub input_bg: u32,
+    pub input_border: u32,
+    pub row_hover: u32,
+    pub shadow: u32,
+}
+
+const LIGHT: Palette = Palette {
+    bg: rgb(245, 246, 248),
+    card: rgb(255, 255, 255),
+    border: rgb(229, 231, 235),
+    text: rgb(17, 24, 39),
+    muted: rgb(107, 114, 128),
+    primary: rgb(37, 99, 235),
+    primary_dark: rgb(29, 78, 216),
+    primary_soft: rgb(239, 246, 255),
+    success: rgb(22, 163, 74),
+    warn: rgb(217, 119, 6),
+    danger: rgb(220, 38, 38),
+    track: rgb(229, 231, 235),
+    soft_red: rgb(254, 226, 226),
+    soft_green: rgb(220, 252, 231),
+    divider: rgb(243, 244, 246),
+    input_bg: rgb(243, 244, 246),
+    input_border: rgb(209, 213, 219),
+    row_hover: rgb(249, 250, 251),
+    shadow: rgb(232, 235, 240),
+};
+
+const DARK: Palette = Palette {
+    bg: rgb(20, 22, 26),
+    card: rgb(30, 33, 38),
+    border: rgb(44, 49, 56),
+    text: rgb(229, 231, 235),
+    muted: rgb(156, 163, 175),
+    primary: rgb(59, 130, 246),
+    primary_dark: rgb(37, 99, 235),
+    primary_soft: rgb(30, 42, 68),
+    success: rgb(74, 222, 128),
+    warn: rgb(251, 191, 36),
+    danger: rgb(248, 113, 113),
+    track: rgb(44, 49, 56),
+    soft_red: rgb(59, 29, 29),
+    soft_green: rgb(20, 48, 31),
+    divider: rgb(38, 43, 49),
+    input_bg: rgb(23, 26, 31),
+    input_border: rgb(58, 64, 74),
+    row_hover: rgb(35, 40, 48),
+    shadow: rgb(12, 14, 18),
+};
+
+/// 是否使用深色（跟随系统「应用模式」）。读取失败按浅色处理。
+pub fn is_dark() -> bool {
+    static DARK_MODE: OnceLock<bool> = OnceLock::new();
+    *DARK_MODE.get_or_init(|| {
+        // 测试/截图钩子：LANSYNC_THEME=dark|light 可强制主题，不影响产品默认行为。
+        if let Ok(forced) = std::env::var("LANSYNC_THEME") {
+            match forced.trim().to_ascii_lowercase().as_str() {
+                "dark" => return true,
+                "light" => return false,
+                _ => {}
+            }
+        }
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let value: Vec<u16> = "AppsUseDarkMode"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut data: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                &mut data as *mut u32 as *mut core::ffi::c_void,
+                &mut size,
+            )
+        };
+        rc == 0 && data != 0
+    })
+}
+
+pub fn palette() -> &'static Palette {
+    static PALETTE: OnceLock<Palette> = OnceLock::new();
+    PALETTE.get_or_init(|| if is_dark() { DARK } else { LIGHT })
+}
+
+/// 系统 DPI（96 为 100%）。进程启动时调用 `enable_dpi_awareness` 后取值。
+pub fn dpi() -> i32 {
+    static VALUE: OnceLock<i32> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        // 测试/截图钩子：LANSYNC_DPI=144/192 可模拟高 DPI。
+        if let Ok(forced) = std::env::var("LANSYNC_DPI") {
+            if let Ok(value) = forced.trim().parse::<i32>() {
+                return value.max(96);
+            }
+        }
+        let hdc = unsafe { GetDC(std::ptr::null_mut()) };
+        if hdc.is_null() {
+            return 96;
+        }
+        let dpi = unsafe { GetDeviceCaps(hdc, LOGPIXELSY as i32) };
+        unsafe { ReleaseDC(std::ptr::null_mut(), hdc) };
+        dpi.max(96)
+    })
+}
+
+/// 逻辑像素 → 物理像素。
+pub fn px(value: i32) -> i32 {
+    ((value as f64) * (dpi() as f64) / 96.0).round() as i32
+}
+
+/// 声明系统 DPI 感知，避免 Windows 把窗口位图整体拉伸成马赛克。
+/// 必须在创建任何窗口之前调用。
+pub fn enable_dpi_awareness() {
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+    }
+}
+
+pub struct Fonts {
+    pub title: HGDIOBJ,
+    pub h2: HGDIOBJ,
+    pub body: HGDIOBJ,
+    pub bold: HGDIOBJ,
+    pub small: HGDIOBJ,
+    pub kpi: HGDIOBJ,
+}
+
+// GDI 字体句柄是进程级只读值，跨线程读取安全（只在 UI 线程使用）。
+unsafe impl Send for Fonts {}
+unsafe impl Sync for Fonts {}
+
+pub fn fonts() -> &'static Fonts {
+    // 统一走按 DPI 缩放的字号，避免不同弹窗混用逻辑字号导致高 DPI 下大小不一。
+    ui_fonts()
+}
+
+/// 子控件与自绘统一字体：按 DPI 放大后的物理像素尺寸。
+/// 字号规范（96 DPI 逻辑像素）：标题 20 / 区块标题 14 / 正文 13 / 辅助 12 / 指标 24。
+pub fn ui_fonts() -> &'static Fonts {
+    static FONTS: OnceLock<Fonts> = OnceLock::new();
+    FONTS.get_or_init(|| Fonts {
+        title: make_font(px(-20), FW_SEMIBOLD),
+        h2: make_font(px(-14), FW_SEMIBOLD),
+        body: make_font(px(-13), FW_NORMAL),
+        bold: make_font(px(-13), FW_SEMIBOLD),
+        small: make_font(px(-12), FW_NORMAL),
+        kpi: make_font(px(-24), FW_BOLD),
+    })
+}
+
+fn make_font(height: i32, weight: u32) -> HGDIOBJ {
+    let face: Vec<u16> = "Microsoft YaHei UI"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let font = unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            face.as_ptr(),
+        )
+    };
+    font as HGDIOBJ
+}
+
+static BG_BRUSH: AtomicUsize = AtomicUsize::new(0);
+static INPUT_BRUSH: AtomicUsize = AtomicUsize::new(0);
+
+fn cached_brush(slot: &AtomicUsize, color: u32) -> HBRUSH {
+    let cached = slot.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached as HBRUSH;
+    }
+    let handle = unsafe { CreateSolidBrush(color) } as usize;
+    slot.store(handle, Ordering::Relaxed);
+    handle as HBRUSH
+}
+
+pub fn bg_brush() -> HBRUSH {
+    cached_brush(&BG_BRUSH, palette().bg)
+}
+
+fn input_brush() -> HBRUSH {
+    cached_brush(&INPUT_BRUSH, palette().input_bg)
+}
+
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn set_text(hwnd: HWND, text: &str) {
+    let text = wide(text);
+    unsafe { SetWindowTextW(hwnd, text.as_ptr()) };
+}
+
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn text_of(hwnd: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd).max(0) as usize;
+    let mut buffer = vec![0u16; len + 2];
+    let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+    String::from_utf16_lossy(&buffer[..copied.max(0) as usize])
+}
+
+/// 按钮视觉类型：主操作、次操作、危险操作。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ButtonKind {
+    Primary = 1,
+    Secondary = 2,
+    Danger = 3,
+    Check = 4,
+}
+
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_TABSTOP: u32 = 0x0001_0000;
+const LBS_NOTIFY: u32 = 0x0001;
+const LBS_OWNERDRAWFIXED: u32 = 0x0010;
+const LBS_HASSTRINGS: u32 = 0x0040;
+const WS_BORDER: u32 = 0x0080_0000;
+const WS_VSCROLL: u32 = 0x0020_0000;
+const BS_OWNERDRAW: u32 = 0x000B;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const ES_MULTILINE: u32 = 0x0004;
+const ES_WANTRETURN: u32 = 0x1000;
+const SS_NOPREFIX: u32 = 0x0080;
+
+pub const WM_CTLCOLORSTATIC: u32 = 0x0138;
+pub const WM_CTLCOLOREDIT: u32 = 0x0133;
+pub const WM_CTLCOLORBTN: u32 = 0x0135;
+pub const WM_CTLCOLORLISTBOX: u32 = 0x0134;
+pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_DRAWITEM: u32 = 0x002B;
+const LB_SETITEMHEIGHT: u32 = 0x01A0;
+const WM_SETICON: u32 = 0x0080;
+
+fn hot_set() -> &'static Mutex<Vec<isize>> {
+    static HOT: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+    HOT.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn is_hot(hwnd: HWND) -> bool {
+    hot_set()
+        .lock()
+        .map(|list| list.contains(&(hwnd as isize)))
+        .unwrap_or(false)
+}
+
+unsafe extern "system" fn button_subclass(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match message {
+        WM_MOUSEMOVE => {
+            let first = {
+                let mut list = match hot_set().lock() {
+                    Ok(list) => list,
+                    Err(_) => return DefSubclassProc(hwnd, message, wparam, lparam),
+                };
+                if list.contains(&(hwnd as isize)) {
+                    false
+                } else {
+                    list.push(hwnd as isize);
+                    true
+                }
+            };
+            if first {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut track);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+        WM_MOUSELEAVE => {
+            if let Ok(mut list) = hot_set().lock() {
+                list.retain(|item| *item != hwnd as isize);
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        0x0202 => {
+            // 自绘复选框：自己切换勾选状态（BS_OWNERDRAW 不会自动切换）。
+            let kind = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i64;
+            if kind == ButtonKind::Check as i64 {
+                let next = !checked(hwnd);
+                set_checked(hwnd, next);
+            }
+        }
+        0x0007 | 0x0008 => {
+            // WM_SETFOCUS / WM_KILLFOCUS：刷新焦点环
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
+/// 创建自绘按钮。kind 存进 GWLP_USERDATA，WM_DRAWITEM 时读取。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn create_button(
+    parent: HWND,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: usize,
+    kind: ButtonKind,
+) -> HWND {
+    let class = wide("BUTTON");
+    let text = wide(text);
+    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW;
+    let (x, y, w, h) = (px(x), px(y), px(w), px(h));
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            text.as_ptr(),
+            style,
+            x,
+            y,
+            w,
+            h,
+            parent,
+            id as _,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, kind as isize);
+        SendMessageW(hwnd, WM_SETFONT, ui_fonts().body as WPARAM, 1);
+        SetWindowSubclass(hwnd, Some(button_subclass), 0x4C53, 0);
+    }
+    // 焦点在某个按钮上时按 Enter 触发该按钮本身，而不是弹窗默认按钮。
+    bind_enter(hwnd, id);
+    hwnd
+}
+
+fn create_child(parent: HWND, class: &str, text: &str, style: u32, id: usize) -> HWND {
+    let class = wide(class);
+    let text = wide(text);
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            text.as_ptr(),
+            style,
+            0,
+            0,
+            10,
+            10,
+            parent,
+            id as _,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    unsafe { SendMessageW(hwnd, WM_SETFONT, ui_fonts().body as WPARAM, 1) };
+    hwnd
+}
+
+pub fn create_label(parent: HWND, text: &str) -> HWND {
+    create_child(parent, "STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 0)
+}
+
+/// 无边框输入框（由父窗口自绘圆角边框），带 10px 左右内边距。
+pub fn create_input(parent: HWND, text: &str, multiline: bool) -> HWND {
+    // 单行横向滚动；多行自动换行并竖向滚动（不能带 ES_AUTOHSCROLL，否则长说明不换行）。
+    let style = if multiline {
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_WANTRETURN | WS_VSCROLL | 0x0040
+    } else {
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL
+    };
+    let hwnd = create_child(parent, "EDIT", text, style, 0);
+    unsafe {
+        // EM_SETMARGINS(EC_LEFTMARGIN|EC_RIGHTMARGIN, left|right<<16)
+        // 边距按 DPI 缩放，否则 200% 缩放下文字几乎贴边。
+        let margin = px(10).clamp(0, 0x7fff) as u32;
+        SendMessageW(
+            hwnd,
+            0x00D3,
+            0x0001 | 0x0002,
+            (margin | (margin << 16)) as isize,
+        );
+        SetWindowSubclass(hwnd, Some(edit_subclass), 0x4C53, 0);
+        theme_control_scrollbars(hwnd);
+    }
+    hwnd
+}
+
+pub fn create_edit(parent: HWND, text: &str, multiline: bool) -> HWND {
+    let mut style = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL;
+    if multiline {
+        style |= ES_MULTILINE | ES_WANTRETURN;
+    }
+    let hwnd = create_child(parent, "EDIT", text, style, 0);
+    unsafe { SetWindowSubclass(hwnd, Some(edit_subclass), 0x4C53, 0) };
+    hwnd
+}
+
+/// 输入框键盘快捷键：Ctrl+A/C/V/X/Z（TranslateMessage 把它们翻成 WM_CHAR 控制码）。
+unsafe extern "system" fn edit_subclass(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if message == 0x0007 || message == 0x0008 {
+        // 焦点进入/离开输入框：让父窗口重绘输入框焦点环
+        let parent = GetParent(hwnd);
+        if !parent.is_null() {
+            InvalidateRect(parent, std::ptr::null(), 0);
+        }
+    }
+    if message == 0x0082 {
+        // WM_NCDESTROY：清掉占位文案记录，避免窗口句柄复用后串提示。
+        if let Ok(mut map) = cue_map().lock() {
+            map.remove(&(hwnd as isize));
+        }
+        if let Ok(mut map) = frame_map().lock() {
+            map.remove(&(hwnd as isize));
+        }
+    }
+    if message == 0x000F {
+        // WM_PAINT：先让 EDIT 画完背景/文本，再在空内容上叠加占位提示。
+        let result = DefSubclassProc(hwnd, message, wparam, lparam);
+        draw_edit_cue(hwnd);
+        return result;
+    }
+    if message == 0x0102 {
+        match wparam as u32 {
+            1 => {
+                SendMessageW(hwnd, 0x00B1, 0, -1isize); // EM_SETSEL 全选
+                return 0;
+            }
+            3 => {
+                SendMessageW(hwnd, 0x0301, 0, 0); // WM_COPY
+                return 0;
+            }
+            22 => {
+                SendMessageW(hwnd, 0x0302, 0, 0); // WM_PASTE
+                return 0;
+            }
+            24 => {
+                SendMessageW(hwnd, 0x0300, 0, 0); // WM_CUT
+                return 0;
+            }
+            26 => {
+                SendMessageW(hwnd, 0x0304, 0, 0); // WM_UNDO
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
+/// 当前焦点是否为多行输入框（此时 Enter 应换行，不触发默认按钮）。
+unsafe fn focus_is_multiline(hwnd: HWND) -> bool {
+    let focus = GetFocus();
+    if focus.is_null() || IsChild(hwnd, focus) == 0 {
+        return false;
+    }
+    let style = GetWindowLongPtrW(focus, GWL_STYLE) as u32;
+    if style & 0x0004 == 0 {
+        return false;
+    }
+    let mut buf = [0u16; 16];
+    let n = GetClassNameW(focus, buf.as_mut_ptr(), buf.len() as i32);
+    if n <= 0 {
+        return false;
+    }
+    String::from_utf16_lossy(&buf[..n as usize]).eq_ignore_ascii_case("edit")
+}
+
+/// 模态弹窗统一消息循环：Tab 焦点切换（IsDialogMessage）、Esc 关闭、Enter 触发默认按钮。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn run_modal_loop(hwnd: HWND, parent: HWND, default_id: usize) {
+    // 真正禁用父窗口：弹窗打开期间父窗口的按钮/拖拽/快捷键都不响应，避免叠出多个弹窗。
+    let parent_disabled = if !parent.is_null() {
+        let was_enabled = IsWindowEnabled(parent) != 0;
+        if was_enabled {
+            EnableWindow(parent, 0);
+        }
+        was_enabled
+    } else {
+        false
+    };
+    let mut msg: MSG = std::mem::zeroed();
+    loop {
+        let result = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+        if result <= 0 || msg.message == 0x0012 {
+            // 0x0012 = WM_QUIT：模态窗口销毁时投递，只结束本次模态循环。
+            break;
+        }
+        if msg.message == WM_KEYDOWN {
+            let vk = msg.wParam as u32;
+            if vk == VK_ESCAPE as u32 {
+                PostMessageW(hwnd, 0x0010, 0, 0); // WM_CLOSE
+                continue;
+            }
+            if vk == VK_RETURN as u32 && !focus_is_multiline(hwnd) {
+                let focus = GetFocus();
+                let target = if !focus.is_null() {
+                    let bound = GetPropW(focus, enter_prop().as_ptr()) as usize;
+                    if bound != 0 { bound } else { default_id }
+                } else {
+                    default_id
+                };
+                if target != 0 {
+                    PostMessageW(hwnd, WM_COMMAND, target, 0);
+                    continue;
+                }
+            }
+        }
+        if IsDialogMessageW(hwnd, &mut msg) != 0 {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if parent_disabled && IsWindow(parent) != 0 {
+        EnableWindow(parent, 1);
+    }
+    SetForegroundWindow(parent);
+}
+
+unsafe extern "system" fn focus_subclass(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if message == 0x0007 || message == 0x0008 {
+        let parent = GetParent(hwnd);
+        if !parent.is_null() {
+            InvalidateRect(parent, std::ptr::null(), 0);
+        }
+    }
+    DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
+pub fn create_listbox(parent: HWND) -> HWND {
+    create_listbox_id(parent, 0)
+}
+
+pub fn create_listbox_id(parent: HWND, id: usize) -> HWND {
+    let hwnd = create_child(
+        parent,
+        "LISTBOX",
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_VSCROLL
+            | WS_TABSTOP
+            | LBS_NOTIFY
+            | LBS_OWNERDRAWFIXED
+            | LBS_HASSTRINGS,
+        id,
+    );
+    // 行高 28 逻辑像素：与 13px 正文字体协调，中文行不拥挤。
+    unsafe {
+        SendMessageW(hwnd, LB_SETITEMHEIGHT, 0, px(28) as isize);
+        SetWindowSubclass(hwnd, Some(focus_subclass), 0x4C53, 0);
+        theme_control_scrollbars(hwnd);
+    }
+    hwnd
+}
+
+fn check_bg_prop() -> Vec<u16> {
+    "LanSyncCheckBg".encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 让复选框绘制在卡片上时使用卡片底色（默认窗口底色）。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn set_check_bg(hwnd: HWND, color: u32) {
+    unsafe { SetPropW(hwnd, check_bg_prop().as_ptr(), color as usize as _) };
+}
+
+fn check_prop() -> Vec<u16> {
+    "LanSyncChecked".encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 读取自绘复选框勾选状态。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn checked(hwnd: HWND) -> bool {
+    unsafe { GetPropW(hwnd, check_prop().as_ptr()) as isize == 1 }
+}
+
+/// 设置自绘复选框勾选状态并重绘。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn set_checked(hwnd: HWND, value: bool) {
+    unsafe {
+        SetPropW(hwnd, check_prop().as_ptr(), if value { 1 } else { 0 } as _);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+pub fn create_checkbox(parent: HWND, text: &str) -> HWND {
+    let hwnd = create_child(
+        parent,
+        "BUTTON",
+        text,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        0,
+    );
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ButtonKind::Check as isize);
+        SetWindowSubclass(hwnd, Some(button_subclass), 0x4C53, 0);
+    }
+    hwnd
+}
+
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    unsafe { MoveWindow(hwnd, px(x), px(y), px(w), px(h), 1) };
+}
+
+/// 放置单行输入框：原生单行 EDIT 文字贴顶，直接撑满外框时文字会明显偏上。
+/// 这里把 EDIT 子窗口缩到 19 逻辑像素高并下移，使 13px 文字在 34px 外框内视觉居中；
+/// 空内容时的自绘占位提示与实际输入文字落在同一基线。外框仍由父窗口绘制。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn place_input(hwnd: HWND, frame_x: i32, frame_y: i32, frame_w: i32, frame_h: i32) {
+    if hwnd.is_null() {
+        return;
+    }
+    if let Ok(mut map) = frame_map().lock() {
+        map.insert(hwnd as isize, (frame_x, frame_y, frame_w, frame_h));
+    }
+    let edit_h = 19.min((frame_h - 4).max(12));
+    let y_off = ((frame_h - edit_h) / 2 + 2).max(0);
+    place(hwnd, frame_x + 2, frame_y + y_off, frame_w - 4, edit_h);
+    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+}
+
+/// 放置多行输入框：撑满外框并给文字上下留出 8px 内边距（原生多行 EDIT 默认贴顶）。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn place_multiline_input(hwnd: HWND, frame_x: i32, frame_y: i32, frame_w: i32, frame_h: i32) {
+    if hwnd.is_null() {
+        return;
+    }
+    if let Ok(mut map) = frame_map().lock() {
+        map.insert(hwnd as isize, (frame_x, frame_y, frame_w, frame_h));
+    }
+    place(hwnd, frame_x + 2, frame_y + 2, frame_w - 4, frame_h - 4);
+    unsafe {
+        let mut cr: RECT = std::mem::zeroed();
+        if GetClientRect(hwnd, &mut cr) != 0 {
+            // EM_SETRECTNP 的排版矩形包含左右内边距，上下留 5px 与单行文字视觉高度一致。
+            let pad_x = px(10);
+            let pad_y = px(5);
+            let rect = RECT {
+                left: pad_x,
+                top: pad_y,
+                right: (cr.right - pad_x).max(pad_x + 1),
+                bottom: (cr.bottom - pad_y).max(pad_y + 1),
+            };
+            let ptr = &rect as *const RECT as isize;
+            SendMessageW(hwnd, 0x00B4, 0, ptr);
+        }
+    }
+    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+}
+
+/// 深色模式下把标题栏切到深色；浅色模式显式关闭。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn apply_window(hwnd: HWND) {
+    let enabled: i32 = if is_dark() { 1 } else { 0 };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &enabled as *const i32 as *const core::ffi::c_void,
+            4,
+        );
+        let icon = app_icon();
+        if icon != 0 {
+            SendMessageW(hwnd, WM_SETICON, 0, icon as LPARAM);
+            SendMessageW(hwnd, WM_SETICON, 1, icon as LPARAM);
+        }
+    }
+}
+
+/// 从内嵌 ICO 解析出窗口图标（标题栏/任务栏），只创建一次。
+fn app_icon() -> isize {
+    static ICON: OnceLock<isize> = OnceLock::new();
+    *ICON.get_or_init(|| unsafe {
+        let data = crate::assets::ICON_ICO;
+        if data.len() < 6 {
+            return 0;
+        }
+        let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+        let mut best: Option<(usize, usize, u32, u32)> = None; // 偏移、长度、面积、位深
+        for index in 0..count {
+            let at = 6 + index * 16;
+            if at + 16 > data.len() {
+                break;
+            }
+            let width = if data[at] == 0 { 256 } else { data[at] as u32 };
+            let height = if data[at + 1] == 0 { 256 } else { data[at + 1] as u32 };
+            let bytes = u32::from_le_bytes([
+                data[at + 8],
+                data[at + 9],
+                data[at + 10],
+                data[at + 11],
+            ]) as usize;
+            let offset = u32::from_le_bytes([
+                data[at + 12],
+                data[at + 13],
+                data[at + 14],
+                data[at + 15],
+            ]) as usize;
+            if offset + bytes > data.len() || bytes == 0 {
+                continue;
+            }
+            let area = width * height;
+            if best.map(|(_, _, a, _)| area > a).unwrap_or(true) {
+                best = Some((offset, bytes, area, 0));
+            }
+        }
+        let Some((offset, bytes, _, _)) = best else {
+            return 0;
+        };
+        windows_sys::Win32::UI::WindowsAndMessaging::CreateIconFromResourceEx(
+            data[offset..].as_ptr(),
+            bytes as u32,
+            1,
+            0x0003_0000,
+            32,
+            32,
+            0,
+        ) as isize
+    })
+}
+
+/// WM_ERASEBKGND：用主题背景色填充客户区。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn paint_background(hwnd: HWND) -> LRESULT {
+    let mut rect: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rect);
+    let hdc = GetDC(hwnd);
+    if !hdc.is_null() {
+        FillRect(hdc, &rect, bg_brush());
+        ReleaseDC(hwnd, hdc);
+    }
+    1
+}
+
+/// WM_CTLCOLORSTATIC/EDIT/BTN/LISTBOX：统一文字与背景色。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn ctl_color(message: u32, wparam: WPARAM) -> LRESULT {
+    let p = palette();
+    let hdc = wparam as HDC;
+    match message {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            SetTextColor(hdc, p.text);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            bg_brush() as LRESULT
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            SetTextColor(hdc, p.text);
+            SetBkColor(hdc, p.input_bg);
+            input_brush() as LRESULT
+        }
+        _ => 0,
+    }
+}
+
+pub const DT_LEFT: u32 = 0x0000;
+pub const DT_CENTER: u32 = 0x0001;
+pub const DT_RIGHT: u32 = 0x0002;
+pub const DT_VCENTER: u32 = 0x0004;
+pub const DT_SINGLELINE: u32 = 0x0020;
+pub const DT_END_ELLIPSIS: u32 = 0x8000;
+
+/// 统一弹窗头部高度（逻辑像素）：白色标题带 + 分隔线。
+pub const DIALOG_HEADER_H: i32 = 68;
+
+/// 把窗口客户区调整到指定逻辑尺寸（自动补偿标题栏与边框）。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn fit_client_size(hwnd: HWND, client_w: i32, client_h: i32) {
+    unsafe {
+        let mut wr: RECT = std::mem::zeroed();
+        let mut cr: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut wr) == 0 || GetClientRect(hwnd, &mut cr) == 0 {
+            return;
+        }
+        let extra_w = (wr.right - wr.left) - (cr.right - cr.left);
+        let extra_h = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            px(client_w) + extra_w,
+            px(client_h) + extra_h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 把窗口居中到父窗口（若有）或所在显示器工作区，并保证不越界。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn center_window(hwnd: HWND, parent: HWND) {
+    unsafe {
+        let mut wr: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut wr) == 0 {
+            return;
+        }
+        let w = wr.right - wr.left;
+        let h = wr.bottom - wr.top;
+        let anchor = if !parent.is_null() { parent } else { hwnd };
+        let monitor = MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut work = RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN).max(800),
+            bottom: GetSystemMetrics(SM_CYSCREEN).max(600),
+        };
+        if !monitor.is_null() && GetMonitorInfoW(monitor, &mut mi) != 0 {
+            work = mi.rcWork;
+        }
+        let mut cx = work.left + ((work.right - work.left) - w) / 2;
+        let mut cy = work.top + ((work.bottom - work.top) - h) / 2;
+        // 模态弹窗相对父窗口居中（更贴近操作焦点），并限制在工作区内。
+        if !parent.is_null() {
+            let mut pr: RECT = std::mem::zeroed();
+            if GetWindowRect(parent, &mut pr) != 0 && pr.right > pr.left && pr.bottom > pr.top {
+                cx = pr.left + ((pr.right - pr.left) - w) / 2;
+                cy = pr.top + ((pr.bottom - pr.top) - h) / 2;
+            }
+        }
+        let max_x = (work.right - w).max(work.left);
+        let max_y = (work.bottom - h).max(work.top);
+        cx = cx.clamp(work.left, max_x);
+        cy = cy.clamp(work.top, max_y);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            cx,
+            cy,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 绘制统一弹窗背景与头部（白色标题带 + 分隔线），返回逻辑宽高。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn paint_dialog_shell(
+    hdc: HDC,
+    width_px: i32,
+    height_px: i32,
+    title: &str,
+    subtitle: &str,
+) -> (i32, i32) {
+    let dpi = dpi().max(1);
+    let w = (width_px * 96 / dpi).max(1);
+    let h = (height_px * 96 / dpi).max(1);
+    let p = palette();
+    unsafe {
+        draw_fill(hdc, 0, 0, w, h, p.bg);
+        draw_fill(hdc, 0, 0, w, DIALOG_HEADER_H, p.card);
+        draw_fill(hdc, 0, DIALOG_HEADER_H - 1, w, 1, p.border);
+        draw_text(
+            hdc,
+            title,
+            24,
+            12,
+            w - 48,
+            26,
+            p.text,
+            ui_fonts().title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        if !subtitle.is_empty() {
+            draw_text(
+                hdc,
+                subtitle,
+                24,
+                38,
+                w - 48,
+                18,
+                p.muted,
+                ui_fonts().small,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+    }
+    (w, h)
+}
+
+/// 卡片背景（圆角边框 + 轻阴影）。
+pub fn draw_card(hdc: HDC, x: i32, y: i32, w: i32, h: i32) {
+    let p = palette();
+    draw_round(hdc, x, y + 2, w, h, 12, p.shadow);
+    draw_round(hdc, x, y, w, h, 12, p.border);
+    draw_round(hdc, x + 1, y + 1, w - 2, h - 2, 11, p.card);
+}
+
+/// 输入框/列表的圆角外框（内部由不着边框的子控件填充）。
+pub fn draw_input_frame(hdc: HDC, x: i32, y: i32, w: i32, h: i32) {
+    let p = palette();
+    draw_round(hdc, x, y, w, h, 8, p.input_border);
+    draw_round(hdc, x + 1, y + 1, w - 2, h - 2, 7, p.input_bg);
+}
+
+/// 给当前获得焦点的输入框/列表框画 2px 主色焦点环。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn paint_focus_outline(parent: HWND, hdc: HDC) {
+    let focus = GetFocus();
+    if focus.is_null() || IsChild(parent, focus) == 0 {
+        return;
+    }
+    let mut buf = [0u16; 16];
+    let n = GetClassNameW(focus, buf.as_mut_ptr(), buf.len() as i32);
+    if n <= 0 {
+        return;
+    }
+    let cls = String::from_utf16_lossy(&buf[..n as usize]);
+    if !(cls.eq_ignore_ascii_case("edit") || cls.eq_ignore_ascii_case("listbox")) {
+        return;
+    }
+    let (x, y, w, h) = if cls.eq_ignore_ascii_case("edit") {
+        if let Some((fx, fy, fw, fh)) = frame_of(focus) {
+            // 单行 EDIT 子窗口已缩小居中，焦点环必须贴可见外框画。
+            (fx - 2, fy - 2, fw + 4, fh + 4)
+        } else {
+            return;
+        }
+    } else {
+        let mut r: RECT = std::mem::zeroed();
+        if GetWindowRect(focus, &mut r) == 0 {
+            return;
+        }
+        let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+        MapWindowPoints(std::ptr::null_mut(), parent, pts.as_mut_ptr(), 2);
+        let dpi = dpi().max(1);
+        let lx = pts[0].x * 96 / dpi - 4;
+        let ly = pts[0].y * 96 / dpi - 4;
+        let lw = (pts[1].x - pts[0].x) * 96 / dpi + 8;
+        let lh = (pts[1].y - pts[0].y) * 96 / dpi + 8;
+        (lx, ly, lw, lh)
+    };
+    let p = palette();
+    draw_round(hdc, x, y, w, h, 11, p.primary);
+    draw_round(hdc, x + 2, y + 2, w - 4, h - 4, 9, p.input_bg);
+}
+
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn draw_divider(hdc: HDC, x: i32, y: i32, w: i32) {
+    draw_fill(hdc, x, y, w, 1, palette().border);
+}
+
+/// 按控件 ID 启用/禁用子控件（自绘按钮自动显示禁用态）。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn enable_control(parent: HWND, id: i32, enabled: bool) {
+    unsafe {
+        let hwnd = GetDlgItem(parent, id);
+        if !hwnd.is_null() {
+            EnableWindow(hwnd, if enabled { 1 } else { 0 });
+        }
+    }
+}
+
+/// 让某个子控件获得初始焦点（打开弹窗即可直接输入/键盘操作）。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn focus_control(hwnd: HWND) {
+    if !hwnd.is_null() {
+        unsafe { SetFocus(hwnd) };
+    }
+}
+/// 按控件 ID 聚焦并全选文本（错误定位/快捷重命名用）。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn focus_control_id(parent: HWND, id: i32) {
+    unsafe {
+        let hwnd = GetDlgItem(parent, id);
+        if !hwnd.is_null() {
+            SetFocus(hwnd);
+            SendMessageW(hwnd, 0x00B1, 0, -1isize); // EM_SETSEL 全选
+        }
+    }
+}
+
+fn cue_map() -> &'static Mutex<HashMap<isize, String>> {
+    static CUES: OnceLock<Mutex<HashMap<isize, String>>> = OnceLock::new();
+    CUES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 输入框可见外框（逻辑坐标）：焦点环与点击命中都按外框算，而不是按实际 EDIT 子窗口。
+fn frame_map() -> &'static Mutex<HashMap<isize, (i32, i32, i32, i32)>> {
+    static FRAMES: OnceLock<Mutex<HashMap<isize, (i32, i32, i32, i32)>>> = OnceLock::new();
+    FRAMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn frame_of(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    frame_map()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&(hwnd as isize)).copied())
+}
+
+/// 单行输入框占位提示：记录文案，由输入框自身的 WM_PAINT 在内容为空时绘制。
+/// 系统 EM_SETCUEBANNER 依赖 ComCtl32 v6 视觉样式（未嵌入 manifest 时不显示），
+/// 所以这里自己画，浅/深色与高 DPI 表现一致。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn set_cue(hwnd: HWND, text: &str) {
+    if hwnd.is_null() || text.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = cue_map().lock() {
+        map.insert(hwnd as isize, text.to_string());
+    }
+    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+}
+
+/// 在输入框已画完背景与文字之后，若内容为空则叠加占位提示文字。
+unsafe fn draw_edit_cue(hwnd: HWND) {
+    let text = match cue_map().lock() {
+        Ok(map) => map.get(&(hwnd as isize)).cloned(),
+        Err(_) => None,
+    };
+    let Some(text) = text else { return };
+    if GetWindowTextLengthW(hwnd) > 0 {
+        return;
+    }
+    let mut rc: RECT = std::mem::zeroed();
+    if GetClientRect(hwnd, &mut rc) == 0 {
+        return;
+    }
+    let hdc = GetDC(hwnd);
+    if hdc.is_null() {
+        return;
+    }
+    let mut buffer: Vec<u16> = text.encode_utf16().collect();
+    let pad = px(12);
+    let mut rect = RECT {
+        left: rc.left + pad,
+        top: rc.top,
+        right: (rc.right - pad).max(rc.left + pad + 1),
+        bottom: rc.bottom,
+    };
+    let old = SelectObject(hdc, ui_fonts().body);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, palette().muted);
+    DrawTextW(
+        hdc,
+        buffer.as_mut_ptr(),
+        buffer.len() as i32,
+        &mut rect,
+        0x0004 | 0x0020 | 0x0800 | 0x8000, // VCENTER | SINGLELINE | NOPREFIX | END_ELLIPSIS
+    );
+    SelectObject(hdc, old);
+    ReleaseDC(hwnd, hdc);
+}
+
+/// 输入框最大字符数（EM_SETLIMITTEXT）。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn set_max_len(hwnd: HWND, len: usize) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        SendMessageW(hwnd, 0x00C5, len, 0);
+    }
+}
+
+fn enter_prop() -> Vec<u16> {
+    "LanSyncEnterId"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// 为该输入框绑定回车触发的命令 ID（例如重命名按钮），覆盖弹窗默认按钮。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn bind_enter(hwnd: HWND, command_id: usize) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        SetPropW(hwnd, enter_prop().as_ptr(), command_id as _);
+    }
+}
+
+/// 深色模式下让 EDIT/LISTBOX 的滚动条使用系统深色主题。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn theme_control_scrollbars(hwnd: HWND) {
+    if !is_dark() {
+        return;
+    }
+    let theme_name: Vec<u16> = "DarkMode_Explorer"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        SetWindowTheme(hwnd, theme_name.as_ptr(), std::ptr::null());
+    }
+}
+
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn draw_text(
+    hdc: HDC,
+    value: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u32,
+    font: HGDIOBJ,
+    flags: u32,
+) {
+    let (x, y, w, h) = (px(x), px(y), px(w), px(h));
+    let mut buffer: Vec<u16> = value.encode_utf16().collect();
+    let mut rect = RECT {
+        left: x,
+        top: y,
+        right: x + w.max(1),
+        bottom: y + h.max(1),
+    };
+    unsafe {
+        let old = SelectObject(hdc, font);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, color);
+        DrawTextW(hdc, buffer.as_mut_ptr(), buffer.len() as i32, &mut rect, flags);
+        SelectObject(hdc, old);
+    }
+}
+
+pub fn draw_round(hdc: HDC, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
+    round_fill(hdc, px(x), px(y), px(w), px(h), px(radius), color);
+}
+
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn draw_fill(hdc: HDC, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    let (x, y, w, h) = (px(x), px(y), px(w), px(h));
+    let mut rect = RECT {
+        left: x,
+        top: y,
+        right: x + w.max(0),
+        bottom: y + h.max(0),
+    };
+    let brush = unsafe { CreateSolidBrush(color) };
+    unsafe {
+        FillRect(hdc, &mut rect, brush);
+        DeleteObject(brush as HGDIOBJ);
+    }
+}
+
+fn round_fill(hdc: HDC, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
+    let brush = unsafe { CreateSolidBrush(color) };
+    unsafe {
+        let old_brush = SelectObject(hdc, brush as HGDIOBJ);
+        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        RoundRect(hdc, x, y, x + w, y + h, radius, radius);
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old_brush);
+        DeleteObject(brush as HGDIOBJ);
+    }
+}
+
+/// 处理 WM_DRAWITEM：自绘列表行与圆角按钮（悬停/按下/禁用/焦点）。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn draw_item(lparam: LPARAM) {
+    let dis = &*(lparam as *const DRAWITEMSTRUCT);
+    if dis.CtlType == 2 { // ODT_LISTBOX
+        draw_list_item(dis);
+        return;
+    }
+    if dis.CtlType != ODT_BUTTON {
+        return;
+    }
+    let p = palette();
+    let kind = GetWindowLongPtrW(dis.hwndItem, GWLP_USERDATA) as i64;
+    if kind == ButtonKind::Check as i64 {
+        draw_check(dis, p);
+        return;
+    }
+    let pressed = dis.itemState & ODS_SELECTED != 0;
+    let disabled = dis.itemState & ODS_DISABLED != 0;
+    let focused = dis.itemState & ODS_FOCUS != 0;
+    let hot = is_hot(dis.hwndItem);
+
+    let (fill, border, fg) = match (kind, disabled) {
+        (_, true) => (p.track, p.track, p.muted),
+        (k, _) if k == ButtonKind::Primary as i64 => {
+            let base = if pressed || hot { p.primary_dark } else { p.primary };
+            (base, base, rgb(255, 255, 255))
+        }
+        (k, _) if k == ButtonKind::Danger as i64 => {
+            let base = if pressed || hot { rgb(185, 28, 28) } else { p.danger };
+            (base, base, rgb(255, 255, 255))
+        }
+        _ => {
+            let base = if pressed || hot {
+                p.primary_soft
+            } else {
+                p.input_bg
+            };
+            let border = if hot && !pressed { p.primary } else { p.input_border };
+            (base, border, p.primary)
+        }
+    };
+
+    FillRect(dis.hDC, &dis.rcItem, bg_brush());
+    let x = dis.rcItem.left;
+    let y = dis.rcItem.top;
+    let w = dis.rcItem.right - x;
+    let h = dis.rcItem.bottom - y;
+    round_fill(dis.hDC, x, y, w, h, px(9), border);
+    round_fill(dis.hDC, x + px(1), y + px(1), w - px(2), h - px(2), px(8), fill);
+
+    if focused && !disabled {
+        let ring = if kind == ButtonKind::Primary as i64 || kind == ButtonKind::Danger as i64 {
+            rgb(255, 255, 255)
+        } else {
+            p.primary
+        };
+        round_fill(dis.hDC, x + px(2), y + px(2), w - px(4), h - px(4), px(7), ring);
+        round_fill(dis.hDC, x + px(3), y + px(3), w - px(6), h - px(6), px(6), fill);
+    }
+
+    let mut buffer: Vec<u16> = text_of(dis.hwndItem).encode_utf16().collect();
+    let mut rect = RECT {
+        left: x + px(8),
+        top: y,
+        right: x + w - px(8),
+        bottom: y + h,
+    };
+    SetBkMode(dis.hDC, TRANSPARENT as i32);
+    SetTextColor(dis.hDC, fg);
+    let old = SelectObject(dis.hDC, ui_fonts().body);
+    let flags = 0x0001 | 0x0004 | 0x0020 | 0x8000; // CENTER | VCENTER | SINGLELINE | END_ELLIPSIS
+    DrawTextW(dis.hDC, buffer.as_mut_ptr(), buffer.len() as i32, &mut rect, flags);
+    SelectObject(dis.hDC, old);
+}
+
+unsafe fn draw_list_item(dis: &DRAWITEMSTRUCT) {
+    let p = palette();
+    FillRect(dis.hDC, &dis.rcItem, input_brush());
+    let len = SendMessageW(dis.hwndItem, 0x018A, dis.itemID as usize, 0); // LB_GETTEXTLEN
+    if len <= 0 {
+        return;
+    }
+    let mut buffer = vec![0u16; len as usize + 1];
+    SendMessageW(dis.hwndItem, 0x0189, dis.itemID as usize, buffer.as_mut_ptr() as isize); // LB_GETTEXT
+    let x = dis.rcItem.left;
+    let y = dis.rcItem.top;
+    let w = dis.rcItem.right - x;
+    let h = dis.rcItem.bottom - y;
+    let selected = dis.itemState & ODS_SELECTED != 0;
+    let disabled = dis.itemState & ODS_DISABLED != 0;
+    let list_focused = GetFocus() == dis.hwndItem;
+    if selected {
+        round_fill(
+            dis.hDC,
+            x + px(4),
+            y + px(2),
+            w - px(8),
+            h - px(4),
+            px(6),
+            if list_focused { p.primary } else { p.primary_soft },
+        );
+    }
+    let mut rect = RECT {
+        left: x + px(14),
+        top: y,
+        right: x + w - px(12),
+        bottom: y + h,
+    };
+    SetBkMode(dis.hDC, TRANSPARENT as i32);
+    SetTextColor(
+        dis.hDC,
+        if selected && list_focused {
+            rgb(255, 255, 255)
+        } else if disabled {
+            p.muted
+        } else {
+            p.text
+        },
+    );
+    let old = SelectObject(dis.hDC, ui_fonts().body);
+    DrawTextW(
+        dis.hDC,
+        buffer.as_mut_ptr(),
+        len as i32,
+        &mut rect,
+        0x0004 | 0x0020 | 0x8000, // VCENTER | SINGLELINE | END_ELLIPSIS
+    );
+    SelectObject(dis.hDC, old);
+}
+
+unsafe fn draw_check(dis: &DRAWITEMSTRUCT, p: &Palette) {
+    let bg = GetPropW(dis.hwndItem, check_bg_prop().as_ptr()) as usize as u32;
+    if bg != 0 {
+        draw_fill(dis.hDC, dis.rcItem.left, dis.rcItem.top, dis.rcItem.right - dis.rcItem.left, dis.rcItem.bottom - dis.rcItem.top, bg);
+    } else {
+        FillRect(dis.hDC, &dis.rcItem, bg_brush());
+    }
+    let x = dis.rcItem.left;
+    let y = dis.rcItem.top;
+    let h = dis.rcItem.bottom - y;
+    let size = px(16);
+    let top = y + (h - size) / 2;
+    let is_checked = checked(dis.hwndItem);
+    let hot = is_hot(dis.hwndItem);
+    let disabled = dis.itemState & ODS_DISABLED != 0;
+    let focused = dis.itemState & ODS_FOCUS != 0;
+
+    let border = if disabled {
+        p.track
+    } else if is_checked || hot {
+        p.primary
+    } else {
+        p.input_border
+    };
+    round_fill(dis.hDC, x + px(1), top, size, size, px(5), border);
+    if is_checked {
+        round_fill(dis.hDC, x + px(2), top + px(1), size - px(2), size - px(2), px(4), p.primary);
+        // 白色对勾
+        let pen = CreatePen(PS_SOLID as i32, px(2), rgb(255, 255, 255));
+        let old_pen = SelectObject(dis.hDC, pen as HGDIOBJ);
+        MoveToEx(dis.hDC, x + px(5), top + px(8), std::ptr::null_mut());
+        LineTo(dis.hDC, x + px(8), top + px(11));
+        LineTo(dis.hDC, x + px(13), top + px(5));
+        SelectObject(dis.hDC, old_pen);
+        DeleteObject(pen as HGDIOBJ);
+    } else {
+        round_fill(dis.hDC, x + px(2), top + px(1), size - px(2), size - px(2), px(4), p.input_bg);
+    }
+
+    let mut buffer: Vec<u16> = text_of(dis.hwndItem).encode_utf16().collect();
+    let mut rect = RECT {
+        left: x + px(28),
+        top: y,
+        right: dis.rcItem.right - px(4),
+        bottom: y + h,
+    };
+    SetBkMode(dis.hDC, TRANSPARENT as i32);
+    SetTextColor(dis.hDC, if disabled { p.muted } else { p.text });
+    let old = SelectObject(dis.hDC, ui_fonts().body);
+    DrawTextW(
+        dis.hDC,
+        buffer.as_mut_ptr(),
+        buffer.len() as i32,
+        &mut rect,
+        0x0004 | 0x0020 | 0x8000, // VCENTER | SINGLELINE | END_ELLIPSIS
+    );
+    SelectObject(dis.hDC, old);
+    if focused && !disabled {
+        let pen = CreatePen(PS_SOLID as i32, px(1).max(1), p.primary);
+        let old_pen = SelectObject(dis.hDC, pen as HGDIOBJ);
+        let old_brush = SelectObject(dis.hDC, GetStockObject(5)); // NULL_BRUSH
+        RoundRect(
+            dis.hDC,
+            dis.rcItem.left + px(1),
+            dis.rcItem.top + px(1),
+            dis.rcItem.right - px(1),
+            dis.rcItem.bottom - px(1),
+            px(7),
+            px(7),
+        );
+        SelectObject(dis.hDC, old_brush);
+        SelectObject(dis.hDC, old_pen);
+        DeleteObject(pen as HGDIOBJ);
+    }
+}
+
+/// 弹窗创建后调用：深色标题栏 + 立即重绘。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn apply_dialog(hwnd: HWND) {
+    apply_window(hwnd);
+    unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+}
+
+/// 统一处理弹窗通用消息（背景/控件配色/自绘按钮）。
+/// 返回 Some 表示已处理，调用方直接作为 LRESULT 返回。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn handle_common(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    match message {
+        WM_ERASEBKGND => Some(paint_background(hwnd)),
+        WM_DRAWITEM => {
+            draw_item(lparam);
+            Some(0)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
+            Some(ctl_color(message, wparam))
+        }
+        0x0201 => {
+            // 单行输入框的 EDIT 子窗口比外框矮，点在外框上下留白处也要聚焦输入框。
+            let cx = (lparam & 0xffff) as i16 as i32;
+            let cy = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let dpi = dpi().max(1);
+            let lx = cx * 96 / dpi;
+            let ly = cy * 96 / dpi;
+            let child = {
+                let map = match frame_map().lock() {
+                    Ok(map) => map,
+                    Err(_) => return None,
+                };
+                map.iter().find_map(|(&raw, &(fx, fy, fw, fh))| {
+                    let child = raw as HWND;
+                    if IsChild(hwnd, child) != 0
+                        && lx >= fx
+                        && lx < fx + fw
+                        && ly >= fy
+                        && ly < fy + fh
+                    {
+                        Some(child)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(child) = child {
+                SetFocus(child);
+                Some(0)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}

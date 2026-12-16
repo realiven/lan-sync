@@ -1,0 +1,292 @@
+//! 冲突副本列表（原生）：查看副本/原文件、标记已处理。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::orchestrator::Orchestrator;
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use crate::native_theme::{self as theme, ButtonKind};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WS_MAXIMIZEBOX, WS_THICKFRAME,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
+        GetWindowLongPtrW, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW,
+        SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+        CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, LB_ADDSTRING, LB_GETCURSEL,
+        LB_RESETCONTENT, MB_ICONINFORMATION, MB_OK, SW_SHOW, WM_COMMAND, WM_CREATE, WM_DESTROY,
+        WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+
+    const CLASS_NAME: &str = "LanSyncConflicts";
+    const CLIENT_W: i32 = 800;
+    const CLIENT_H: i32 = 520;
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    fn set_text(hwnd: HWND, text: &str) {
+        let wide = wide(text);
+        unsafe { SetWindowTextW(hwnd, wide.as_ptr()) };
+    }
+    fn message(parent: HWND, title: &str, body: &str) {
+        let title = wide(title);
+        let body = wide(body);
+        unsafe { MessageBoxW(parent, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+    }
+    fn move_to(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+        unsafe { theme::place(hwnd, x, y, w, h) };
+    }
+
+    fn paint(hwnd: HWND) {
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            theme::paint_dialog_shell(
+                hdc,
+                rc.right,
+                rc.bottom,
+                "冲突副本",
+                "双方同时修改时保留副本，可打开比对后标记已处理",
+            );
+            theme::draw_input_frame(hdc, 24, 84, 752, 330);
+            theme::draw_divider(hdc, 0, 456, CLIENT_W);
+            theme::paint_focus_outline(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    struct Ctx {
+        host: Arc<Orchestrator>,
+        hwnd: HWND,
+        list: HWND,
+        status: HWND,
+        rows: Vec<crate::store::Conflict>,
+    }
+
+    fn reload(ctx: &mut Ctx) {
+        ctx.rows = ctx.host.store.list_conflicts(None, 100).unwrap_or_default();
+        let state = ctx.host.snapshot();
+        let mut folder_names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if let Some(rows) = state.get("folders").and_then(|v| v.as_array()) {
+            for folder in rows {
+                if let (Some(id), Some(name)) = (
+                    folder.get("id").and_then(|v| v.as_str()),
+                    folder.get("name").and_then(|v| v.as_str()),
+                ) {
+                    folder_names.insert(id.to_string(), name.to_string());
+                }
+            }
+        }
+        unsafe { SendMessageW(ctx.list, LB_RESETCONTENT, 0, 0) };
+        for row in &ctx.rows {
+            let folder = folder_names
+                .get(&row.folder_id)
+                .cloned()
+                .unwrap_or_else(|| row.folder_id.clone());
+            let text = format!(
+                "{}  ·  {}  →  {}",
+                folder, row.relpath, row.conflict_path
+            );
+            let text = wide(&text);
+            unsafe { SendMessageW(ctx.list, LB_ADDSTRING, 0, text.as_ptr() as LPARAM) };
+        }
+        if !ctx.rows.is_empty() {
+            // 默认选中第一条冲突，操作按钮立即可用。
+            unsafe { SendMessageW(ctx.list, 0x0186, 0, 0) };
+        }
+        if ctx.rows.is_empty() {
+            set_text(ctx.status, "没有待处理的冲突。");
+        } else {
+            set_text(
+                ctx.status,
+                &format!(
+                    "共 {} 个冲突副本。确认内容已合并后可删除副本或标记已处理（不会删除磁盘文件）。",
+                    ctx.rows.len()
+                ),
+            );
+        }
+        refresh_buttons(ctx);
+    }
+
+    fn refresh_buttons(ctx: &Ctx) {
+        let has = selected(ctx).is_some();
+        unsafe { theme::enable_control(ctx.hwnd, 2301, has) };
+        unsafe { theme::enable_control(ctx.hwnd, 2302, has) };
+        unsafe { theme::enable_control(ctx.hwnd, 2303, has) };
+    }
+
+    fn selected(ctx: &Ctx) -> Option<&crate::store::Conflict> {
+        let index = unsafe { SendMessageW(ctx.list, LB_GETCURSEL, 0, 0) };
+        if index < 0 {
+            return None;
+        }
+        ctx.rows.get(index as usize)
+    }
+
+    fn open(ctx: &Ctx, use_conflict: bool) {
+        let Some(row) = selected(ctx) else {
+            message(ctx.hwnd, "冲突副本", "请先选中一条冲突。");
+            return;
+        };
+        let path = if use_conflict {
+            &row.conflict_path
+        } else {
+            &row.relpath
+        };
+        if !ctx.host.reveal(&row.folder_id, Some(path)) {
+            message(ctx.hwnd, "打开失败", "找不到文件或文件已被移走。");
+        }
+    }
+
+    fn resolve(ctx: &mut Ctx) {
+        let Some(row) = selected(ctx) else {
+            message(ctx.hwnd, "冲突副本", "请先选中一条冲突。");
+            return;
+        };
+        let id = row.id;
+        ctx.host.resolve_conflict(id);
+        reload(ctx);
+    }
+
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_CREATE {
+            let create = l as *const CREATESTRUCTW;
+            let ptr = (*create).lpCreateParams as *mut Ctx;
+            if ptr.is_null() {
+                return -1;
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+            (*ptr).hwnd = hwnd;
+            theme::apply_dialog(hwnd);
+            return 0;
+        }
+        if let Some(result) = theme::handle_common(hwnd, msg, w, l) {
+            return result;
+        }
+        if msg == WM_PAINT {
+            paint(hwnd);
+            return 0;
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Ctx;
+        if ptr.is_null() {
+            return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+        }
+        let ctx = &mut *ptr;
+        match msg {
+            WM_COMMAND => {
+                let id = w & 0xffff;
+                let code = (w >> 16) & 0xffff;
+                if id == 2300 && code == 1 {
+                    refresh_buttons(ctx);
+                    return 0;
+                }
+                if id == 2300 && code == 2 {
+                    // 双击列表项：直接打开冲突副本
+                    open(ctx, true);
+                    return 0;
+                }
+                match id {
+                    2301 => open(ctx, true),
+                    2302 => open(ctx, false),
+                    2303 => resolve(ctx),
+                    2304 => {
+                        unsafe { DestroyWindow(hwnd) };
+                    }
+                    _ => {}
+                }
+                0
+            }
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+        }
+    }
+
+    pub(super) fn run(host: Arc<Orchestrator>, parent: HWND) -> bool {
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = wide(CLASS_NAME);
+            if !REGISTERED.swap(true, Ordering::SeqCst) {
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfnWndProc: Some(proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: instance,
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                    hbrBackground: theme::bg_brush() as _,
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class.as_ptr(),
+                };
+                RegisterClassW(&wc);
+            }
+            let mut ctx = Box::new(Ctx {
+                host,
+                hwnd: std::ptr::null_mut(),
+                list: std::ptr::null_mut(),
+                status: std::ptr::null_mut(),
+                rows: Vec::new(),
+            });
+            let ptr = &mut *ctx as *mut Ctx;
+            let title = wide("LanSync 冲突副本");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX,
+                0,
+                0,
+                theme::px(780),
+                theme::px(540),
+                parent,
+                std::ptr::null_mut(),
+                instance,
+                ptr as *const core::ffi::c_void,
+            );
+            if hwnd.is_null() {
+                return false;
+            }
+            theme::fit_client_size(hwnd, CLIENT_W, CLIENT_H);
+            theme::center_window(hwnd, parent);
+            ctx.list = theme::create_listbox_id(hwnd, 2300);
+            move_to(ctx.list, 26, 86, 748, 326);
+            ctx.status = theme::create_label(hwnd, "");
+            theme::place(ctx.status, 24, 420, 752, 22);
+            theme::create_button(hwnd, "打开副本", 344, 470, 100, 32, 2301, ButtonKind::Secondary);
+            theme::create_button(hwnd, "打开原文件", 452, 470, 108, 32, 2302, ButtonKind::Secondary);
+            theme::create_button(hwnd, "标记已处理", 568, 470, 112, 32, 2303, ButtonKind::Primary);
+            theme::create_button(hwnd, "关闭", 688, 470, 88, 32, 2304, ButtonKind::Secondary);
+            reload(&mut ctx);
+            ShowWindow(hwnd, SW_SHOW);
+            theme::focus_control(ctx.list);
+            // 默认回车打开冲突副本，避免直接标记已处理。
+            theme::run_modal_loop(hwnd, parent, 2301);
+            drop(ctx);
+            true
+        }
+    }
+}
+
+pub fn run(host: Arc<Orchestrator>, parent: isize) -> bool {
+    #[cfg(windows)]
+    {
+        return imp::run(host, parent as _);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (host, parent);
+        false
+    }
+}
