@@ -66,7 +66,6 @@ impl RunFlags {
 pub fn run(args: &[String]) -> Result<i32> {
     let flags = RunFlags::parse(args);
     let data_dir = resolve_data_dir(flags.data_dir.as_deref());
-    let default_dir = flags.data_dir.is_none() && std::env::var("LANSYNC_HOME").is_err();
     std::fs::create_dir_all(&data_dir)
         .map_err(|err| anyhow!("无法创建数据目录 {}：{err}", data_dir.display()))?;
     // 先抢单实例锁：迁移、配置加载保存、日志初始化都必须在锁内，
@@ -79,11 +78,9 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
         return Ok(0);
     }
-    let migrated_from = if default_dir {
-        crate::util::migrate_legacy_data(&data_dir)
-    } else {
-        None
-    };
+    // 1.0.0 是全新同步协议（signed-v2）与原生界面：不再自动导入旧版
+    // %LOCALAPPDATA%/ProgramData 数据，避免把旧文件夹、旧设备、旧台账带进新版本。
+    // 旧数据由用户自行清理；本版本所有运行数据只写程序目录下的 data/。
     let cfg = Config::load(&data_dir).map_err(|err| {
         eprintln!("启动失败：{err:#}");
         crate::logging::bootstrap(
@@ -93,14 +90,10 @@ pub fn run(args: &[String]) -> Result<i32> {
         err
     })?;
     logging::init(&cfg.log_dir(), true);
+    #[cfg(windows)]
+    crate::native_theme::set_theme_mode(&cfg.theme);
     logging::info("lansync", &format!("LanSync {} 启动", crate::VERSION));
     logging::info("lansync", &format!("数据目录：{}（日志：{}）", cfg.data_dir.display(), cfg.log_dir().join("lansync.log").display()));
-    if let Some(old) = &migrated_from {
-        logging::info(
-            "lansync",
-            &format!("已从旧数据目录迁移配置与台账：{} -> {}", old.display(), data_dir.display()),
-        );
-    }
 
     let enable_ui = !flags.no_ui;
     let host = Orchestrator::new(
@@ -273,14 +266,10 @@ fn focus_existing(cfg: &Config) -> bool {
             Ok(_) => {}
             Err(_) => {}
         }
-        // 无窗口实例（--no-window/后台/服务）：回退打开它的浏览器界面。
-        let root_url = format!("{base}/?t={token}");
-        if let Ok(response) = agent.get(&root_url).call() {
-            if response.status() == 200 {
-                open_url(&root_url);
-                return true;
-            }
-        }
+        // 身份已匹配（同 app/device_id/data_dir）：已经找到正在运行的实例。
+        // 无窗口/后台/服务模式下唤不回界面属正常，直接结束即可；不能再继续
+        // 探测后续端口（10 多个关闭端口会把二次启动拖慢近 20 秒）。
+        return false;
     }
     false
 }
@@ -448,9 +437,6 @@ pub fn run_as_service(args: &[String]) -> Result<i32> {
         Some(value) => crate::util::resolve_path(Path::new(value)),
         None => crate::util::portable_data_dir(),
     };
-    if explicit.is_none() {
-        let _ = crate::util::migrate_legacy_data(&data_dir);
-    }
     std::fs::create_dir_all(&data_dir)?;
     crate::service_windows::run_service(&data_dir)?;
     Ok(0)

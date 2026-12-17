@@ -58,16 +58,19 @@ mod imp {
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
+            let (content_w, content_h) = theme::scroll_content_size(hwnd, rc.right, rc.bottom);
+            let saved = theme::scroll_paint_begin(hwnd, hdc);
             theme::paint_dialog_shell(
                 hdc,
-                rc.right,
-                rc.bottom,
+                content_w,
+                content_h,
                 "软件更新",
                 "检查并安装新版本，下载后自动校验 SHA-256",
             );
             theme::draw_input_frame(hdc, 24, 132, 592, 270);
             theme::draw_divider(hdc, 0, 418, CLIENT_W);
             theme::paint_focus_outline(hwnd, hdc);
+            theme::scroll_paint_end(hdc, saved);
             EndPaint(hwnd, &ps);
         }
     }

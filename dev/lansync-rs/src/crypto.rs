@@ -73,6 +73,26 @@ impl SessionCipher {
             .decrypt(Nonce::from_slice(&nonce), data)
             .map_err(|_| "decrypt failed".to_string())
     }
+
+    /// 带附加认证数据（AAD）的加密：用于把明文帧头（长度/kind/sid）纳入认证，
+    /// 防止中间人翻转 kind 或改写流号而不被发现。counter 语义与不带 AAD 版本一致。
+    pub fn encrypt_aad(&mut self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+        use chacha20poly1305::aead::Payload;
+        let nonce = Self::make_nonce(self.tx_counter);
+        self.tx_counter = self.tx_counter.checked_add(1).ok_or("nonce exhausted")?;
+        self.tx
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: data, aad })
+            .map_err(|_| "encrypt failed".to_string())
+    }
+
+    pub fn decrypt_aad(&mut self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+        use chacha20poly1305::aead::Payload;
+        let nonce = Self::make_nonce(self.rx_counter);
+        self.rx_counter = self.rx_counter.checked_add(1).ok_or("nonce exhausted")?;
+        self.rx
+            .decrypt(Nonce::from_slice(&nonce), Payload { msg: data, aad })
+            .map_err(|_| "decrypt failed".to_string())
+    }
 }
 
 #[cfg(test)]

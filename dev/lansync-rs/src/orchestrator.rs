@@ -1480,6 +1480,12 @@ impl Orchestrator {
             if let Some(value) = patch.get("update_enabled").and_then(|v| v.as_bool()) {
                 next.update_enabled = value;
             }
+            if let Some(value) = patch.get("theme") {
+                match value.as_str() {
+                    Some(text) => next.theme = crate::config::normalize_theme(text).to_string(),
+                    None => return Err(anyhow!("theme 必须是字符串")),
+                }
+            }
             if let Some(repo) = patch.get("update_repo").and_then(|v| v.as_str()) {
                 let repo = repo.trim();
                 let re = Regex::new(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").unwrap();
@@ -1525,6 +1531,8 @@ impl Orchestrator {
             discovery_after = next.discovery_enabled;
             *cfg = next;
         }
+        // 主题不在这里直接改 UI：原生窗口在下一次 refresh 时读取 config.theme
+        // 并在 UI 线程应用，避免 Web API 的后台线程删除 GDI 画刷。
         self.enable_discovery
             .store(discovery_after, Ordering::SeqCst);
         if clear_matcher {
@@ -1584,10 +1592,23 @@ impl Orchestrator {
             return Err(anyhow!("不是 LanSync 配置文件（缺少必要字段）"));
         }
         let data_dir = self.data_dir();
+        // 旧版（重构前）配置没有设备身份密钥：协议已升级为 signed-v2，
+        // 旧设备授权与邀请在新版里不可用，导入时只保留文件夹/设备名等
+        // 用户配置，丢弃旧的对端授权与共享邀请，避免界面出现永久“等待设备”。
+        let legacy_format = !obj.contains_key("device_key") && !obj.contains_key("peer_keys");
         let mut imported = Config::from_value(&value, &data_dir)
             .map_err(|err| anyhow!("解析配置失败：{err}"))?;
         if imported.cluster_secret.trim().chars().count() < 6 {
             return Err(anyhow!("配置里的配对码无效（至少 6 个字符）"));
+        }
+        if legacy_format {
+            for folder in &mut imported.folders {
+                folder.peers.clear();
+                folder.pending.clear();
+            }
+            imported.share_offers.clear();
+            imported.share_notices.clear();
+            imported.peer_aliases.clear();
         }
         imported.ensure_identity();
         let data_resolved = crate::util::resolve_path(&data_dir);
@@ -1643,6 +1664,11 @@ impl Orchestrator {
             imported.ui_bind = cfg.ui_bind.clone();
             imported.ui_port = cfg.ui_port;
             imported.sync_port = cfg.sync_port;
+            // 主题是本机界面偏好，不随导入的旧配置（可能没有该字段）重置。
+            imported.theme = cfg.theme.clone();
+            // 自动更新仓库是本机安全配置，不能被导入的配置改走（否则可被
+            // 指向第三方仓库并下发恶意更新）。
+            imported.update_repo = cfg.update_repo.clone();
             // 本机设备私钥与已绑定对端公钥不随旧配置导入而更换：
             // 旧配置不含设备密钥，换成新密钥会让已授权对端全部拒绝本机连接。
             if !cfg.device_key.is_empty() {
@@ -2867,8 +2893,31 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("至少 6"), "{err}");
         assert_eq!(host.snapshot()["config"]["device_name"], "before");
+        let err = host
+            .update_settings(&json!({"theme": 1}))
+            .unwrap_err();
+        assert!(err.to_string().contains("theme"), "{err}");
         let disk = Config::load(&data).unwrap();
         assert_eq!(disk.device_name, "before");
+        assert_eq!(disk.theme, "system");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_setting_persists_and_normalizes() {
+        let dir = crate::testutil::test_dir("settings-theme");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut cfg = Config::new(data.clone());
+        cfg.ensure_identity();
+        cfg.save().unwrap();
+        let host = Orchestrator::new(cfg, "test", false, Some(false), 5.0).unwrap();
+        host.update_settings(&json!({"theme": "dark"})).unwrap();
+        assert_eq!(host.snapshot()["config"]["theme"], "dark");
+        assert_eq!(Config::load(&data).unwrap().theme, "dark");
+        // 未知值统一回退到跟随系统。
+        host.update_settings(&json!({"theme": "blue"})).unwrap();
+        assert_eq!(host.snapshot()["config"]["theme"], "system");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2967,6 +3016,8 @@ mod tests {
                 "旧配置里的对端公钥不应覆盖本机绑定表"
             );
             assert_eq!(cfg.ignore_patterns, vec!["*.bak".to_string()]);
+            assert_eq!(cfg.theme, "system", "导入配置不应覆盖本机主题");
+            assert_eq!(cfg.update_repo, "realiven/lan-sync", "导入配置不应改走其它更新仓库");
             assert_eq!(cfg.folders[0].id, "f1");
             assert_eq!(cfg.scan_interval, 10.0, "旧版 3 秒默认值应迁移到 10 秒");
         }
@@ -2992,6 +3043,49 @@ mod tests {
         assert!(host.import_config_file(&duplicate).is_err());
         // 导入失败不应破坏当前配置
         assert_eq!(host.cfg.read().unwrap().device_name, "旧电脑");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_legacy_config_drops_old_device_authorizations() {
+        let dir = crate::testutil::test_dir("config-import-legacy");
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let mut cfg = Config::new(dir.join("data"));
+        cfg.ensure_identity();
+        cfg.save().unwrap();
+        let host = Orchestrator::new(cfg, "test", false, Some(false), 5.0).unwrap();
+        let legacy = dir.join("legacy.json");
+        std::fs::write(
+            &legacy,
+            serde_json::to_string(&json!({
+                "version": 1,
+                "device_id": "e".repeat(32),
+                "device_name": "旧电脑",
+                "cluster_secret": "secret123",
+                "folders": [{
+                    "id": "f1",
+                    "path": shared.to_string_lossy(),
+                    "name": "旧共享",
+                    "enabled": true,
+                    "peers": ["old-peer"],
+                    "pending": ["pending-peer"]
+                }],
+                "share_offers": [{"folder_id": "f1", "name": "旧邀请",
+                                  "peer_id": "old-peer", "peer_name": "旧设备"}],
+                "peer_aliases": {"old-peer": "旧设备"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        host.import_config_file(&legacy).unwrap();
+        let cfg = host.cfg.read().unwrap();
+        assert_eq!(cfg.folders[0].name, "旧共享");
+        assert!(cfg.folders[0].peers.is_empty(), "旧设备授权不应带入新版");
+        assert!(cfg.folders[0].pending.is_empty());
+        assert!(cfg.share_offers.is_empty());
+        assert!(cfg.peer_aliases.is_empty());
+        drop(cfg);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

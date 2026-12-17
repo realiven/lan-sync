@@ -14,13 +14,17 @@
 
 - **发布包只含 `lan-sync.exe`**：2026-12-14 起不再提供 `LanSync.exe` 兼容副本，所有电脑按全新安装处理。
 - **Windows 服务名 / 登录自启注册名 `LanSync`**：用于服务管理器与自启项识别。
-- **数据目录**：全部运行时文件都在程序目录 `data\` 下（`<exe 所在目录>\data`：config.json、state.db、logs、exports、downloads、update、trash、tmp）；旧的 `%LOCALAPPDATA%\LanSync`（用户）/ `C:\ProgramData\LanSync`（服务）仅在首次启动且 `data\config.json` 不存在时复制迁移（只复制不删除），不再写入。
+- **数据目录**：全部运行时文件只在程序目录 `data\` 下（`<exe 所在目录>\data`）：
+  - `config.json`（设备名/配对码/共享文件夹/忽略规则/`theme`）、`state.db`（含 `-wal`/`-shm`）
+  - `logs\`、`tmp\`（含 `resume\`）、`trash\`、`update\`、`exports\`
+  - `lansync.lock`、`.native-window.json`、`.shortcut-created`、托盘/快捷方式图标缓存
+  - 1.0.0 起**不再读取、不再迁移** `%LOCALAPPDATA%\LanSync` 或 `C:\ProgramData\LanSync`；旧版运行数据由用户清理，新版本不依赖系统目录。
 
 ## 目录约定
 
 - `dev/lansync-rs/`：Rust 源码、单元测试、构建脚本、内嵌前端资源（唯一源码区）
 - `.runtime/`：测试运行时根（`runs/ cache/ tmp/`），已 `.gitignore`；所有测试数据、报告、截图只放这里
-- 在用版：用户已安装 1.0.0（`D:\apps-portable\lan-sync\lan-sync.exe`，数据目录 `%LOCALAPPDATA%\LanSync`）；**只读，不启动、不改动、不写数据**，升级由用户自行完成
+- 在用版：用户当前便携版 `D:\apps-portable\lan-sync-portable\lan-sync.exe`（数据在 `data\`）；除非用户明确要求，**测试不启动、不改动、不写数据**，升级由用户自行完成
 - `dist/`：构建产物（已 `.gitignore`，不入库）
 - **项目根不设 `test/`，也不设 `TEST-PROMPT.md`**：Rust 单测源码在 `dev/lansync-rs/src/**/tests`，入库维护；测试规则即本文件
 
@@ -32,22 +36,22 @@
 
 | 项 | 值 |
 |---|---|
-| 测试对象 | 开发版：`dist/lan-sync.exe` 拷贝到 `.runtime/cache/` 后启动 ｜ 发布件：Release 便携包 ｜ 在用版：已安装 1.0.0（只读，不启动） |
-| 启动方式 | 复制 `dist/lan-sync.exe` → `.runtime/cache/<副本>/lan-sync-test.exe`，带 `--data-dir <测试目录> --no-tray --no-browser --no-discovery`，测试端口 `18787/18788/18789`（备用 `18797/18798/18799`），绝不直接启动 `dist/` 原件 |
+| 测试对象 | 开发版：`dist/lan-sync.exe` 拷贝到 `.runtime/cache/` 后启动 ｜ 发布件：Release 便携包 ｜ 在用版：用户便携版（只读，不启动） |
+| 启动方式 | 复制 `dist/lan-sync.exe` → `.runtime/cache/<副本>/lan-sync-test.exe`，带 `--data-dir <测试目录> --no-tray --no-discovery`（只测同步/接口时再加 `--no-browser`；它会关闭原生窗口），测试端口 `18787/18788/18789`（备用 `18797/18798/18799`），绝不直接启动 `dist/` 原件 |
 | 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
 | 重点用例 | P0-01…P0-27（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
-| 项目基线 | 版本 `1.0.0`（2026-12-16，重构版 + v5 + UI 两轮大修 + 非 UI 审计修复 + 安全与生命周期加固 + 遗留项收尾）：单测 169 通过 / 1 ignored、selftest 61/61、隐藏桌面界面冒烟 27/27、非 UI 审计专项 13/13、发布件冒烟 9/9、P1 专项 25/25、P1-13 只读目录 3/3、身份冒充端到端 3/3、加密发现端到端 3/3、托盘真实图标 7/7、SSE/设置持久化 4/4、全窗口浅/深截图 16 张居中偏差 0–0.5px、空闲 5 分钟 CPU 0.052% 单核 / 工作集 12.2MB / 私有 2.2MB / 6 个自有线程、干净退出；自有常驻线程 7（窗口）/6（headless）；UI 走查清单 `dev/lansync-rs/docs/UI-100-FIXES.md`、`dev/lansync-rs/docs/UI-100-FIXES-2.md`；审计报告 `.runtime/runs/20261216-1326-non-ui-audit/`，加固报告 `.runtime/runs/20261216-2025-hardening/`，遗留项收尾 `.runtime/runs/20261216-2115-leftovers/`，质量复查 `.runtime/runs/20261216-2145-quality/`，不安全函数清理 `.runtime/runs/20261216-2323-unsafe-cleanup/` |
+| 项目基线 | 版本 `1.0.1`（2026-12-17，重构版 + v5 + UI 两轮大修 + 非 UI 审计修复 + 安全与生命周期加固 + 遗留项收尾 + 小窗口/主题/数据目录收尾 + 内核缺陷修复 + 弹窗自适应滚动）：单测 176 通过 / 1 ignored（lib 174 + bin 2）、selftest 61/61、隐藏桌面界面冒烟 27/27、极小工作区弹窗滚动隐藏桌面校验 81/81（debug + release，含 150%/768p 与窄工作区纵/横滚动、滚轮、Tab 焦点自动滚入视口）、常规隐藏桌面回归 12/12、发布件冒烟全部 PASS（第二实例 0.03 秒退出）、非 UI 审计专项 13/13、发布件冒烟 9/9、P1 专项 25/25、P1-13 只读目录 3/3、身份冒充端到端 3/3、加密发现端到端 3/3、托盘真实图标 7/7、SSE/设置持久化 4/4、全窗口浅/深截图 16 张居中偏差 0–0.5px、小窗/主题隐藏桌面截图 7 张（主窗口默认 800×560、最小 740×500、设置 640×530，浅/深 + 最小空状态）、空闲 5 分钟 CPU 0.052% 单核 / 工作集 12.2MB / 私有 2.2MB / 6 个自有线程、干净退出；自有常驻线程 7（窗口）/6（headless）；UI 走查清单 `dev/lansync-rs/docs/UI-100-FIXES.md`、`dev/lansync-rs/docs/UI-100-FIXES-2.md`；审计报告 `.runtime/runs/20261216-1326-non-ui-audit/`，加固报告 `.runtime/runs/20261216-2025-hardening/`，遗留项收尾 `.runtime/runs/20261216-2115-leftovers/`，质量复查 `.runtime/runs/20261216-2145-quality/`，不安全函数清理 `.runtime/runs/20261216-2323-unsafe-cleanup/`，小窗/主题收尾 `.runtime/runs/20261217-0210-ui-compact/`，弹窗滚动与内核修复 `.runtime/runs/20261217-1430-dialog-scroll/` |
 
 ### 项目事实
 
 | 项 | 值 |
 |---|---|
 | 源码 | `dev/lansync-rs/src/`（Rust 2021，crate `lansync`） |
-| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 169 项通过 + 1 ignored） |
+| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 176 项通过 + 1 ignored：lib 174 + bin 2） |
 | 构建 | `dev/lansync-rs/scripts/build.ps1` → `dist/lan-sync.exe`、`dist/SHA256SUMS.txt`（一行）、`dist/lan-sync-portable-<版本>.zip`；**binutils 依赖 mingw 运行库**：`as.exe`/`dlltool.exe` 需要 `libintl-8.dll`、`libzstd.dll`、`libiconv-2.dll`，缺了在链接阶段报 `0xC0000135`，可从 `C:\Program Files\Git\ucrt64\bin` 复制进 `~/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/` |
 | 工具链 | 仅 `x86_64-pc-windows-gnu`；无 MSVC、无 NSIS；SQLite 动态加载 `winsqlite3.dll`，不需要 C 编译器 |
 | 端口 | 产品 `127.0.0.1:8787`、同步 `8788`、发现 `8789`；测试用 `18787/18788/18789` |
-| 数据目录 | 产品：`<exe 所在目录>\data`（全部运行时文件在程序目录内，不写系统目录/下载目录/临时目录）；旧 `%LOCALAPPDATA%\LanSync` / `C:\ProgramData\LanSync` 只用于首次启动迁移复制；测试只写 `.runtime/cache/` 或 `--data-dir` 指定的 `.runtime/` 目录 |
+| 数据目录 | 产品：`<exe 所在目录>\data`（全部运行时文件在程序目录内，不写系统目录/下载目录/临时目录）；1.0.0 起不读取/迁移 `%LOCALAPPDATA%\LanSync` / `C:\ProgramData\LanSync`；测试只写 `.runtime/cache/` 或 `--data-dir` 指定的 `.runtime/` 目录 |
 | 版本来源 | `dev/lansync-rs/Cargo.toml` 单一来源；`/api/state` 用 `env!("CARGO_PKG_VERSION")`；`CHANGELOG.md` 同步记录 |
 | 同步协议 | 当前最高 v5（文件 + 目录清单 + 文件夹会话互斥 + 共享邀请 + 分桶摘要 + 大文件块级续传/差分）。握手要求 `auth: signed-v2`：完整 hello/challenge transcript（含 `protocol_max`、文件夹、摘要、分桶摘要、`device_pub`、端口、nonce）经 HMAC-SHA256 绑定，并由每设备 ECDSA P-256 私钥签名（Windows CNG），会话密钥派生也混入 transcript；旧版未签名握手直接拒绝（不再是静默降级）。`config.json` 保存本机 `device_key` 与已授权设备的 `peer_keys`（device_id→公钥）；授权/待授权设备首次合法握手自动绑定公钥，之后同 device_id 但公钥不符一律拒绝；未授权陌生设备不写入绑定表。`folder_busy` 只发给 v3+，`share_*` 只发给 v4，`bucket_digests`/`buckets`/`blocks`/`push_need`/`pull_plan`/`pull_need` 只发给 v5。1.0.0 起清单条目追加可选第 5 项 `seen`、`delete` 追加可选 `deleted_at`；v5 对已有墓碑又出现在磁盘的文件一律按 `seen=false` 通告。冲突副本清理只删除本程序登记在台账中的副本，不误删用户同名的「冲突副本」文件。UDP 发现报文用 `cluster_secret` 经 HKDF 派生的密钥做 ChaCha20-Poly1305 加密+认证（线格式 `LS2 + 12B nonce + 密文`），不明文广播 `device_id`/文件夹清单，错误口令或篡改/旧明文报文直接忽略。断点文件 `<data_dir>\tmp\resume`，7 天清理 |
 | 仓库 | `realiven/lan-sync`；**无 CI，全部验证必须本地完成**；`cargo clippy --release` 0 error（仅剩风格类 warning） |
@@ -87,7 +91,7 @@ $p.Id | Set-Content "$run\pid.txt"
 
 exe 冒烟：拷贝 `dist/lan-sync.exe` → `.runtime/cache/exe-smoke/`，记录 SHA256；验证版本、无令牌 401、正确令牌 200、favicon 200、单实例、退出干净、副本哈希不变、日志无令牌/口令。
 
-数据快照（仅专项要求时，只读）：从在用版数据目录（v1.0.2+ 为 `<exe 所在目录>\data`，旧版为 `%LOCALAPPDATA%\LanSync` / 服务 `C:\ProgramData\LanSync`）只复制 `config.json`、`state.db` 到 `.runtime/cache/data-snapshot/`；`state.db` 被占用则改用空数据。不复制日志/更新/锁文件与共享内容；不写回；用完删除；报告注明来源/时间/清单。
+数据快照（仅专项要求时，只读）：从在用版 `<exe 所在目录>\data` 只复制 `config.json`、`state.db` 到 `.runtime/cache/data-snapshot/`；`state.db` 被占用则改用空数据。不复制日志/更新/锁文件与共享内容；不写回；用完删除；报告注明来源/时间/清单。
 
 ### P0（每次必覆盖）
 
@@ -95,7 +99,7 @@ exe 冒烟：拷贝 `dist/lan-sync.exe` → `.runtime/cache/exe-smoke/`，记录
 |---|---|---|
 | P0-01 | 产物完整性 | `lan-sync.exe` + `SHA256SUMS.txt` 齐全且匹配；便携 zip 可解压 |
 | P0-02 | 版本一致 | `Cargo.toml` / `CHANGELOG.md` / `/api/state` 三处一致 |
-| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 169 通过 + 1 ignored） |
+| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 176 通过 + 1 ignored：lib 174 + bin 2） |
 | P0-04 | 端到端自检 | `selftest` 全 PASS、退出码 0（当前 61 项，含三节点两文件夹并发、共享邀请/拒绝/撤销、空闲日志降噪、回收区恢复后再同步、手动放回（含发起方 A 场景）、同名修改大小不变、3MiB 块协商续传、回收区单条删除/清空） |
 | P0-05 | exe 冒烟 | 版本、401/200、静态/favicon 200、单实例、干净退出、副本哈希不变 |
 | P0-06 | 双节点演示 | `demo --duration 45`：A/B 双向同步；24MB 文件进度到 100% |
@@ -131,7 +135,7 @@ P2-01 托盘（需桌面会话）· P2-02 桌面图标只建一次 · P2-03 配�
 
 > 无桌面会话或涉及系统级注册时标「未覆盖」，不能算通过。
 
-### 已知缺陷与限制（1.0.0）
+### 已知缺陷与限制（1.0.1）
 
 - 目录删除/重命名通过协议 v2 的目录清单传播；非空目录仍不会被删（文件先同步、空目录后清）。
 - 多设备并发按文件夹会话串行（协议 v3+），所有现行对端均支持；同步会话占用文件夹期间后台扫描会跳过后在会话结束时补扫。
@@ -143,7 +147,8 @@ P2-01 托盘（需桌面会话）· P2-02 桌面图标只建一次 · P2-03 配�
 - 设备离线超过墓碑保留期（默认 30 天）后重新加入，期间被删除的文件可能被带回。
 - 文件夹默认不授权任何设备：发起方勾选设备后，接收方必须接受共享邀请才会同步；取消勾选会通知对方撤销。
 - 目录同步只传播“存在/不存在”，不同步目录权限与时间戳。
-- 深色模式跟随系统「应用模式」，在进程启动时读取；运行中切换系统主题需重启程序。弹窗里的滚动条/系统消息框仍是 Windows 原生样式。
+- 主题在「设置」里选择跟随系统/浅色/深色，保存后立即生效；跟随系统时运行中切换系统深浅色会即时刷新。弹窗里的滚动条/系统消息框仍是 Windows 原生样式。
+- 小工作区弹窗自动滚动：弹窗外框夹紧到显示器工作区，内容超出时出现纵向/横向滚动条（滚轮、Shift+滚轮、Tab 焦点自动滚入视口）；测试钩子 `LANSYNC_TEST_WORK_W/H` 可缩小工作区模拟 1366×768@150% 等极小屏幕（仅测试用，不影响正常启动）。系统消息框仍为 Windows 原生样式。
 - 进程线程总数包含 Windows 输入法/DWM/GDI 等系统线程（有窗口时明显更多）；程序自有常驻线程为 7（窗口）/6（headless）。
 - 无 CI；桌面交互需桌面会话；真多机需用户批准。
 - 每轮记录：`.runtime/runs/<YYYYMMDD-HHMM>-<scope>/`（`run.json`、`report.md`、`evidence/`、`logs/`），收尾跑 `audit.py` 门禁，报告含「门禁」节。

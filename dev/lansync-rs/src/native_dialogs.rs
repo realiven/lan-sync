@@ -72,14 +72,17 @@ mod imp {
 
 // ------------------------------------------------------------------ 设置
     const SETTINGS_W: i32 = 640;
-    const SETTINGS_H: i32 = 680;
+    const SETTINGS_H: i32 = 530;
+    const THEME_SYSTEM_ID: usize = 2031;
+    const THEME_LIGHT_ID: usize = 2032;
+    const THEME_DARK_ID: usize = 2033;
     const CARD_X: i32 = 24;
     const CARD_W: i32 = 592;
     const LABEL_X: i32 = 44;
     const LABEL_W: i32 = 108;
     const FIELD_X: i32 = 164;
     const FIELD_W: i32 = 432;
-    const FIELD_H: i32 = 34;
+    const FIELD_H: i32 = 30;
     const SECRET_W: i32 = 296;
 
     fn copy_to_clipboard(parent: HWND, text: &str) -> bool {
@@ -167,6 +170,7 @@ mod imp {
             .filter(|line| !line.is_empty())
             .collect();
         let update_enabled = unsafe { theme::checked(ctx.update) };
+        let theme_mode = selected_theme(ctx.hwnd);
         let patch = json!({
             "device_name": name,
             "cluster_secret": secret,
@@ -174,6 +178,7 @@ mod imp {
             "max_concurrency": concurrency,
             "ignore_patterns": patterns,
             "update_enabled": update_enabled,
+            "theme": theme_mode,
         });
         match ctx.host.update_settings(&patch) {
             Ok(_) => {
@@ -184,6 +189,29 @@ mod imp {
         let _ = &ctx.data_dir;
     }
 
+    fn selected_theme(hwnd: HWND) -> &'static str {
+        unsafe {
+            let dark = GetDlgItem(hwnd, THEME_DARK_ID as i32);
+            if !dark.is_null() && theme::choice_selected(dark) {
+                return "dark";
+            }
+            let light = GetDlgItem(hwnd, THEME_LIGHT_ID as i32);
+            if !light.is_null() && theme::choice_selected(light) {
+                return "light";
+            }
+        }
+        "system"
+    }
+
+    fn select_theme(hwnd: HWND, active: usize) {
+        for id in [THEME_SYSTEM_ID, THEME_LIGHT_ID, THEME_DARK_ID] {
+            let control = unsafe { GetDlgItem(hwnd, id as i32) };
+            if !control.is_null() {
+                unsafe { theme::set_choice_selected(control, id == active) };
+            }
+        }
+    }
+
     /// 自绘设置窗口：统一头部 + 分组卡片 + 圆角输入框 + 焦点环。
     fn paint_settings(hwnd: HWND) {
         unsafe {
@@ -191,26 +219,28 @@ mod imp {
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
+            let (content_w, content_h) = theme::scroll_content_size(hwnd, rc.right, rc.bottom);
+            let saved = theme::scroll_paint_begin(hwnd, hdc);
             let p = theme::palette();
             let h2 = theme::ui_fonts().h2;
             let body = theme::ui_fonts().body;
             let small = theme::ui_fonts().small;
             let line = theme::DT_LEFT | theme::DT_VCENTER | theme::DT_SINGLELINE;
 
-            theme::paint_dialog_shell(hdc, rc.right, rc.bottom, "设置", "设备、同步与忽略规则");
+            theme::paint_dialog_shell(hdc, content_w, content_h, "设置", "设备、同步与忽略规则");
 
-            // 三张分组卡片：设备 / 同步 / 忽略规则
-            for (top, height) in [(84, 150), (242, 188), (444, 158)] {
+            // 三张分组卡片：设备 / 同步（含主题与更新） / 忽略规则
+            for (top, height) in [(72, 118), (196, 148), (350, 118)] {
                 theme::draw_card(hdc, CARD_X, top, CARD_W, height);
             }
-            theme::draw_text(hdc, "设备", CARD_X + 20, 98, 200, 22, p.text, h2, line);
-            theme::draw_text(hdc, "同步", CARD_X + 20, 256, 200, 22, p.text, h2, line);
-            theme::draw_text(hdc, "忽略规则", CARD_X + 20, 458, 200, 22, p.text, h2, line);
+            theme::draw_text(hdc, "设备", CARD_X + 20, 82, 200, 22, p.text, h2, line);
+            theme::draw_text(hdc, "同步", CARD_X + 20, 206, 200, 22, p.text, h2, line);
+            theme::draw_text(hdc, "忽略规则", CARD_X + 20, 360, 200, 22, p.text, h2, line);
             theme::draw_text(
                 hdc,
                 "每行一条，支持 ! 例外与 / 锚定",
                 CARD_X + 300,
-                458,
+                360,
                 CARD_W - 320,
                 22,
                 p.muted,
@@ -222,25 +252,27 @@ mod imp {
             let label = |text: &str, y: i32| {
                 theme::draw_text(hdc, text, LABEL_X, y, LABEL_W, FIELD_H, p.muted, body, line);
             };
-            label("设备名称 *", 130);
-            label("配对码 *", 176);
-            label("兜底扫描间隔（秒）", 292);
-            label("同时传输数（1–8）", 338);
-            theme::draw_text(hdc, "默认 60 秒，仅作兜底", 300, 292, 296, FIELD_H, p.muted, small, line);
-            theme::draw_text(hdc, "同时传输的任务数（1–8）", 300, 338, 296, FIELD_H, p.muted, small, line);
+            label("设备名称 *", 106);
+            label("配对码 *", 142);
+            label("兜底扫描间隔（秒）", 230);
+            label("同时传输数（1–8）", 266);
+            label("主题", 302);
+            theme::draw_text(hdc, "默认 10 秒，仅作兜底", 300, 230, 296, FIELD_H, p.muted, small, line);
+            theme::draw_text(hdc, "同时传输的任务数（1–8）", 300, 266, 296, FIELD_H, p.muted, small, line);
 
-            // 输入框圆角外框（内部由无边框 EDIT 子控件填充）
+            // 输入框圆角外框（内部由无边框 EDIT 子控件填充）；主题按钮为自绘分段选择
             for (x, y, w, h) in [
-                (FIELD_X, 130, FIELD_W, FIELD_H),
-                (FIELD_X, 176, SECRET_W, FIELD_H),
-                (FIELD_X, 292, 120, FIELD_H),
-                (FIELD_X, 338, 120, FIELD_H),
-                (44, 488, 552, 96),
+                (FIELD_X, 106, FIELD_W, FIELD_H),
+                (FIELD_X, 142, SECRET_W, FIELD_H),
+                (FIELD_X, 230, 120, FIELD_H),
+                (FIELD_X, 266, 120, FIELD_H),
+                (44, 382, 552, 74),
             ] {
                 theme::draw_input_frame(hdc, x, y, w, h);
             }
-            theme::draw_divider(hdc, 0, 618, SETTINGS_W);
+            theme::draw_divider(hdc, 0, 474, SETTINGS_W);
             theme::paint_focus_outline(hwnd, hdc);
+            theme::scroll_paint_end(hdc, saved);
             EndPaint(hwnd, &ps);
         }
     }
@@ -295,6 +327,9 @@ mod imp {
                     2004 => settings_import(ctx),
                     2005 => settings_generate(ctx),
                     2006 => settings_copy_secret(ctx),
+                    THEME_SYSTEM_ID | THEME_LIGHT_ID | THEME_DARK_ID => {
+                        select_theme(hwnd, (wparam & 0xffff) as usize);
+                    }
                     _ => {}
                 }
                 0
@@ -441,6 +476,13 @@ mod imp {
             }
             let state = host.snapshot();
             let config = state.get("config").cloned().unwrap_or(Value::Null);
+            if let Some(mode) = config.get("theme").and_then(|value| value.as_str()) {
+                theme::set_theme_mode(mode);
+                if !parent.is_null() {
+                    theme::apply_window(parent);
+                    windows_sys::Win32::Graphics::Gdi::InvalidateRect(parent, std::ptr::null(), 1);
+                }
+            }
             let get_str = |key: &str, fallback: &str| {
                 config
                     .get(key)
@@ -470,7 +512,7 @@ mod imp {
                 0,
                 0,
                 theme::px(656),
-                theme::px(730),
+                theme::px(662),
                 parent,
                 std::ptr::null_mut(),
                 instance,
@@ -484,33 +526,33 @@ mod imp {
             let card = theme::palette().card;
 
             ctx.name = theme::create_input(hwnd, "", false);
-            theme::place_input(ctx.name, FIELD_X, 130, FIELD_W, FIELD_H);
+            theme::place_input(ctx.name, FIELD_X, 106, FIELD_W, FIELD_H);
             let device_name = get_str("device_name", "");
             set_text(ctx.name, &device_name);
             theme::set_cue(ctx.name, "例如：书房电脑");
             theme::set_max_len(ctx.name, 32);
 
             ctx.secret = theme::create_input(hwnd, "", false);
-            theme::place_input(ctx.secret, FIELD_X, 176, SECRET_W, FIELD_H);
+            theme::place_input(ctx.secret, FIELD_X, 142, SECRET_W, FIELD_H);
             let secret = get_str("cluster_secret", "");
             set_text(ctx.secret, &secret);
             theme::set_cue(ctx.secret, "至少 6 位，其他设备填相同配对码");
             theme::set_max_len(ctx.secret, 128);
-            theme::create_button(hwnd, "生成", 468, 176, 62, FIELD_H, 2005, ButtonKind::Secondary);
-            theme::create_button(hwnd, "复制", 538, 176, 58, FIELD_H, 2006, ButtonKind::Secondary);
+            theme::create_button(hwnd, "生成", 468, 142, 62, FIELD_H, 2005, ButtonKind::Secondary);
+            theme::create_button(hwnd, "复制", 538, 142, 58, FIELD_H, 2006, ButtonKind::Secondary);
 
             ctx.scan = theme::create_input(hwnd, "", false);
-            theme::place_input(ctx.scan, FIELD_X, 292, 120, FIELD_H);
+            theme::place_input(ctx.scan, FIELD_X, 230, 120, FIELD_H);
             let scan = config
                 .get("scan_interval")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(60.0);
+                .unwrap_or(10.0);
             set_text(ctx.scan, &format!("{scan:.0}"));
             theme::set_cue(ctx.scan, "1–60");
             theme::set_max_len(ctx.scan, 5);
 
             ctx.concurrency = theme::create_input(hwnd, "", false);
-            theme::place_input(ctx.concurrency, FIELD_X, 338, 120, FIELD_H);
+            theme::place_input(ctx.concurrency, FIELD_X, 266, 120, FIELD_H);
             let concurrency = config
                 .get("max_concurrency")
                 .and_then(|v| v.as_i64())
@@ -519,10 +561,31 @@ mod imp {
             theme::set_cue(ctx.concurrency, "1–8");
             theme::set_max_len(ctx.concurrency, 2);
 
+            // 主题：跟随系统 / 浅色 / 深色（分段选择，保存后立即生效）
+            let theme_value = get_str("theme", "system");
+            let theme_value = crate::config::normalize_theme(&theme_value);
+            for (id, key, label, x) in [
+                (THEME_SYSTEM_ID, "system", "跟随系统", FIELD_X),
+                (THEME_LIGHT_ID, "light", "浅色", FIELD_X + 112),
+                (THEME_DARK_ID, "dark", "深色", FIELD_X + 224),
+            ] {
+                let choice = theme::create_choice(
+                    hwnd,
+                    label,
+                    x,
+                    302,
+                    104,
+                    FIELD_H,
+                    id,
+                    theme_value == key,
+                );
+                theme::set_choice_bg(choice, card);
+            }
+
             // 按视觉顺序创建控件，Tab 焦点顺序从上到下
             ctx.update = theme::create_checkbox(hwnd, "自动检查更新");
-            theme::set_check_bg(ctx.update, card);
-            place(ctx.update, FIELD_X, 384, 240, 24);
+
+            place(ctx.update, 272, 484, 150, 24);
             let update_enabled = config
                 .get("update_enabled")
                 .and_then(|v| v.as_bool())
@@ -530,7 +593,7 @@ mod imp {
             theme::set_checked(ctx.update, update_enabled);
 
             ctx.ignore = theme::create_input(hwnd, "", true);
-            theme::place_multiline_input(ctx.ignore, 44, 488, 552, 96);
+            theme::place_multiline_input(ctx.ignore, 44, 382, 552, 74);
             let patterns = config
                 .get("ignore_patterns")
                 .and_then(|v| v.as_array())
@@ -545,10 +608,10 @@ mod imp {
             set_text(ctx.ignore, &patterns);
             theme::set_max_len(ctx.ignore, 16384);
 
-            theme::create_button(hwnd, "检查更新", 24, 630, 104, 32, 2003, ButtonKind::Secondary);
-            theme::create_button(hwnd, "导入旧配置", 136, 630, 132, 32, 2004, ButtonKind::Secondary);
-            theme::create_button(hwnd, "保存", 432, 630, 88, 32, 2001, ButtonKind::Primary);
-            theme::create_button(hwnd, "取消", 528, 630, 88, 32, 2002, ButtonKind::Secondary);
+            theme::create_button(hwnd, "检查更新", 24, 484, 104, 32, 2003, ButtonKind::Secondary);
+            theme::create_button(hwnd, "导入旧配置", 136, 484, 132, 32, 2004, ButtonKind::Secondary);
+            theme::create_button(hwnd, "保存", 432, 484, 88, 32, 2001, ButtonKind::Primary);
+            theme::create_button(hwnd, "取消", 528, 484, 88, 32, 2002, ButtonKind::Secondary);
             ShowWindow(hwnd, SW_SHOW);
             theme::focus_control(ctx.name);
             run_modal(hwnd, parent, 2001);
@@ -732,10 +795,13 @@ mod imp {
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
-            theme::paint_dialog_shell(hdc, rc.right, rc.bottom, "回收区", "删除的文件先保留在这里，可恢复或永久删除");
+            let (content_w, content_h) = theme::scroll_content_size(hwnd, rc.right, rc.bottom);
+            let saved = theme::scroll_paint_begin(hwnd, hdc);
+            theme::paint_dialog_shell(hdc, content_w, content_h, "回收区", "删除的文件先保留在这里，可恢复或永久删除");
             theme::draw_input_frame(hdc, 24, 84, 852, 340);
             theme::draw_divider(hdc, 0, 458, 900);
             theme::paint_focus_outline(hwnd, hdc);
+            theme::scroll_paint_end(hdc, saved);
             EndPaint(hwnd, &ps);
         }
     }

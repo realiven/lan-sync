@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 use anyhow::{anyhow, Result};
 
 const SQLITE_OK: c_int = 0;
+const SQLITE_BUSY: c_int = 5;
+const SQLITE_LOCKED: c_int = 6;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_OPEN_READWRITE: c_int = 0x2;
@@ -302,10 +304,17 @@ impl Db {
             return Err(anyhow!("创建数据库备份失败"));
         }
         let mut rc;
+        let mut busy_retries = 0u32;
         loop {
             rc = unsafe { (api.backup_step)(backup, -1) };
             if rc == SQLITE_DONE {
                 break;
+            }
+            // 源库被写事务占用时备份返回 BUSY/LOCKED；短暂退避重试，而不是立刻失败。
+            if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) && busy_retries < 40 {
+                busy_retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                continue;
             }
             if rc != SQLITE_OK && rc != SQLITE_ROW + 1 {
                 break;

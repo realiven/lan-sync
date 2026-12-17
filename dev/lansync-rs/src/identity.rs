@@ -119,10 +119,10 @@ pub fn default_folder_id(path: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "folder".to_string());
     let slug = slugify(&base, 48);
-    if slug.is_empty() {
-        // 纯中文/emoji 目录名会被 slugify 清空；退化成固定 "folder" 会让所有这类目录
-        // 共用一个 folder id，跨设备互相同步到对方的目录里。改用目录名（小写）的短哈希，
-        // 同名目录仍得到同一标识，不同名目录不再撞车。
+    if slug.is_empty() || !base.is_ascii() {
+        // slugify 只保留 ASCII，含中文/emoji 的目录名会丢信息（「项目 A」和
+        // 「方案 A」都坍缩成 "a"）。改用完整名称（小写）的短哈希：同名目录
+        // 跨设备仍得到同一标识，不同名目录不再撞车；纯 ASCII 目录保持旧 slug。
         let digest = crate::hashing::hash_bytes(base.to_lowercase().as_bytes());
         format!("folder-{}", digest.chars().take(10).collect::<String>())
     } else {
@@ -147,7 +147,12 @@ mod tests {
 
     #[test]
     fn folder_id_slugging() {
-        assert_eq!(default_folder_id(r"C:\Work\项目 A"), "a");
+        let mixed_a = default_folder_id(r"C:\Work\项目 A");
+        let mixed_b = default_folder_id(r"C:\Work\方案 A");
+        assert_ne!(mixed_a, "a");
+        assert_ne!(mixed_a, mixed_b, "含中文的目录名不能塌缩成同一个 ASCII slug");
+        assert!(mixed_a.starts_with("folder-"), "{mixed_a}");
+        assert_eq!(mixed_a, default_folder_id(r"D:\Elsewhere\项目 A"));
         assert_eq!(default_folder_id(r"C:\Work\My Folder"), "my-folder");
         assert_eq!(normalize_folder_id("  ../Weird  Name! "), "weird-name");
         // 不同盘/不同路径的同名目录得到同一个标识（跨设备自动配对）。

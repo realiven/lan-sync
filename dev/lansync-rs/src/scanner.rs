@@ -224,7 +224,9 @@ pub fn scan_folder(
         .collect();
     missing.sort();
 
-    let cached_dirs = store.list_dirs(&folder.id).unwrap_or_default();
+    // 台账读取失败必须向上报错：吞掉错误会把目录缺失判定悄悄清空，
+    // 让对端据此误删目录或长期漏同步。
+    let cached_dirs = store.list_dirs(&folder.id)?;
     let mut missing_dirs: Vec<String> = cached_dirs
         .iter()
         .filter(|rel| !state.dirs.contains_key(*rel) && !covered(rel))

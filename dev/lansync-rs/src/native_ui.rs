@@ -31,10 +31,11 @@ mod imp {
         CreateWindowExW, DefWindowProcW, DispatchMessageW, DestroyWindow, GetClientRect,
         GetCursorPos, GetMessageW, GetWindowLongPtrW, GetSystemMetrics, GetWindowRect, KillTimer, LoadCursorW,
         MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW,
-        SetCursor, ShowWindow, TranslateMessage, IDC_ARROW, IDC_HAND, MB_ICONWARNING, MB_OK, SM_CXSCREEN,
-        SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_CLOSE, WM_CREATE, WM_DESTROY, MINMAXINFO,
+        SetCursor, ShowWindow, SystemParametersInfoW, TranslateMessage, IDC_ARROW, IDC_HAND,
+        MB_ICONWARNING, MB_OK, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, WM_CLOSE,
+        WM_CREATE, WM_DESTROY, MINMAXINFO,
         WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE,
-        WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        WM_ERASEBKGND, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     const CLASS_NAME: &str = "LanSyncNativeMain";
@@ -42,6 +43,7 @@ mod imp {
     const WM_DROPFILES: u32 = 0x0233;
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_MOUSELEAVE: u32 = 0x02A3;
+    const WM_SETTINGCHANGE: u32 = 0x001A;
 
     // 主题取色：浅色/深色由系统「应用模式」决定（见 native_theme）。
     #[allow(non_snake_case)]
@@ -148,6 +150,7 @@ mod imp {
         last_sync: f64,
         hover: usize,
         tracking: bool,
+        theme_mode: String,
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -159,7 +162,7 @@ mod imp {
             "synced" => "已同步",
             "syncing" => "同步中",
             "scanning" => "扫描中",
-            "offline" => "离线",
+            "offline" => "等待设备",
             "paused" => "已暂停",
             "error" => "错误",
             _ => "待同步",
@@ -329,31 +332,32 @@ mod imp {
     }
 
     fn layout_buttons(width: i32, height: i32) -> (Vec<Hit>, RECT, RECT, RECT, RECT) {
-        let pad = 20;
-        let header = 76;
-        let footer = 34;
-        let side_w = 300;
+        // 小窗口优先：默认 800×560，最小 740×500；内容按高度自适应压缩。
+        let pad = 14;
+        let header = 64;
+        let footer = 30;
+        let side_w = 276;
         let side_x = pad;
         let side_top = header;
-        let actions_h = 46;
-        let devices_h = if height < 700 { 190 } else { 270 };
+        let actions_h = 38;
+        let devices_h = if height < 620 { 166 } else { 216 };
         let actions_y = height - footer - actions_h;
-        let devices_y = actions_y - 10 - devices_h;
+        let devices_y = (actions_y - 8 - devices_h).max(side_top + 150);
         let folders_rect = RECT {
             left: side_x,
             top: side_top,
             right: side_x + side_w,
-            bottom: devices_y - 10,
+            bottom: devices_y - 8,
         };
         let devices_rect = RECT {
             left: side_x,
             top: devices_y,
             right: side_x + side_w,
-            bottom: actions_y - 10,
+            bottom: actions_y - 8,
         };
-        let content_x = side_x + side_w + 14;
+        let content_x = side_x + side_w + 12;
         let content_w = (width - content_x - pad).max(240);
-        let kpi_h = 88;
+        let kpi_h = 72;
         let kpi_rect = RECT {
             left: content_x,
             top: side_top,
@@ -362,34 +366,35 @@ mod imp {
         };
         let transfers_rect = RECT {
             left: content_x,
-            top: side_top + kpi_h + 12,
+            top: side_top + kpi_h + 10,
             right: content_x + content_w,
             bottom: height - footer,
         };
 
         let mut hits = Vec::new();
-        let sync_w = 112;
-        let set_w = 76;
+        let sync_w = 92;
+        let set_w = 64;
+        let settings_x = width - pad - set_w;
         hits.push(Hit {
             id: BTN_SETTINGS,
-            x: width - pad - set_w,
-            y: 18,
+            x: settings_x,
+            y: 17,
             w: set_w,
-            h: 36,
+            h: 30,
         });
         hits.push(Hit {
             id: BTN_SYNC,
-            x: width - pad - set_w - 10 - sync_w,
-            y: 18,
+            x: settings_x - 8 - sync_w,
+            y: 17,
             w: sync_w,
-            h: 36,
+            h: 30,
         });
         hits.push(Hit {
             id: BTN_ADD,
-            x: folders_rect.right - 92,
-            y: folders_rect.top + 12,
-            w: 78,
-            h: 26,
+            x: folders_rect.right - 14 - 62,
+            y: folders_rect.top + 8,
+            w: 62,
+            h: 24,
         });
         let labels = [BTN_FOLDERS, BTN_SHARE, BTN_CONFLICTS, BTN_TRASH];
         let seg = side_w / labels.len() as i32;
@@ -408,6 +413,19 @@ mod imp {
     impl Ui {
         fn refresh(&mut self) {
             let state = self.host.snapshot();
+            // 主题统一在 UI 线程读取配置后应用：设置页、Web API、手改配置
+            // 都会在下一次刷新（≤1 秒）生效，也不会在后台线程删 GDI 画刷。
+            if let Some(mode) = state
+                .get("config")
+                .and_then(|cfg| cfg.get("theme"))
+                .and_then(|value| value.as_str())
+            {
+                if mode != self.theme_mode {
+                    self.theme_mode = mode.to_string();
+                    crate::native_theme::set_theme_mode(mode);
+                    unsafe { crate::native_theme::apply_window(self.hwnd) };
+                }
+            }
             let device = state.get("device").cloned().unwrap_or_default();
             self.device_name = device
                 .get("device_name")
@@ -562,19 +580,19 @@ mod imp {
             let width = (width * 96 / dpi).max(1);
             let height = (height * 96 / dpi).max(1);
             fill(hdc, 0, 0, width, height, BG());
-            let pad = 20;
-            let footer = 34;
+            let pad = 14;
+            let footer = 30;
             let (hits, folders_rect, devices_rect, kpi_rect, transfers_rect) =
                 layout_buttons(width, height);
 
             // 顶栏：白底 + 细分隔线
-            fill(hdc, 0, 0, width, 72, CARD());
-            fill(hdc, 0, 71, width, 1, BORDER());
-            round_fill(hdc, pad, 16, 40, 40, 10, PRIMARY());
-            folder_glyph(hdc, pad + 8, 25, 24, CARD());
-            text(hdc, "LanSync", pad + 52, 14, 320, 24, TEXT(), self.f_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            fill(hdc, 0, 0, width, 63, CARD());
+            fill(hdc, 0, 63, width, 1, BORDER());
+            round_fill(hdc, pad, 15, 34, 34, 9, PRIMARY());
+            folder_glyph(hdc, pad + 7, 22, 20, CARD());
+            text(hdc, "LanSync", pad + 44, 9, 300, 24, TEXT(), self.f_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             let sub = format!("{}  ·  {} 台设备在线", self.device_name, self.online);
-            text(hdc, &sub, pad + 53, 38, 560, 18, MUTED(), self.f_small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(hdc, &sub, pad + 45, 32, 460, 16, MUTED(), self.f_small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             // 顶部按钮
             for hit in &hits {
@@ -599,10 +617,11 @@ mod imp {
             let fw = folders_rect.right - folders_rect.left;
             let fh = folders_rect.bottom - folders_rect.top;
             soft_card(hdc, folders_rect.left, folders_rect.top, fw, fh);
-            text(hdc, "共享文件夹", folders_rect.left + 16, folders_rect.top + 13, 160, 24, TEXT(), self.f_h2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            text(hdc, "共享文件夹", folders_rect.left + 14, folders_rect.top + 8, 160, 22, TEXT(), self.f_h2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             if !self.folders.is_empty() {
                 let count = self.folders.len().to_string();
-                pill(hdc, folders_rect.left + 104, folders_rect.top + 16, 28, 19, PRIMARY_SOFT(), PRIMARY(), &count, self.f_small);
+                let count_w = 14 + count.len() as i32 * 7;
+                pill(hdc, folders_rect.left + 92, folders_rect.top + 10, count_w, 18, PRIMARY_SOFT(), PRIMARY(), &count, self.f_small);
             }
             for hit in &hits {
                 if hit.id == BTN_ADD {
@@ -629,12 +648,19 @@ mod imp {
                     );
                 }
             }
-            let mut y = folders_rect.top + 50;
-            let row_h = 62;
+            let mut y = folders_rect.top + 42;
+            let row_h = 54;
             if self.folders.is_empty() {
-                empty_icon(hdc, folders_rect.left + fw / 2, folders_rect.top + 104, PRIMARY_SOFT(), PRIMARY());
-                text(hdc, "还没有共享文件夹", folders_rect.left + 16, folders_rect.top + 148, fw - 32, 24, TEXT(), self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                text(hdc, "点「＋ 添加」选择要共享的目录", folders_rect.left + 16, folders_rect.top + 172, fw - 32, 22, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                // 高度不足（窗口拉到最小）时整体上移并隐藏第二行提示，
+                // 避免空状态文字画出卡片、被下方设备卡片盖住。
+                let fh = folders_rect.bottom - folders_rect.top;
+                let block_h = if fh >= 130 { 106 } else { 82 };
+                let icon_cy = folders_rect.top + (fh.saturating_sub(block_h)) / 2 + 30;
+                empty_icon(hdc, folders_rect.left + fw / 2, icon_cy, PRIMARY_SOFT(), PRIMARY());
+                text(hdc, "还没有共享文件夹", folders_rect.left + 16, icon_cy + 36, fw - 32, 22, TEXT(), self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if icon_cy + 58 + 20 <= folders_rect.bottom - 6 {
+                    text(hdc, "点「＋ 添加」选择要共享的目录", folders_rect.left + 16, icon_cy + 58, fw - 32, 20, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
             } else {
                 let mut shown = 0usize;
                 for folder in &self.folders {
@@ -643,8 +669,8 @@ mod imp {
                         break;
                     }
                     shown += 1;
-                    round_fill(hdc, folders_rect.left + 14, y + 12, 34, 34, 9, PRIMARY_SOFT());
-                    folder_glyph(hdc, folders_rect.left + 21, y + 19, 20, PRIMARY());
+                    round_fill(hdc, folders_rect.left + 14, y + 10, 30, 30, 8, PRIMARY_SOFT());
+                    folder_glyph(hdc, folders_rect.left + 20, y + 16, 18, PRIMARY());
                     let (bg, fg, badge) = if !folder.enabled {
                         (TRACK(), MUTED(), "已暂停")
                     } else if folder.peers == 0 {
@@ -653,8 +679,8 @@ mod imp {
                         let (bg, fg) = status_pill(folder.status);
                         (bg, fg, folder.status)
                     };
-                    pill(hdc, folders_rect.right - 88, y + 12, 72, 20, bg, fg, badge, self.f_small);
-                    text(hdc, &folder.name, folders_rect.left + 58, y + 9, fw - 58 - 104, 22, TEXT(), self.f_bold, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    pill(hdc, folders_rect.right - 78, y + 10, 64, 19, bg, fg, badge, self.f_small);
+                    text(hdc, &folder.name, folders_rect.left + 52, y + 7, fw - 52 - 92, 20, TEXT(), self.f_bold, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     let meta = if folder.conflicts > 0 {
                         format!("{} 个文件 · {} 个冲突待处理", folder.files, folder.conflicts)
                     } else if !folder.enabled {
@@ -665,7 +691,7 @@ mod imp {
                         format!("{} 个文件 · {}", folder.files, ago_text(folder.last_sync))
                     };
                     let meta_color = if folder.conflicts > 0 { DANGER() } else { MUTED() };
-                    text(hdc, &meta, folders_rect.left + 58, y + 33, fw - 74, 18, meta_color, self.f_small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    text(hdc, &meta, folders_rect.left + 52, y + 28, fw - 66, 17, meta_color, self.f_small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     y += row_h;
                     if shown < self.folders.len() && y < folders_rect.bottom - 6 {
                         fill(hdc, folders_rect.left + 16, y - 1, fw - 32, 1, DIVIDER());
@@ -673,49 +699,50 @@ mod imp {
                 }
                 if shown < self.folders.len() {
                     let more = format!("还有 {} 个共享文件夹…", self.folders.len() - shown);
-                    text(hdc, &more, folders_rect.left + 16, folders_rect.bottom - 26, fw - 32, 18, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    text(hdc, &more, folders_rect.left + 14, folders_rect.bottom - 24, fw - 28, 17, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 }
             }
 
             // 局域网设备卡片
             let dw = devices_rect.right - devices_rect.left;
             soft_card(hdc, devices_rect.left, devices_rect.top, dw, devices_rect.bottom - devices_rect.top);
-            text(hdc, "局域网设备", devices_rect.left + 16, devices_rect.top + 12, 160, 24, TEXT(), self.f_h2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            text(hdc, "局域网设备", devices_rect.left + 14, devices_rect.top + 8, 160, 22, TEXT(), self.f_h2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             if !self.peers.is_empty() {
                 let count = self.peers.len().to_string();
-                pill(hdc, devices_rect.left + 104, devices_rect.top + 15, 28, 19, PRIMARY_SOFT(), PRIMARY(), &count, self.f_small);
+                let count_w = 14 + count.len() as i32 * 7;
+                pill(hdc, devices_rect.left + 92, devices_rect.top + 10, count_w, 18, PRIMARY_SOFT(), PRIMARY(), &count, self.f_small);
             }
-            let mut y = devices_rect.top + 44;
+            let mut y = devices_rect.top + 40;
             if self.peers.is_empty() {
                 let dh = devices_rect.bottom - devices_rect.top;
-                let icon_cy = devices_rect.top + dh / 2 - 30;
+                let icon_cy = devices_rect.top + dh / 2 - 26;
                 empty_icon(hdc, devices_rect.left + dw / 2, icon_cy, TRACK(), MUTED());
-                text(hdc, "未发现其他设备", devices_rect.left + 16, icon_cy + 36, dw - 32, 22, TEXT(), self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                text(hdc, "在「设置」里填写相同的配对码", devices_rect.left + 16, icon_cy + 58, dw - 32, 20, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                text(hdc, "未发现其他设备", devices_rect.left + 14, icon_cy + 34, dw - 28, 20, TEXT(), self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                text(hdc, "在「设置」里填写相同的配对码", devices_rect.left + 14, icon_cy + 54, dw - 28, 18, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else {
                 let mut shown = 0usize;
                 for peer in &self.peers {
-                    if y + 50 > devices_rect.bottom - 8 {
+                    if y + 46 > devices_rect.bottom - 8 {
                         break;
                     }
                     shown += 1;
-                    circle(hdc, devices_rect.left + 14, y + 10, 30, PRIMARY_SOFT());
+                    circle(hdc, devices_rect.left + 14, y + 9, 26, PRIMARY_SOFT());
                     let letter = peer.name.chars().next().unwrap_or('?').to_string();
-                    text(hdc, &letter, devices_rect.left + 14, y + 10, 30, 30, PRIMARY(), self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    text(hdc, &peer.name, devices_rect.left + 56, y + 6, dw - 56 - 84, 20, TEXT(), self.f_body, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    text(hdc, &letter, devices_rect.left + 14, y + 9, 26, 26, PRIMARY(), self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    text(hdc, &peer.name, devices_rect.left + 50, y + 4, dw - 50 - 76, 18, TEXT(), self.f_body, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     if !peer.address.is_empty() {
-                        text(hdc, &peer.address, devices_rect.left + 56, y + 26, dw - 56 - 84, 18, MUTED(), self.f_small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        text(hdc, &peer.address, devices_rect.left + 50, y + 22, dw - 50 - 76, 16, MUTED(), self.f_small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     }
                     if peer.online {
-                        pill(hdc, devices_rect.right - 70, y + 14, 54, 20, SOFT_GREEN(), SUCCESS(), "在线", self.f_small);
+                        pill(hdc, devices_rect.right - 60, y + 11, 46, 18, SOFT_GREEN(), SUCCESS(), "在线", self.f_small);
                     } else {
-                        pill(hdc, devices_rect.right - 70, y + 14, 54, 20, TRACK(), MUTED(), "离线", self.f_small);
+                        pill(hdc, devices_rect.right - 60, y + 11, 46, 18, TRACK(), MUTED(), "离线", self.f_small);
                     }
-                    y += 50;
+                    y += 46;
                 }
                 if shown < self.peers.len() {
                     let more = format!("还有 {} 台设备…", self.peers.len() - shown);
-                    text(hdc, &more, devices_rect.left + 16, devices_rect.bottom - 24, dw - 32, 18, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    text(hdc, &more, devices_rect.left + 14, devices_rect.bottom - 22, dw - 28, 17, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 }
             }
 
@@ -728,7 +755,7 @@ mod imp {
                 round_fill(hdc, first.x + 1, first.y + 1, nav_w - 2, first.h - 2, 9, CARD());
                 for hit in &nav {
                     let label = match hit.id {
-                        BTN_FOLDERS => "文件夹管理",
+                        BTN_FOLDERS => "文件夹",
                         BTN_SHARE => "共享邀请",
                         BTN_CONFLICTS => "冲突",
                         BTN_TRASH => "回收区",
@@ -740,14 +767,14 @@ mod imp {
                     text(hdc, label, hit.x, hit.y, hit.w, hit.h, if self.hover == hit.id { PRIMARY() } else { MUTED() }, self.f_body, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     if hit.id == BTN_CONFLICTS && self.conflicts > 0 {
                         let badge = self.conflicts.to_string();
-                        let bw = 16 + badge.len() as i32 * 7;
-                        pill(hdc, hit.x + hit.w - bw - 10, hit.y + 5, bw, 17, SOFT_RED(), DANGER(), &badge, self.f_small);
+                        let bw = 14 + badge.len() as i32 * 7;
+                        pill(hdc, hit.x + hit.w - bw - 6, hit.y + 4, bw, 16, SOFT_RED(), DANGER(), &badge, self.f_small);
                     }
                 }
             }
 
             // KPI 卡片
-            let gap = 12;
+            let gap = 10;
             let kpi_w = (kpi_rect.right - kpi_rect.left - gap * 2) / 3;
             let conflict_value = format!("{} / {}", self.conflicts, self.failed);
             let conflict_color = if self.failed > 0 || self.conflicts > 0 { DANGER() } else { MUTED() };
@@ -755,7 +782,7 @@ mod imp {
                 ("进行中", self.active.to_string(), PRIMARY(), PRIMARY_SOFT(), "↑"),
                 ("已完成", self.done.to_string(), SUCCESS(), SOFT_GREEN(), "√"),
                 (
-                    "冲突 / 失败",
+                    "冲突/失败",
                     conflict_value,
                     conflict_color,
                     if self.failed > 0 || self.conflicts > 0 { SOFT_RED() } else { TRACK() },
@@ -766,11 +793,11 @@ mod imp {
                 let x = kpi_rect.left + idx as i32 * (kpi_w + gap);
                 let h = kpi_rect.bottom - kpi_rect.top;
                 soft_card(hdc, x, kpi_rect.top, kpi_w, h);
-                let icon_y = kpi_rect.top + (h - 36) / 2;
-                round_fill(hdc, x + 16, icon_y, 36, 36, 18, *soft);
-                text(hdc, glyph, x + 16, icon_y, 36, 36, *color, self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                text(hdc, label, x + 62, kpi_rect.top + 15, kpi_w - 74, 18, MUTED(), self.f_small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                text(hdc, value, x + 62, kpi_rect.top + 32, kpi_w - 74, 38, *color, self.f_kpi, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                let icon_y = kpi_rect.top + (h - 30) / 2;
+                round_fill(hdc, x + 12, icon_y, 30, 30, 15, *soft);
+                text(hdc, glyph, x + 12, icon_y, 30, 30, *color, self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                text(hdc, label, x + 50, kpi_rect.top + 10, kpi_w - 58, 16, MUTED(), self.f_small, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                text(hdc, value, x + 50, kpi_rect.top + 26, kpi_w - 58, 34, *color, self.f_kpi, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
 
             // 传输队列
@@ -779,31 +806,32 @@ mod imp {
             soft_card(hdc, transfers_rect.left, transfers_rect.top, tw, th);
             let inner_x = transfers_rect.left + 18;
             let inner_w = tw - 36;
-            text(hdc, "传输队列", inner_x, transfers_rect.top + 14, 160, 24, TEXT(), self.f_h2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            text(hdc, "传输队列", inner_x, transfers_rect.top + 10, 160, 22, TEXT(), self.f_h2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             if !self.items.is_empty() {
                 let count = self.items.len().to_string();
-                pill(hdc, inner_x + 88, transfers_rect.top + 17, 28, 19, PRIMARY_SOFT(), PRIMARY(), &count, self.f_small);
+                let count_w = 14 + count.len() as i32 * 7;
+                pill(hdc, inner_x + 64, transfers_rect.top + 12, count_w, 18, PRIMARY_SOFT(), PRIMARY(), &count, self.f_small);
             }
             if self.active > 0 {
                 let pct = format!("{:.0}%", self.percent.clamp(0.0, 100.0));
-                text(hdc, &pct, inner_x + inner_w - 80, transfers_rect.top + 14, 80, 24, PRIMARY(), self.f_bold, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                text(hdc, &pct, inner_x + inner_w - 70, transfers_rect.top + 10, 70, 22, PRIMARY(), self.f_bold, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             }
-            let mut list_top = transfers_rect.top + 48;
+            let mut list_top = transfers_rect.top + 42;
             if self.active > 0 {
-                round_fill(hdc, inner_x, list_top, inner_w, 6, 6, TRACK());
+                round_fill(hdc, inner_x, list_top, inner_w, 5, 5, TRACK());
                 let done_w = ((inner_w as f64) * (self.percent.clamp(0.0, 100.0) / 100.0)) as i32;
                 if done_w > 0 {
-                    round_fill(hdc, inner_x, list_top, done_w.max(6), 6, 6, PRIMARY());
+                    round_fill(hdc, inner_x, list_top, done_w.max(5), 5, 5, PRIMARY());
                 }
-                list_top += 18;
+                list_top += 14;
             }
             if self.items.is_empty() {
-                let center_y = transfers_rect.top + th / 2 - 30;
+                let center_y = transfers_rect.top + th / 2 - 28;
                 empty_icon(hdc, transfers_rect.left + tw / 2, center_y, PRIMARY_SOFT(), PRIMARY());
-                text(hdc, "暂无传输任务", transfers_rect.left, center_y + 44, tw, 22, TEXT(), self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                text(hdc, "文件有变化时会自动同步", transfers_rect.left, center_y + 66, tw, 20, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                text(hdc, "暂无传输任务", transfers_rect.left, center_y + 42, tw, 20, TEXT(), self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                text(hdc, "文件有变化时会自动同步", transfers_rect.left, center_y + 62, tw, 18, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else {
-                let row_h = 58;
+                let row_h = 52;
                 let max_rows = ((transfers_rect.bottom - list_top - 10) / row_h).max(0) as usize;
                 for (idx, item) in self.items.iter().take(max_rows).enumerate() {
                     let y = list_top + idx as i32 * row_h;
@@ -819,9 +847,9 @@ mod imp {
                     } else {
                         PRIMARY_SOFT()
                     };
-                    round_fill(hdc, inner_x, y + 10, 32, 32, 9, dir_bg);
-                    text(hdc, item.direction, inner_x, y + 10, 32, 32, dir_color, self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    text(hdc, &item.path, inner_x + 44, y + 6, inner_w - 44 - 150, 22, TEXT(), self.f_body, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    round_fill(hdc, inner_x, y + 8, 28, 28, 8, dir_bg);
+                    text(hdc, item.direction, inner_x, y + 8, 28, 28, dir_color, self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    text(hdc, &item.path, inner_x + 40, y + 4, inner_w - 40 - 150, 20, TEXT(), self.f_body, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     let status_line = if !item.error.is_empty() && matches!(item.status, "失败" | "冲突") {
                         format!("{} · {}", item.status, item.error)
                     } else if item.percent > 0.0 && item.percent < 100.0 {
@@ -829,20 +857,20 @@ mod imp {
                     } else {
                         item.status.to_string()
                     };
-                    text(hdc, &status_line, inner_x + inner_w - 180, y + 6, 180, 22, if item.error.is_empty() { MUTED() } else { DANGER() }, self.f_small, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                    let bar_x = inner_x + 44;
-                    let bar_w = inner_w - 44;
-                    round_fill(hdc, bar_x, y + 36, bar_w, 5, 5, TRACK());
+                    text(hdc, &status_line, inner_x + inner_w - 150, y + 4, 150, 20, if item.error.is_empty() { MUTED() } else { DANGER() }, self.f_small, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    let bar_x = inner_x + 40;
+                    let bar_w = inner_w - 40;
+                    round_fill(hdc, bar_x, y + 31, bar_w, 4, 4, TRACK());
                     let done_w = ((bar_w as f64) * (item.percent / 100.0)) as i32;
                     if done_w > 0 {
-                        round_fill(hdc, bar_x, y + 36, done_w.max(5), 5, 5, dir_color);
+                        round_fill(hdc, bar_x, y + 31, done_w.max(4), 4, 4, dir_color);
                     }
                     if idx + 1 < self.items.len() && idx + 1 < max_rows {
                         fill(hdc, inner_x, y + row_h - 1, inner_w, 1, DIVIDER());
                     }
                 }
                 if self.item_total > max_rows {
-                    text(hdc, &format!("还有 {} 项…", self.item_total - max_rows), inner_x, transfers_rect.bottom - 26, inner_w, 20, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    text(hdc, &format!("还有 {} 项…", self.item_total - max_rows), inner_x, transfers_rect.bottom - 20, inner_w, 18, MUTED(), self.f_small, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
             }
 
@@ -855,10 +883,12 @@ mod imp {
             let footer_y = height - footer;
             fill(hdc, 0, footer_y, width, footer, CARD());
             fill(hdc, 0, footer_y, width, 1, BORDER());
-            circle(hdc, pad, footer_y + 13, 8, if self.online > 0 { SUCCESS() } else { MUTED() });
-            text(hdc, &status, pad + 16, footer_y + 4, width - pad * 2 - 260, footer - 8, MUTED(), self.f_small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            text(hdc, "F5 同步 · Ctrl+, 设置", width - pad - 250, footer_y + 4, 150, footer - 8, MUTED(), self.f_small, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            text(hdc, &format!("v{}", self.version), width - pad - 80, footer_y + 4, 80, footer - 8, MUTED(), self.f_small, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            let version_x = width - pad - 52;
+            let hint_x = version_x - 6 - 150;
+            circle(hdc, pad, footer_y + 11, 8, if self.online > 0 { SUCCESS() } else { MUTED() });
+            text(hdc, &status, pad + 16, footer_y + 3, (hint_x - 8 - pad - 16).max(80), footer - 6, MUTED(), self.f_small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(hdc, "F5 同步 · Ctrl+, 设置", hint_x, footer_y + 3, 150, footer - 6, MUTED(), self.f_small, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            text(hdc, &format!("v{}", self.version), version_x, footer_y + 3, 52, footer - 6, MUTED(), self.f_small, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
 
         fn hit_test(&self, x: i32, y: i32) -> usize {
@@ -930,6 +960,7 @@ mod imp {
                 return;
             }
             let value = serde_json::json!({
+                "v": 2,
                 "w": width,
                 "h": height,
             });
@@ -1051,6 +1082,15 @@ mod imp {
                 ui.paint();
                 0
             }
+            WM_ERASEBKGND => unsafe { crate::native_theme::paint_background(hwnd) },
+            WM_SETTINGCHANGE => {
+                // 系统深浅色切换：刷新缓存后每个窗口都重绘（主窗口不能等
+                // “变化检测”返回 true，否则弹窗先处理时主窗口会停在旧主题）。
+                let _ = crate::native_theme::refresh_system_theme();
+                unsafe { crate::native_theme::apply_window(hwnd) };
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+                0
+            }
             WM_SIZE => {
                 unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                 0
@@ -1143,8 +1183,8 @@ mod imp {
             WM_GETMINMAXINFO => {
                 let info = lparam as *mut MINMAXINFO;
                 if !info.is_null() {
-                    (*info).ptMinTrackSize.x = crate::native_theme::px(900);
-                    (*info).ptMinTrackSize.y = crate::native_theme::px(600);
+                    (*info).ptMinTrackSize.x = crate::native_theme::px(740);
+                    (*info).ptMinTrackSize.y = crate::native_theme::px(500);
                 }
                 0
             }
@@ -1228,27 +1268,57 @@ mod imp {
                 last_sync: 0.0,
                 hover: 0,
                 tracking: false,
+                theme_mode: String::new(),
             });
             let ui_ptr = &mut *ui as *mut Ui;
-            let (mut w, mut h) = (crate::native_theme::px(1160), crate::native_theme::px(740));
+            let (mut w, mut h) = (crate::native_theme::px(800), crate::native_theme::px(560));
+            let min_w = crate::native_theme::px(740);
+            let min_h = crate::native_theme::px(500);
+            // 只接受合理范围内的窗口尺寸记忆；旧版留下的超大尺寸（如 2320×1480）
+            // 直接回落到默认小窗口，不再一打开就占满屏幕。
+            let max_saved_w = crate::native_theme::px(1100);
+            let max_saved_h = crate::native_theme::px(780);
             if let Ok(text) = std::fs::read_to_string(ui.data_dir.join(".native-window.json")) {
                 if let Ok(saved) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let (Some(sw), Some(sh)) = (
-                        saved.get("w").and_then(|v| v.as_i64()),
-                        saved.get("h").and_then(|v| v.as_i64()),
-                    ) {
-                        w = sw as i32;
-                        h = sh as i32;
+                    // 1.0.0 的旧文件没有版本号：一律当作旧尺寸忽略，
+                    // 升级后第一次打开回到 800×560，避免继续继承“大窗口”。
+                    let is_current = saved.get("v").and_then(|v| v.as_i64()) == Some(2);
+                    if is_current {
+                        if let (Some(sw), Some(sh)) = (
+                            saved.get("w").and_then(|v| v.as_i64()),
+                            saved.get("h").and_then(|v| v.as_i64()),
+                        ) {
+                            let (sw, sh) = (sw as i32, sh as i32);
+                            if (min_w..=max_saved_w).contains(&sw)
+                                && (min_h..=max_saved_h).contains(&sh)
+                            {
+                                w = sw;
+                                h = sh;
+                            }
+                        }
                     }
                 }
             }
             // 每次打开主窗口都居中到当前显示器工作区（尺寸保留上次记忆）。
-            let screen_w = GetSystemMetrics(SM_CXSCREEN).max(800);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN).max(600);
-            let min_w = crate::native_theme::px(900);
-            let min_h = crate::native_theme::px(600);
-            w = w.clamp(min_w, (screen_w - 40).max(min_w));
-            h = h.clamp(min_h, (screen_h - 60).max(min_h));
+            // 用工作区而不是整屏：高 DPI 小屏（如 1366×768@125%）窗口不能
+            // 压到任务栏下面。
+            let mut work: RECT = std::mem::zeroed();
+            let have_work = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                &mut work as *mut RECT as *mut core::ffi::c_void,
+                0,
+            ) != 0;
+            let (work_w, work_h) = if have_work && work.right > work.left && work.bottom > work.top {
+                (work.right - work.left, work.bottom - work.top)
+            } else {
+                (
+                    GetSystemMetrics(SM_CXSCREEN).max(800),
+                    GetSystemMetrics(SM_CYSCREEN).max(600),
+                )
+            };
+            w = w.clamp(min_w, (work_w - 20).max(min_w));
+            h = h.clamp(min_h, (work_h - 40).max(min_h));
             let hwnd = CreateWindowExW(
                 0,
                 class.as_ptr(),

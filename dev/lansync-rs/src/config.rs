@@ -18,6 +18,15 @@ use crate::util::{now_ns, resolve_path, validate_windows_relpath};
 
 pub const CONFIG_VERSION: i64 = 2;
 
+/// 界面主题：跟随系统 / 始终浅色 / 始终深色。未知值回退为跟随系统。
+pub fn normalize_theme(value: &str) -> &'static str {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "system",
+    }
+}
+
 pub const DEFAULT_IGNORE: &[&str] = &[
     // 编辑器/办公软件的锁与临时文件
     "*.tmp",
@@ -72,6 +81,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "sync_port",
     "ui_port",
     "ui_bind",
+    "theme",
     "discovery_enabled",
     "multicast_group",
     "multicast_port",
@@ -234,6 +244,8 @@ pub struct Config {
     pub sync_port: i64,
     pub ui_port: i64,
     pub ui_bind: String,
+    /// 界面主题：system（跟随系统）/ light（浅色）/ dark（深色）。
+    pub theme: String,
     pub discovery_enabled: bool,
     pub multicast_group: String,
     pub multicast_port: i64,
@@ -274,6 +286,7 @@ impl Config {
             sync_port: 8788,
             ui_port: 8787,
             ui_bind: "127.0.0.1".to_string(),
+            theme: "system".to_string(),
             discovery_enabled: true,
             multicast_group: "239.255.77.87".to_string(),
             multicast_port: 8789,
@@ -404,10 +417,13 @@ impl Config {
         let obj = value
             .as_object()
             .ok_or_else(|| anyhow!("配置必须是 JSON 对象"))?;
-        let mut ignore_patterns = get_string_list(obj, "ignore_patterns");
-        if ignore_patterns.is_empty() {
-            ignore_patterns = DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect();
-        }
+        let ignore_patterns = match obj.get("ignore_patterns") {
+            Some(Value::Array(items)) => items.iter().map(value_to_string).collect(),
+            Some(Value::Null) | None => {
+                DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect()
+            }
+            Some(_) => return Err(anyhow!("ignore_patterns 字段必须是数组")),
+        };
         let mut peer_aliases = BTreeMap::new();
         if let Some(map) = obj.get("peer_aliases").and_then(|v| v.as_object()) {
             for (k, v) in map {
@@ -469,6 +485,7 @@ impl Config {
             sync_port: get_i64(obj, "sync_port", 8788)?,
             ui_port: get_i64(obj, "ui_port", 8787)?,
             ui_bind: get_string(obj, "ui_bind", "127.0.0.1"),
+            theme: normalize_theme(&get_string(obj, "theme", "system")).to_string(),
             discovery_enabled: get_bool(obj, "discovery_enabled", true),
             multicast_group: get_string(obj, "multicast_group", "239.255.77.87"),
             multicast_port: get_i64(obj, "multicast_port", 8789)?,
@@ -564,14 +581,13 @@ impl Config {
         {
             self.ui_token = new_ui_token();
         }
+        self.theme = normalize_theme(&self.theme).to_string();
         self.scan_interval = self.scan_interval.clamp(1.0, 60.0);
         self.max_concurrency = self.max_concurrency.clamp(1, 8);
         self.chunk_size = self.chunk_size.clamp(16 * 1024, 4 * 1024 * 1024);
         self.update_interval_hours = self.update_interval_hours.clamp(1.0, 168.0);
         // 数值范围保护：避免导入/手改配置里的超大值导致乘法溢出或 0 天误清墓碑/回收区。
-        if !(0..=1_048_576).contains(&self.max_file_size_mb) {
-            self.max_file_size_mb = 0;
-        }
+        self.max_file_size_mb = self.max_file_size_mb.clamp(0, 1_048_576);
         if !(1..=3650).contains(&self.tombstone_days) {
             self.tombstone_days = 30;
         }
@@ -652,7 +668,7 @@ impl Config {
             pending: Vec::new(),
         };
         // 记录前先校验文件夹标识能安全进入路径（防 UI 传入异常值）。
-        let _ = validate_windows_relpath(&folder.id);
+        validate_windows_relpath(&folder.id).map_err(|err| anyhow!(err))?;
         self.folders.push(folder.clone());
         Ok(folder)
     }
@@ -671,6 +687,7 @@ impl Config {
         map.insert("cluster_secret".into(), self.cluster_secret.clone().into());
         map.insert("sync_port".into(), self.sync_port.into());
         map.insert("ui_port".into(), self.ui_port.into());
+        map.insert("theme".into(), self.theme.clone().into());
         map.insert("discovery_enabled".into(), self.discovery_enabled.into());
         map.insert("multicast_group".into(), self.multicast_group.clone().into());
         map.insert("multicast_port".into(), self.multicast_port.into());
@@ -823,11 +840,38 @@ mod tests {
         // ui_token 不能下发到页面（页面已经持有）；其余可写字段都要在。
         assert!(dict.get("ui_token").is_none());
         assert!(dict.get("ignore_patterns").is_some());
+        assert_eq!(dict.get("theme").and_then(|v| v.as_str()), Some("system"));
         assert_eq!(
             dict.get("peer_aliases")
                 .and_then(|v| v.get("peer-abc"))
                 .and_then(|v| v.as_str()),
             Some("客厅电脑")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_defaults_and_normalizes() {
+        let dir = crate::testutil::test_dir("config-theme");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config::new(dir.clone());
+        assert_eq!(cfg.theme, "system");
+        // 手改配置里的未知/大小写值要能安全回退。
+        for (raw, want) in [("DARK", "dark"), (" light ", "light"), ("blue", "system")] {
+            let value = serde_json::json!({ "theme": raw, "folders": [] });
+            let parsed = Config::from_value(&value, &dir).unwrap();
+            assert_eq!(parsed.theme, want, "raw={raw}");
+        }
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"device_id":"abc","theme":"dark","folders":[]}"#,
+        )
+        .unwrap();
+        let loaded = Config::load(&dir).unwrap();
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(
+            Config::load(&dir).unwrap().public_dict()["theme"],
+            "dark"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -887,6 +931,69 @@ mod tests {
         assert!(cfg
             .add_folder(&shared.join("sub").to_string_lossy(), None, None)
             .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_empty_ignore_patterns_are_kept() {
+        let dir = crate::testutil::test_dir("config-ignore-empty");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 缺省/显式为 null 时才用默认规则；用户明确写成 [] 表示“不忽略任何文件”，
+        // 不能在重新加载配置时被默默覆盖回默认值。
+        let missing = Config::from_value(&serde_json::json!({"folders": []}), &dir).unwrap();
+        assert_eq!(missing.ignore_patterns.len(), DEFAULT_IGNORE.len());
+        let null_value =
+            Config::from_value(&serde_json::json!({"ignore_patterns": null, "folders": []}), &dir)
+                .unwrap();
+        assert_eq!(null_value.ignore_patterns.len(), DEFAULT_IGNORE.len());
+        let empty =
+            Config::from_value(&serde_json::json!({"ignore_patterns": [], "folders": []}), &dir)
+                .unwrap();
+        assert!(empty.ignore_patterns.is_empty());
+        assert!(Config::from_value(
+            &serde_json::json!({"ignore_patterns": "*.tmp", "folders": []}),
+            &dir
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_file_size_is_clamped_not_reset() {
+        let dir = crate::testutil::test_dir("config-max-size");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut huge = Config::from_value(
+            &serde_json::json!({"folders": [], "max_file_size_mb": 2_000_000}),
+            &dir,
+        )
+        .unwrap();
+        huge.ensure_identity();
+        assert_eq!(huge.max_file_size_mb, 1_048_576);
+        let mut negative = Config::from_value(
+            &serde_json::json!({"folders": [], "max_file_size_mb": -5}),
+            &dir,
+        )
+        .unwrap();
+        negative.ensure_identity();
+        assert_eq!(negative.max_file_size_mb, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_add_rejects_invalid_folder_id() {
+        if !cfg!(windows) {
+            return;
+        }
+        let dir = crate::testutil::test_dir("config-bad-folder-id");
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let mut cfg = Config::new(dir.join("data"));
+        cfg.ensure_identity();
+        let err = cfg
+            .add_folder(&shared.to_string_lossy(), None, Some("CON"))
+            .unwrap_err();
+        assert!(err.to_string().contains("保留名"), "{err}");
+        assert!(cfg.folders.is_empty(), "校验失败不能把文件夹写进配置");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

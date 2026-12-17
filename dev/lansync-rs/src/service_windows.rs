@@ -352,11 +352,10 @@ pub fn install(data_dir: &Path) -> Result<()> {
         CloseServiceHandle(service);
         CloseServiceHandle(scm);
     }
-    // 服务注册后立即尝试启动；启动失败要明确报错，不能把失败当成功。
-    let state = start_service()?;
-    if !state.contains("RUNNING") && !state.contains("START_PENDING") {
-        return Err(anyhow!("服务已注册但启动失败，当前状态：{state}"));
-    }
+    // 服务注册后立即尝试启动；start_service 成功时已保证状态为 SERVICE_RUNNING，
+    // 失败时它自己返回 Err（含中文状态码说明），这里不能再拿中文状态串去比对
+    // "RUNNING"——那必然对不上，会把“安装成功且正在运行”误报成“启动失败”。
+    start_service()?;
     Ok(())
 }
 

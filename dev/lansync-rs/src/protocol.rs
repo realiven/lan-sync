@@ -275,8 +275,9 @@ impl FrameReader {
             self.read_exact_cancellable(&mut payload)?;
         }
         if let Some(cipher) = &mut self.cipher {
+            // 把 9 字节明文帧头当作 AAD 认证，防止 kind/sid 被篡改。
             payload = cipher
-                .decrypt(&payload)
+                .decrypt_aad(&payload, &header)
                 .map_err(ProtocolError::Protocol)?;
         }
         if kind == KIND_CHUNK {
@@ -339,30 +340,37 @@ impl FrameWriter {
         } else {
             (KIND_JSON, data)
         };
-        let payload = match &mut self.cipher {
-            Some(cipher) => cipher
-                .encrypt(&payload)
-                .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?,
-            None => payload,
+        let (header, payload) = match &mut self.cipher {
+            Some(cipher) => {
+                let header = build_header(payload.len() + CIPHER_TAG_LEN, kind, 0);
+                let ct = cipher
+                    .encrypt_aad(&payload, &header)
+                    .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+                (header, ct)
+            }
+            None => (build_header(payload.len(), kind, 0), payload),
         };
-        self.write_header(payload.len(), kind, 0)?;
+        self.inner.write_all(&header)?;
         self.inner.write_all(&payload)?;
         self.inner.flush()
     }
 
     pub fn write_chunk(&mut self, sid: u32, payload: &[u8]) -> io::Result<()> {
-        let encrypted;
-        let payload = match &mut self.cipher {
+        match &mut self.cipher {
             Some(cipher) => {
-                encrypted = cipher
-                    .encrypt(payload)
+                let header = build_header(payload.len() + CIPHER_TAG_LEN, KIND_CHUNK, sid);
+                let ct = cipher
+                    .encrypt_aad(payload, &header)
                     .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
-                encrypted.as_slice()
+                self.inner.write_all(&header)?;
+                self.inner.write_all(&ct)
             }
-            None => payload,
-        };
-        self.write_header(payload.len(), KIND_CHUNK, sid)?;
-        self.inner.write_all(payload)
+            None => {
+                let header = build_header(payload.len(), KIND_CHUNK, sid);
+                self.inner.write_all(&header)?;
+                self.inner.write_all(payload)
+            }
+        }
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
@@ -372,15 +380,19 @@ impl FrameWriter {
     pub fn shutdown(&self) {
         let _ = self.inner.get_ref().shutdown(std::net::Shutdown::Both);
     }
+}
 
-    fn write_header(&mut self, length: usize, kind: u8, sid: u32) -> io::Result<()> {
-        let len = length as u32;
-        let mut header = [0u8; 9];
-        header[..4].copy_from_slice(&len.to_be_bytes());
-        header[4] = kind;
-        header[5..].copy_from_slice(&sid.to_be_bytes());
-        self.inner.write_all(&header)
-    }
+/// ChaCha20-Poly1305 认证标签长度；帧头里的长度是“密文长度” = 明文长度 + 该值。
+const CIPHER_TAG_LEN: usize = 16;
+
+/// 构造 9 字节帧头（4 字节长度 + 1 字节 kind + 4 字节 sid）。
+fn build_header(length: usize, kind: u8, sid: u32) -> [u8; 9] {
+    let len = length as u32;
+    let mut header = [0u8; 9];
+    header[..4].copy_from_slice(&len.to_be_bytes());
+    header[4] = kind;
+    header[5..].copy_from_slice(&sid.to_be_bytes());
+    header
 }
 
 fn gzip(data: &[u8]) -> io::Result<Vec<u8>> {
@@ -926,6 +938,60 @@ mod tests {
         assert_eq!(get_str(&b, "text").len(), 2000);
         assert_eq!(c.0, 7);
         assert_eq!(c.1, b"hello");
+    }
+
+    #[test]
+    fn encrypted_frame_roundtrip() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = FrameReader::new(stream).unwrap();
+            reader.enable_cipher(SessionCipher::derive("secret123", "na", "nb", false));
+            let a = reader.read_json().unwrap();
+            let chunk = match reader.read_frame().unwrap() {
+                Frame::Chunk { sid, data } => (sid, data),
+                _ => panic!("expected chunk"),
+            };
+            (a, chunk)
+        });
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut writer = FrameWriter::new(stream).unwrap();
+        writer.enable_cipher(SessionCipher::derive("secret123", "na", "nb", true));
+        writer.write_json(&json!({"type":"secret","v":42}), false).unwrap();
+        writer.write_chunk(9, b"chunkdata").unwrap();
+        writer.flush().unwrap();
+        let (a, chunk) = handle.join().unwrap();
+        assert_eq!(a["v"].as_i64(), Some(42));
+        assert_eq!(chunk.0, 9);
+        assert_eq!(chunk.1, b"chunkdata");
+    }
+
+    #[test]
+    fn encrypted_frame_header_tamper_is_rejected() {
+        // 帧头（长度/kind/sid）纳入 AAD 后，中间人翻转 kind 必须导致解密失败，
+        // 不能被静默接受。
+        use std::io::Write;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = FrameReader::new(stream).unwrap();
+            reader.enable_cipher(SessionCipher::derive("secret123", "na", "nb", false));
+            reader.read_frame().is_err()
+        });
+        let mut cipher = SessionCipher::derive("secret123", "na", "nb", true);
+        let payload = serde_json::to_vec(&json!({"type":"x"})).unwrap();
+        let header = build_header(payload.len() + CIPHER_TAG_LEN, KIND_JSON, 0);
+        let ct = cipher.encrypt_aad(&payload, &header).unwrap();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&ct);
+        frame[4] ^= 0xff; // 篡改 kind 字节
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+        assert!(server.join().unwrap(), "篡改帧头后必须解密失败");
     }
 
     #[test]

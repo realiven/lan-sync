@@ -59,10 +59,12 @@ mod imp {
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
+            let (content_w, content_h) = theme::scroll_content_size(hwnd, rc.right, rc.bottom);
+            let saved = theme::scroll_paint_begin(hwnd, hdc);
             theme::paint_dialog_shell(
                 hdc,
-                rc.right,
-                rc.bottom,
+                content_w,
+                content_h,
                 "共享文件夹与授权",
                 "左侧选择共享文件夹，右侧勾选允许同步的设备",
             );
@@ -76,6 +78,7 @@ mod imp {
             theme::draw_input_frame(hdc, 24, 446, 280, FIELD_H);
             theme::draw_divider(hdc, 0, 490, CLIENT_W);
             theme::paint_focus_outline(hwnd, hdc);
+            theme::scroll_paint_end(hdc, saved);
             EndPaint(hwnd, &ps);
         }
     }

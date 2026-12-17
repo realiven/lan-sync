@@ -1156,7 +1156,15 @@ pub fn can_self_update() -> bool {
             return false;
         }
         let text = exe.to_string_lossy().to_ascii_lowercase();
-        !(text.contains(".runtime") || name.contains("test") || name.contains("-dev"))
+        // 开发/测试产物一律不自更新：.runtime 测试副本、名字含 test/-dev 的副本，
+        // 以及构建目录 target/dist（install/shortcut 已排除这两处，这里补齐）。
+        !(text.contains(".runtime")
+            || name.contains("test")
+            || name.contains("-dev")
+            || text.contains("\\target\\")
+            || text.contains("/target/")
+            || text.contains("\\dist\\")
+            || text.contains("/dist/"))
     }
 }
 

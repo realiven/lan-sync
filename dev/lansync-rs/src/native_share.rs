@@ -60,16 +60,19 @@ mod imp {
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
+            let (content_w, content_h) = theme::scroll_content_size(hwnd, rc.right, rc.bottom);
+            let saved = theme::scroll_paint_begin(hwnd, hdc);
             theme::paint_dialog_shell(
                 hdc,
-                rc.right,
-                rc.bottom,
+                content_w,
+                content_h,
                 "共享邀请",
                 "对方邀请你同步其文件夹；接受后可选择本地保存目录",
             );
             theme::draw_input_frame(hdc, 24, 84, 632, 250);
             theme::draw_divider(hdc, 0, 394, CLIENT_W);
             theme::paint_focus_outline(hwnd, hdc);
+            theme::scroll_paint_end(hdc, saved);
             EndPaint(hwnd, &ps);
         }
     }

@@ -285,6 +285,24 @@ fn local_datetime(when: f64) -> chrono::DateTime<Local> {
         .unwrap_or_else(|| Local.timestamp_opt(0, 0).single().unwrap())
 }
 
+/// 截断到不超过 `max_units` 个 UTF-16 编码单元，且不切在字符中间。
+fn truncate_utf16(text: &str, max_units: usize) -> &str {
+    if text.encode_utf16().count() <= max_units {
+        return text;
+    }
+    let mut units = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > max_units {
+            break;
+        }
+        units += width;
+        end = idx + ch.len_utf8();
+    }
+    &text[..end]
+}
+
 /// 冲突副本相对路径：`报告 (冲突副本 PC-A 2026-12-10 132107).docx`
 pub fn conflict_relpath(relpath: &str, device_name: &str, when: Option<f64>) -> String {
     let dt = local_datetime(when.unwrap_or_else(now_secs));
@@ -295,10 +313,15 @@ pub fn conflict_relpath(relpath: &str, device_name: &str, when: Option<f64>) -> 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| relpath.to_string());
     let (stem, suffix) = split_name_suffix(&name);
-    let new_name = format!(
-        "{stem} (冲突副本 {tag} {}){suffix}",
-        dt.format("%Y-%m-%d %H%M%S")
-    );
+    let middle = format!(" (冲突副本 {tag} {})", dt.format("%Y-%m-%d %H%M%S"));
+    // Windows 单段文件名上限 255 个 UTF-16 单元；这里留出撞名时追加 `-2`/`-3`
+    // 的余量。原名过长时截短 stem（尽量保留扩展名），否则隔离改名会失败。
+    const MAX_NAME_UNITS: usize = 240;
+    let budget = MAX_NAME_UNITS.saturating_sub(middle.encode_utf16().count());
+    let suffix_kept = truncate_utf16(suffix, budget).trim_end_matches(|c| c == ' ' || c == '.');
+    let stem_budget = budget.saturating_sub(suffix_kept.encode_utf16().count());
+    let stem_kept = truncate_utf16(stem, stem_budget).trim_end_matches(|c| c == ' ' || c == '.');
+    let new_name = format!("{stem_kept}{middle}{suffix_kept}");
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     let joined = parent.join(new_name);
     joined.to_string_lossy().replace('\\', "/")
@@ -306,7 +329,10 @@ pub fn conflict_relpath(relpath: &str, device_name: &str, when: Option<f64>) -> 
 
 fn new_conflict_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(.+?) \(冲突副本 .+?\)(\.[^.]*)?$").expect("regex"))
+    // 冲突副本名形如「原名 (冲突副本 设备 时间).ext」；同一时间戳撞名时
+    // quarantine 会在后缀前追加 `-2`、`-3`…，这里要一并识别，否则这些
+    // 副本不参与 max_conflicts 上限清理，上限会被悄悄突破。
+    RE.get_or_init(|| Regex::new(r"^(.+?) \(冲突副本 .+?\)(?:-\d+)?(\.[^.]*)?$").expect("regex"))
 }
 
 fn old_conflict_re() -> &'static Regex {
@@ -470,31 +496,13 @@ pub fn free_tcp_port() -> io::Result<u16> {
 }
 
 /// 程序自身所在目录下的 `data\`：所有运行时文件（配置、台账、日志、临时文件、
-/// 回收区、更新包、WebView2 缓存、导出文件）都放在这里，不写到程序目录以外。
+/// 回收区、更新包、导出文件）都放在这里，不写到程序目录以外。
 pub fn portable_data_dir() -> PathBuf {
     let base = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     base.join("data")
-}
-
-/// 旧版本的数据目录（仅用于首次启动迁移，不再写入）。
-pub fn localappdata_dir() -> PathBuf {
-    if let Ok(base) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(base).join(super::APP_NAME);
-    }
-    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join("AppData")
-        .join("Local")
-        .join(super::APP_NAME)
-}
-
-/// 旧版服务模式的数据目录（仅用于首次启动迁移，不再写入）。
-pub fn programdata_dir() -> PathBuf {
-    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
-    PathBuf::from(base).join(super::APP_NAME)
 }
 
 /// run 模式的数据目录解析：显式 --data-dir > LANSYNC_HOME > 程序目录\data。
@@ -510,72 +518,6 @@ pub fn resolve_data_dir(explicit: Option<&str>) -> PathBuf {
         }
     }
     portable_data_dir()
-}
-
-/// 把旧数据目录里的配置与台账复制到新目录（只复制，不删除旧数据）。
-/// 新数据目录已有 config.json 时什么都不做，返回 None。
-pub fn migrate_legacy_data_from(data_dir: &Path, candidates: &[PathBuf]) -> Option<PathBuf> {
-    if data_dir.join("config.json").exists() {
-        return None;
-    }
-    for legacy in candidates {
-        if legacy == data_dir || !legacy.join("config.json").exists() {
-            continue;
-        }
-        if std::fs::create_dir_all(data_dir).is_err() {
-            return None;
-        }
-        // 先完整复制到临时暂存目录，全部成功后再逐个 rename（config.json 最后落盘，
-        // 它存在即代表迁移完成）；任何文件复制失败都不会留下半套数据阻断下次重试。
-        let staging = data_dir.join(format!(
-            ".migrate-{}-{}",
-            std::process::id(),
-            now_ns()
-        ));
-        if std::fs::create_dir_all(&staging).is_err() {
-            return None;
-        }
-        let mut ok = true;
-        for name in ["config.json", "state.db", "state.db-wal", "state.db-shm"] {
-            let src = legacy.join(name);
-            if !src.exists() {
-                continue;
-            }
-            if std::fs::copy(&src, staging.join(name)).is_err() {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            // 先放台账和 WAL/SHM，最后放 config.json；目标已存在的文件不覆盖。
-            for name in ["state.db", "state.db-wal", "state.db-shm", "config.json"] {
-                let staged = staging.join(name);
-                if !staged.exists() {
-                    continue;
-                }
-                let dst = data_dir.join(name);
-                if dst.exists() {
-                    continue;
-                }
-                if std::fs::rename(&staged, &dst).is_err() {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        let _ = std::fs::remove_dir_all(&staging);
-        if ok && data_dir.join("config.json").exists() {
-            return Some(legacy.clone());
-        }
-    }
-    None
-}
-
-/// 首次以程序目录为数据目录启动时，从 `%LOCALAPPDATA%\LanSync` /
-/// `%PROGRAMDATA%\LanSync` 迁移旧配置与台账，避免升级后丢配对和文件夹列表。
-pub fn migrate_legacy_data(data_dir: &Path) -> Option<PathBuf> {
-    let candidates = [localappdata_dir(), programdata_dir()];
-    migrate_legacy_data_from(data_dir, &candidates)
 }
 
 /// 系统目录下的可执行文件绝对路径（如 curl.exe / powershell.exe），
@@ -759,6 +701,32 @@ mod tests {
     }
 
     #[test]
+    fn conflict_name_is_truncated_to_windows_limit() {
+        let long_cn = format!("{}.txt", "超长文件名".repeat(40));
+        let out = conflict_relpath(
+            &format!("dir/{long_cn}"),
+            "PC-A",
+            Some(1_765_000_000.0),
+        );
+        let fname = out.rsplit('/').next().unwrap();
+        assert!(
+            fname.encode_utf16().count() <= 240,
+            "冲突名超过预留上限：{}",
+            fname.encode_utf16().count()
+        );
+        assert!(fname.contains(" (冲突副本 PC-A "));
+        assert!(fname.ends_with(".txt"));
+        assert!(validate_windows_relpath(&out).is_ok());
+
+        let long_ascii = format!("{}.docx", "a".repeat(250));
+        let out = conflict_relpath(&long_ascii, "PC-A", Some(1_765_000_000.0));
+        let fname = out.rsplit('/').next().unwrap();
+        assert!(fname.encode_utf16().count() <= 240);
+        assert!(fname.ends_with(".docx"));
+        assert!(conflict_key(fname).is_some());
+    }
+
+    #[test]
     fn conflict_key_recognizes_both_formats() {
         assert_eq!(
             conflict_key("a (冲突副本 PC 2026-01-01 000000).txt"),
@@ -848,49 +816,4 @@ mod tests {
         assert_eq!(dir.parent(), Some(exe_dir.as_path()));
     }
 
-    #[test]
-    fn legacy_migration_failure_leaves_no_config_for_retry() {
-        let root = crate::testutil::test_dir("legacy-migrate-fail");
-        let legacy = root.join("legacy");
-        let fresh = root.join("data");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("config.json"), b"{}").unwrap();
-        // state.db 用目录模拟复制失败（锁定/IO 错误等价场景）。
-        std::fs::create_dir_all(legacy.join("state.db")).unwrap();
-        assert!(migrate_legacy_data_from(&fresh, &[legacy.clone()]).is_none());
-        assert!(!fresh.join("config.json").exists(), "失败时不能留下 config.json 阻断重试");
-        assert!(!fresh.join("state.db").exists());
-        // 修复后再迁移应成功。
-        std::fs::remove_dir_all(legacy.join("state.db")).unwrap();
-        std::fs::write(legacy.join("state.db"), b"db").unwrap();
-        assert_eq!(
-            migrate_legacy_data_from(&fresh, &[legacy.clone()]).as_deref(),
-            Some(legacy.as_path())
-        );
-        assert!(fresh.join("config.json").exists());
-        assert!(fresh.join("state.db").exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn legacy_data_is_copied_only_when_new_dir_empty() {
-        let root = crate::testutil::test_dir("legacy-migrate");
-        let legacy = root.join("legacy");
-        let fresh = root.join("data");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("config.json"), b"{\"a\":1}").unwrap();
-        std::fs::write(legacy.join("state.db"), b"db").unwrap();
-        std::fs::write(legacy.join("state.db-wal"), b"wal").unwrap();
-        let from = migrate_legacy_data_from(&fresh, &[legacy.clone()]);
-        assert_eq!(from.as_deref(), Some(legacy.as_path()));
-        assert!(fresh.join("config.json").exists());
-        assert!(fresh.join("state.db").exists());
-        assert!(fresh.join("state.db-wal").exists());
-        // 已有配置时不再覆盖
-        std::fs::write(fresh.join("config.json"), b"{\"b\":2}").unwrap();
-        assert!(migrate_legacy_data_from(&fresh, &[legacy]).is_none());
-        let text = std::fs::read_to_string(fresh.join("config.json")).unwrap();
-        assert!(text.contains("\"b\""));
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

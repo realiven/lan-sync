@@ -407,6 +407,7 @@ impl Store {
             "base",
             "dirs",
             "dir_tombstones",
+            "revived",
         ] {
             let mut stmt = db.prepare(&format!("DELETE FROM {table} WHERE folder_id=?"))?;
             stmt.bind_all(&[Value::Text(folder_id.to_string())])?;
@@ -540,27 +541,42 @@ impl Store {
         deleted_at_ns: Option<i64>,
     ) -> Result<()> {
         let db = self.lock();
-        let mut stmt = db.prepare(
-            "INSERT INTO tombstones(folder_id, relpath, deleted_at_ns, last_hash)
-             VALUES(?,?,?,?)
-             ON CONFLICT(folder_id, relpath) DO UPDATE SET
-               deleted_at_ns=excluded.deleted_at_ns, last_hash=excluded.last_hash",
-        )?;
-        stmt.bind_all(&[
-            Value::Text(folder_id.to_string()),
-            Value::Text(relpath.to_string()),
-            Value::Integer(deleted_at_ns.unwrap_or_else(now_ns)),
-            Value::Text(last_hash.to_string()),
-        ])?;
-        stmt.step()?;
-        drop(stmt);
-        let mut stmt = db.prepare("DELETE FROM files WHERE folder_id=? AND relpath=?")?;
-        stmt.bind_all(&[
-            Value::Text(folder_id.to_string()),
-            Value::Text(relpath.to_string()),
-        ])?;
-        stmt.step()?;
-        Ok(())
+        // 写墓碑与删 files 行必须原子：否则崩溃可能留下“墓碑 + 文件行并存”，
+        // 让后续同步误判该文件仍在磁盘而被复活，或造成状态不一致。
+        db.exec("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            let mut stmt = db.prepare(
+                "INSERT INTO tombstones(folder_id, relpath, deleted_at_ns, last_hash)
+                 VALUES(?,?,?,?)
+                 ON CONFLICT(folder_id, relpath) DO UPDATE SET
+                   deleted_at_ns=excluded.deleted_at_ns, last_hash=excluded.last_hash",
+            )?;
+            stmt.bind_all(&[
+                Value::Text(folder_id.to_string()),
+                Value::Text(relpath.to_string()),
+                Value::Integer(deleted_at_ns.unwrap_or_else(now_ns)),
+                Value::Text(last_hash.to_string()),
+            ])?;
+            stmt.step()?;
+            drop(stmt);
+            let mut stmt = db.prepare("DELETE FROM files WHERE folder_id=? AND relpath=?")?;
+            stmt.bind_all(&[
+                Value::Text(folder_id.to_string()),
+                Value::Text(relpath.to_string()),
+            ])?;
+            stmt.step()?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                db.exec("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = db.exec("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
     pub fn remove_tombstone(&self, folder_id: &str, relpath: &str) -> Result<()> {
@@ -1097,7 +1113,8 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
         let mut stmt = db.prepare("DELETE FROM conflicts WHERE id=?")?;
         stmt.bind_all(&[Value::Integer(conflict_id)])?;
         stmt.step()?;
-        Ok(true)
+        // 只有真的删到行才算成功：不存在的 id 应返回 false，供上层区分。
+        Ok(db.changes() > 0)
     }
 
     /// 本程序为该原文件登记过的冲突副本路径：清理旧副本时只允许删除这些，

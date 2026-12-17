@@ -68,10 +68,12 @@ mod imp {
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
+            let (content_w, content_h) = theme::scroll_content_size(hwnd, rc.right, rc.bottom);
+            let saved = theme::scroll_paint_begin(hwnd, hdc);
             theme::paint_dialog_shell(
                 hdc,
-                rc.right,
-                rc.bottom,
+                content_w,
+                content_h,
                 "添加共享文件夹",
                 "输入或选择本地文件夹路径，添加后可在「文件夹管理」授权给其他设备",
             );
@@ -84,6 +86,7 @@ mod imp {
             theme::draw_input_frame(hdc, 124, 128, 352, FIELD_H);
             theme::draw_divider(hdc, 0, 176, CLIENT_W);
             theme::paint_focus_outline(hwnd, hdc);
+            theme::scroll_paint_end(hdc, saved);
             EndPaint(hwnd, &ps);
         }
     }
