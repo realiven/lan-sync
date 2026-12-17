@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, GetClassNameW, GetClientRect, GetDlgItem, GetScrollInfo,
     GetMessageW, GetParent, GetPropW, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GW_CHILD, GW_HWNDNEXT, IsChild, IsDialogMessageW, IsWindow,
-    MoveWindow, PostMessageW, SendMessageW, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
+    MoveWindow, PostMessageW, PostQuitMessage, SendMessageW, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, TranslateMessage, GWLP_USERDATA, GWL_STYLE, MSG,
     SB_HORZ, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS,
     SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -223,6 +223,8 @@ pub fn palette() -> &'static Palette {
 }
 
 fn reset_brushes() {
+    // 所有窗口类注册时 hbrBackground 均为空（WM_ERASEBKGND 里按当前主题画刷重绘），
+    // 因此这里删除旧画刷不会留下窗口类持有的悬空 GDI 句柄。
     for slot in [&BG_BRUSH, &INPUT_BRUSH] {
         let old = slot.swap(0, Ordering::SeqCst);
         if old != 0 {
@@ -684,7 +686,18 @@ pub unsafe fn run_modal_loop(hwnd: HWND, parent: HWND, default_id: usize) {
     scroll_focus_into_view(hwnd);
     loop {
         let result = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
-        if result <= 0 || msg.message == 0x0012 {
+        if result == 0 {
+            // 收到 WM_QUIT。弹窗自身销毁会 PostQuitMessage（只用于结束本层
+            // 模态循环）；如果父窗口此时已经不在了，说明整个程序正在退出
+            // （主窗口被销毁会连带销毁它的所有 owner 弹窗），必须把 WM_QUIT
+            // 继续投给外层主消息循环，否则主循环永远阻塞，进程变成无窗口
+            // 僵尸并继续占用端口与单实例锁。
+            if !parent.is_null() && IsWindow(parent) == 0 {
+                PostQuitMessage(0);
+            }
+            break;
+        }
+        if result == -1 || msg.message == 0x0012 {
             // 0x0012 = WM_QUIT：模态窗口销毁时投递，只结束本次模态循环。
             break;
         }
@@ -825,7 +838,7 @@ pub fn create_checkbox(parent: HWND, text: &str) -> HWND {
 }
 
 fn choice_prop() -> Vec<u16> {
-    "LanSync c hoice".encode_utf16().chain(std::iter::once(0)).collect()
+    "LanSync choice".encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// 让自绘选项按钮（分段选择）使用指定底色（卡片色），避免圆角外露页面底色。

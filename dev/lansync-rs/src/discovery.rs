@@ -82,8 +82,8 @@ impl DiscoveryService {
 
         let stop = Arc::clone(&self.stop);
         let announce = Arc::clone(&self.announce);
-        let failed = Arc::clone(&self.failed);
         let host_for_thread = Arc::clone(&host);
+        self.failed.store(false, Ordering::SeqCst);
         let handle = std::thread::Builder::new()
             .name("lansync-discovery".into())
             .spawn(move || {
@@ -143,10 +143,12 @@ impl DiscoveryService {
                         }
                     }
                 }
-                failed.store(false, Ordering::SeqCst);
             })
-            .ok();
-        *self.handle.lock().unwrap() = handle;
+            .map_err(|err| {
+                self.failed.store(true, Ordering::SeqCst);
+                anyhow!("启动发现线程失败：{err}")
+            })?;
+        *self.handle.lock().unwrap() = Some(handle);
         Ok(())
     }
 
@@ -232,6 +234,12 @@ fn payload(host: &Arc<dyn SyncHost>) -> Option<Vec<u8>> {
     seal_announce(&cfg.cluster_secret, &info)
 }
 
+fn ts_is_fresh(info: &Value, now: f64) -> bool {
+    info.get("ts")
+        .and_then(|v| v.as_f64())
+        .is_some_and(|ts| (now - ts).abs() <= 300.0)
+}
+
 fn parse_announce(
     data: &[u8],
     addr: &SocketAddr,
@@ -240,6 +248,10 @@ fn parse_announce(
     let cfg = host.session_config();
     let info = open_announce(&cfg.cluster_secret, data)?;
     if get_str(&info, "magic") != MAGIC {
+        return None;
+    }
+    // 拒绝过期的重放报文（容忍 5 分钟时钟偏差）。
+    if !ts_is_fresh(&info, now_secs()) {
         return None;
     }
     let device_id = get_str(&info, "device_id");
@@ -321,5 +333,19 @@ mod tests {
         // 每次加密使用随机 nonce，同一内容密文不同。
         let sealed2 = seal_announce("cluster-secret", &sample()).unwrap();
         assert_ne!(sealed, sealed2);
+    }
+
+    #[test]
+    fn stale_or_missing_timestamp_announce_is_rejected() {
+        let now = 1_800_000_000.0;
+        let mut info = sample();
+        info["ts"] = json!(now - 10.0);
+        assert!(ts_is_fresh(&info, now));
+        info["ts"] = json!(now - 301.0);
+        assert!(!ts_is_fresh(&info, now), "过旧报文应视为重放拒绝");
+        info["ts"] = json!(now + 301.0);
+        assert!(!ts_is_fresh(&info, now), "异常未来时间也应拒绝");
+        info.as_object_mut().unwrap().remove("ts");
+        assert!(!ts_is_fresh(&info, now), "缺少时间戳的报文应拒绝");
     }
 }

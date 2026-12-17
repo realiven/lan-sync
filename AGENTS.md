@@ -40,14 +40,14 @@
 | 启动方式 | 复制 `dist/lan-sync.exe` → `.runtime/cache/<副本>/lan-sync-test.exe`，带 `--data-dir <测试目录> --no-tray --no-discovery`（只测同步/接口时再加 `--no-browser`；它会关闭原生窗口），测试端口 `18787/18788/18789`（备用 `18797/18798/18799`），绝不直接启动 `dist/` 原件 |
 | 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
 | 重点用例 | P0-01…P0-27（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
-| 项目基线 | 版本 `1.0.1`（2026-12-17，重构版 + v5 + UI 两轮大修 + 非 UI 审计修复 + 安全与生命周期加固 + 遗留项收尾 + 小窗口/主题/数据目录收尾 + 内核缺陷修复 + 弹窗自适应滚动）：单测 176 通过 / 1 ignored（lib 174 + bin 2）、selftest 61/61、隐藏桌面界面冒烟 27/27、极小工作区弹窗滚动隐藏桌面校验 81/81（debug + release，含 150%/768p 与窄工作区纵/横滚动、滚轮、Tab 焦点自动滚入视口）、常规隐藏桌面回归 12/12、发布件冒烟全部 PASS（第二实例 0.03 秒退出）、非 UI 审计专项 13/13、发布件冒烟 9/9、P1 专项 25/25、P1-13 只读目录 3/3、身份冒充端到端 3/3、加密发现端到端 3/3、托盘真实图标 7/7、SSE/设置持久化 4/4、全窗口浅/深截图 16 张居中偏差 0–0.5px、小窗/主题隐藏桌面截图 7 张（主窗口默认 800×560、最小 740×500、设置 640×530，浅/深 + 最小空状态）、空闲 5 分钟 CPU 0.052% 单核 / 工作集 12.2MB / 私有 2.2MB / 6 个自有线程、干净退出；自有常驻线程 7（窗口）/6（headless）；UI 走查清单 `dev/lansync-rs/docs/UI-100-FIXES.md`、`dev/lansync-rs/docs/UI-100-FIXES-2.md`；审计报告 `.runtime/runs/20261216-1326-non-ui-audit/`，加固报告 `.runtime/runs/20261216-2025-hardening/`，遗留项收尾 `.runtime/runs/20261216-2115-leftovers/`，质量复查 `.runtime/runs/20261216-2145-quality/`，不安全函数清理 `.runtime/runs/20261216-2323-unsafe-cleanup/`，小窗/主题收尾 `.runtime/runs/20261217-0210-ui-compact/`，弹窗滚动与内核修复 `.runtime/runs/20261217-1430-dialog-scroll/` |
+| 项目基线 | 版本 `1.0.2`（2026-12-18，更新链路修复 + 遗留问题修复）：单测 185 通过 / 2 ignored（lib 183 通过 / 2 ignored + bin 2）、真实进程更新脚本端到端 2/2（正常更新 + 旧进程未退出取消且不改文件）、更新结果提示端到端 22/22（无界面 3 场景 + 隐藏桌面失败提示框）、selftest 61/61、隐藏桌面界面回归 12/12、极小工作区弹窗滚动 81/81（debug + release）、弹窗打开时退出复现 settings/update 均 12 秒内退出码 0、托盘真实图标 7/7、TaskbarCreated 恢复 4/4、发布件冒烟 19/19（第二实例 0.03 秒退出）、clippy 0 error、门禁 17/17、发布件 `lan-sync.exe` 3,278,848 字节 SHA256 `13a6623984ba8ff6b72f80cc7602aad8f0a9fa7293890c9ec544e5598c3f96f2`；报告 `.runtime/runs/20261217-2300-update-fix/`；历史报告：`.runtime/runs/20261216-1326-non-ui-audit/`、`20261216-2025-hardening/`、`20261216-2115-leftovers/`、`20261216-2145-quality/`、`20261216-2323-unsafe-cleanup/`、`20261217-0210-ui-compact/`、`20261217-1430-dialog-scroll/` |
 
 ### 项目事实
 
 | 项 | 值 |
 |---|---|
 | 源码 | `dev/lansync-rs/src/`（Rust 2021，crate `lansync`） |
-| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 176 项通过 + 1 ignored：lib 174 + bin 2） |
+| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 185 项通过 + 2 ignored：lib 183 通过 / 2 ignored + bin 2） |
 | 构建 | `dev/lansync-rs/scripts/build.ps1` → `dist/lan-sync.exe`、`dist/SHA256SUMS.txt`（一行）、`dist/lan-sync-portable-<版本>.zip`；**binutils 依赖 mingw 运行库**：`as.exe`/`dlltool.exe` 需要 `libintl-8.dll`、`libzstd.dll`、`libiconv-2.dll`，缺了在链接阶段报 `0xC0000135`，可从 `C:\Program Files\Git\ucrt64\bin` 复制进 `~/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/` |
 | 工具链 | 仅 `x86_64-pc-windows-gnu`；无 MSVC、无 NSIS；SQLite 动态加载 `winsqlite3.dll`，不需要 C 编译器 |
 | 端口 | 产品 `127.0.0.1:8787`、同步 `8788`、发现 `8789`；测试用 `18787/18788/18789` |
@@ -99,7 +99,7 @@ exe 冒烟：拷贝 `dist/lan-sync.exe` → `.runtime/cache/exe-smoke/`，记录
 |---|---|---|
 | P0-01 | 产物完整性 | `lan-sync.exe` + `SHA256SUMS.txt` 齐全且匹配；便携 zip 可解压 |
 | P0-02 | 版本一致 | `Cargo.toml` / `CHANGELOG.md` / `/api/state` 三处一致 |
-| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 176 通过 + 1 ignored：lib 174 + bin 2） |
+| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 185 通过 + 2 ignored：lib 183 通过 / 2 ignored + bin 2） |
 | P0-04 | 端到端自检 | `selftest` 全 PASS、退出码 0（当前 61 项，含三节点两文件夹并发、共享邀请/拒绝/撤销、空闲日志降噪、回收区恢复后再同步、手动放回（含发起方 A 场景）、同名修改大小不变、3MiB 块协商续传、回收区单条删除/清空） |
 | P0-05 | exe 冒烟 | 版本、401/200、静态/favicon 200、单实例、干净退出、副本哈希不变 |
 | P0-06 | 双节点演示 | `demo --duration 45`：A/B 双向同步；24MB 文件进度到 100% |
@@ -135,7 +135,7 @@ P2-01 托盘（需桌面会话）· P2-02 桌面图标只建一次 · P2-03 配�
 
 > 无桌面会话或涉及系统级注册时标「未覆盖」，不能算通过。
 
-### 已知缺陷与限制（1.0.1）
+### 已知缺陷与限制（1.0.2）
 
 - 目录删除/重命名通过协议 v2 的目录清单传播；非空目录仍不会被删（文件先同步、空目录后清）。
 - 多设备并发按文件夹会话串行（协议 v3+），所有现行对端均支持；同步会话占用文件夹期间后台扫描会跳过后在会话结束时补扫。
@@ -148,7 +148,10 @@ P2-01 托盘（需桌面会话）· P2-02 桌面图标只建一次 · P2-03 配�
 - 文件夹默认不授权任何设备：发起方勾选设备后，接收方必须接受共享邀请才会同步；取消勾选会通知对方撤销。
 - 目录同步只传播“存在/不存在”，不同步目录权限与时间戳。
 - 主题在「设置」里选择跟随系统/浅色/深色，保存后立即生效；跟随系统时运行中切换系统深浅色会即时刷新。弹窗里的滚动条/系统消息框仍是 Windows 原生样式。
-- 小工作区弹窗自动滚动：弹窗外框夹紧到显示器工作区，内容超出时出现纵向/横向滚动条（滚轮、Shift+滚轮、Tab 焦点自动滚入视口）；测试钩子 `LANSYNC_TEST_WORK_W/H` 可缩小工作区模拟 1366×768@150% 等极小屏幕（仅测试用，不影响正常启动）。系统消息框仍为 Windows 原生样式。
+- 小工作区弹窗自动滚动：弹窗外框夹紧到显示器工作区，内容超出时出现纵向/横向滚动条（滚轮、Shift+滚轮、Tab 焦点自动滚入视口）；测试钩子 `LANSYNC_TEST_WORK_W/H` 可缩小工作区模拟 1366×768@150% 等极小屏幕（仅测试用，不影响正常启动）。`LANSYNC_TEST_DROP` 拖入测试钩子只在调试构建启用。系统消息框仍为 Windows 原生样式。
+- 自动更新：旧进程在收到退出请求时投递 WM_CLOSE；即使弹窗打开，退出请求也会传回主消息循环，不再产生无窗口僵尸进程。更新脚本等待旧进程真正退出（最多 90 秒），超时则取消且不修改任何程序文件；新版本启动后用 `/api/hello` 校验版本、设备标识与数据目录后才报成功并清理 `lan-sync.exe.old`，失败自动回滚旧版；失败原因在重启后的实例以原生提示框告知（一次性消费 `apply-status.json`，`done=false` 中间状态不会误报）。从 1.0.0/1.0.1 直接跳到 1.0.2 的旧版更新器仍有已修复前的缺陷（旧版 v1.0.1 升级时可能误报成功并留下无窗口旧进程），首次需手动结束旧进程并启动新 exe 一次，之后自动更新正常。
+- 服务：`sc stop`/更新脚本停止服务现在经 HandlerEx 的 `dwControl` 正确触发优雅退出（并接受关机控制）；服务启动早期失败写入 `data\logs\bootstrap.log` 与 `data\logs\service-start-error.txt`，`start` 命令报错会附带该原因。真实服务注册仍需管理员手动执行。
+- 显示与会话安全限制：进程只声明 system-DPI-aware（无 Per-Monitor V2 / `WM_DPICHANGED`），混合 DPI 多显示器下拖到非主屏时窗口整体位图缩放；主窗口固定布局无滚动条/工具提示/UIA；会话密钥由配对码（长期 PSK）+ 握手 nonce 经 HKDF 派生，不使用临时 DH，无前向保密（配对码泄露可解密历史录制的流量）。
 - 进程线程总数包含 Windows 输入法/DWM/GDI 等系统线程（有窗口时明显更多）；程序自有常驻线程为 7（窗口）/6（headless）。
 - 无 CI；桌面交互需桌面会话；真多机需用户批准。
 - 每轮记录：`.runtime/runs/<YYYYMMDD-HHMM>-<scope>/`（`run.json`、`report.md`、`evidence/`、`logs/`），收尾跑 `audit.py` 门禁，报告含「门禁」节。

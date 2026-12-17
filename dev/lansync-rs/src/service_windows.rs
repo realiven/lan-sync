@@ -30,7 +30,7 @@ use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
     CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
-    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
     SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
     SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
@@ -107,6 +107,11 @@ pub fn status() -> String {
 
 pub fn start_service() -> Result<String> {
     let service = open_service(SERVICE_START | SERVICE_QUERY_STATUS)?;
+    let _ = std::fs::remove_file(
+        crate::util::portable_data_dir()
+            .join("logs")
+            .join("service-start-error.txt"),
+    );
     unsafe {
         let started = StartServiceW(service, 0, std::ptr::null());
         if started == 0 {
@@ -129,12 +134,34 @@ pub fn start_service() -> Result<String> {
             std::thread::sleep(Duration::from_millis(250));
         }
         let state = status.dwCurrentState;
+        let exit_code = status.dwWin32ExitCode;
+        let service_code = status.dwServiceSpecificExitCode;
         CloseServiceHandle(service);
         if state != SERVICE_RUNNING {
-            return Err(anyhow!("服务启动未完成（当前状态码：{state}）"));
+            let detail = service_start_error_detail(&status);
+            if exit_code == ERROR_SERVICE_SPECIFIC_ERROR {
+                return Err(anyhow!(
+                    "服务启动未完成（当前状态码：{state}，服务退出码：{service_code}）{detail}"
+                ));
+            }
+            return Err(anyhow!("服务启动未完成（当前状态码：{state}）{detail}"));
         }
     }
     Ok(status())
+}
+
+/// 读取服务启动失败时落盘的原因，拼进 start 命令的报错里（服务无控制台，只能落盘）。
+fn service_start_error_detail(status: &SERVICE_STATUS) -> String {
+    let path = crate::util::portable_data_dir()
+        .join("logs")
+        .join("service-start-error.txt");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let text = text.trim();
+        if !text.is_empty() && status.dwCurrentState != SERVICE_RUNNING {
+            return format!("：{text}");
+        }
+    }
+    String::new()
 }
 
 pub fn stop_service() -> Result<String> {
@@ -490,10 +517,24 @@ pub fn run_service(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 服务启动失败时把原因同时写入 bootstrap.log 与 service-start-error.txt：
+/// 服务没有控制台，日志未初始化前的失败若只走 eprintln 会彻底丢失。
+fn record_service_error(data_dir: &Path, message: &str) {
+    crate::logging::bootstrap(&data_dir.join("logs"), message);
+    let _ = std::fs::write(
+        data_dir.join("logs").join("service-start-error.txt"),
+        message,
+    );
+}
+
 unsafe extern "system" fn service_main(
     _argc: u32,
     _argv: *mut windows_sys::core::PWSTR,
 ) {
+    let data_dir = DATA_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(crate::util::portable_data_dir);
     let name = wide(SERVICE_NAME);
     let status_handle = RegisterServiceCtrlHandlerExW(
         name.as_ptr(),
@@ -501,76 +542,95 @@ unsafe extern "system" fn service_main(
         std::ptr::null(),
     );
     if status_handle.is_null() {
+        record_service_error(&data_dir, "服务启动失败：注册服务控制处理程序失败");
         return;
     }
     let stop_event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
     if stop_event.is_null() {
+        record_service_error(&data_dir, "服务启动失败：创建停机事件失败");
         set_status(status_handle, SERVICE_STOPPED, 0, 0, 0);
         return;
     }
     STOP_EVENT.store(stop_event as isize, Ordering::SeqCst);
-    set_status(status_handle, SERVICE_START_PENDING, 1, 5000, 0);
+    // 先清掉上一次的失败记录，避免本次启动失败时读到陈旧原因。
+    let _ = std::fs::remove_file(data_dir.join("logs").join("service-start-error.txt"));
+    set_status(status_handle, SERVICE_START_PENDING, 1, 30000, 0);
 
-    let data_dir = DATA_DIR
-        .get()
-        .cloned()
-        .unwrap_or_else(crate::util::portable_data_dir);
     let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<(), String>>();
     let stop_event_isize = stop_event as isize;
-    let worker = std::thread::Builder::new()
+    let worker_data_dir = data_dir.clone();
+    let worker = match std::thread::Builder::new()
         .name("lansync-service".into())
         .spawn(move || {
-            let result = run_service_worker(data_dir, stop_event_isize, ready_tx.clone());
+            let result = run_service_worker(worker_data_dir, stop_event_isize, ready_tx.clone());
             if let Err(err) = &result {
                 logging::error("lansync.service", &format!("服务运行失败：{err:#}"));
             }
-        })
-        .ok();
+        }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            let message = format!("服务启动失败：无法创建工作线程：{err}");
+            record_service_error(&data_dir, &message);
+            set_status(status_handle, SERVICE_STOPPED, 99, 0, 0);
+            return;
+        }
+    };
 
     match ready_rx.recv_timeout(Duration::from_secs(30)) {
         Ok(Ok(())) => {
-            set_status(status_handle, SERVICE_RUNNING, 0, 0, SERVICE_ACCEPT_STOP);
-            if let Some(worker) = worker {
-                let _ = worker.join();
-            }
+            set_status(
+                status_handle,
+                SERVICE_RUNNING,
+                0,
+                0,
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+            );
+            let _ = worker.join();
             set_status(status_handle, SERVICE_STOPPED, 0, 0, 0);
         }
         Ok(Err(err)) => {
-            logging::error("lansync.service", &format!("服务启动失败：{err}"));
+            let message = format!("服务启动失败：{err}");
+            record_service_error(&data_dir, &message);
+            logging::error("lansync.service", &message);
             unsafe {
                 SetEvent(stop_event);
             }
-            if let Some(worker) = worker {
-                let _ = worker.join();
-            }
-            set_status(
-                status_handle,
-                SERVICE_STOPPED,
-                0,
-                0,
-                0,
-            );
+            let _ = worker.join();
+            set_status(status_handle, SERVICE_STOPPED, 99, 0, 0);
         }
-        Err(_) => {
-            logging::error("lansync.service", "服务启动超时");
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let message = "服务启动失败：服务工作线程在工作前意外退出";
+            record_service_error(&data_dir, message);
+            logging::error("lansync.service", message);
             unsafe {
                 SetEvent(stop_event);
             }
-            if let Some(worker) = worker {
-                let _ = worker.join();
+            let _ = worker.join();
+            set_status(status_handle, SERVICE_STOPPED, 99, 0, 0);
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let message = "服务启动失败：30 秒内未完成初始化";
+            record_service_error(&data_dir, message);
+            logging::error("lansync.service", message);
+            unsafe {
+                SetEvent(stop_event);
             }
-            set_status(status_handle, SERVICE_STOPPED, 0, 0, 0);
+            let _ = worker.join();
+            set_status(status_handle, SERVICE_STOPPED, 99, 0, 0);
         }
     }
 }
 
+/// HandlerEx 的参数顺序是 (dwControl, dwEventType, lpEventData, lpContext)：
+/// 停止/关机请求在第一个参数里，第二个参数对 STOP 是 0。此前误看第二个参数，
+/// 导致 `sc stop` / 更新脚本 `sc stop LanSync` 永远无法让服务优雅退出。
 unsafe extern "system" fn control_handler(
-    _control: u32,
-    event_type: u32,
+    control: u32,
+    _event_type: u32,
     _event_data: *mut c_void,
     _context: *mut c_void,
 ) -> u32 {
-    if event_type == SERVICE_CONTROL_STOP || event_type == SERVICE_CONTROL_SHUTDOWN {
+    if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
         let handle = STOP_EVENT.load(Ordering::SeqCst);
         if handle != 0 {
             SetEvent(handle as *mut c_void);
@@ -665,6 +725,56 @@ mod tests {
     #[test]
     fn service_name_is_stable() {
         assert_eq!(SERVICE_NAME, "LanSync");
+    }
+
+    #[test]
+    fn service_start_error_is_persisted_for_start_command() {
+        let dir = crate::testutil::test_dir("service-error-log");
+        record_service_error(&dir, "服务启动失败：测试原因");
+        let bootstrap = std::fs::read_to_string(dir.join("logs").join("bootstrap.log")).unwrap();
+        assert!(bootstrap.contains("测试原因"), "bootstrap.log 应记录早期失败原因");
+        let detail =
+            std::fs::read_to_string(dir.join("logs").join("service-start-error.txt")).unwrap();
+        assert_eq!(detail, "服务启动失败：测试原因");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_stop_control_reads_first_handler_argument() {
+        unsafe {
+            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            assert!(!event.is_null());
+            STOP_EVENT.store(event as isize, Ordering::SeqCst);
+            // SCM 下发 SERVICE_CONTROL_STOP 时 dwEventType 为 0，必须仍触发停机事件。
+            control_handler(
+                SERVICE_CONTROL_STOP,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(
+                WaitForSingleObject(event, 0),
+                WAIT_OBJECT_0,
+                "停止控制必须置位停机事件（参数顺序 dwControl 在前）"
+            );
+            windows_sys::Win32::Foundation::CloseHandle(event);
+            // 反向验证：只有第二个参数等于 STOP 而 dwControl 是其它值时不得误触发。
+            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            STOP_EVENT.store(event as isize, Ordering::SeqCst);
+            control_handler(
+                0x0004,
+                SERVICE_CONTROL_STOP,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert_ne!(
+                WaitForSingleObject(event, 0),
+                WAIT_OBJECT_0,
+                "仅 event_type 匹配不应触发停止"
+            );
+            windows_sys::Win32::Foundation::CloseHandle(event);
+            STOP_EVENT.store(0, Ordering::SeqCst);
+        }
     }
 
     #[test]

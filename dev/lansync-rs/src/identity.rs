@@ -6,18 +6,30 @@ use std::path::Path;
 
 pub fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
-    if getrandom::getrandom(&mut buf).is_err() {
-        // 极端情况下退回时间/地址混合，至少保证程序能启动。
-        let seed = crate::util::now_ns() as u64 ^ (&buf as *const _ as usize as u64);
-        let mut x = seed | 1;
-        for byte in &mut buf {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *byte = (x & 0xff) as u8;
+    if getrandom::getrandom(&mut buf).is_ok() {
+        return buf;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len().min(u32::MAX as usize) as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            return buf;
         }
     }
-    buf
+    // 随机数用于配对码、界面令牌、nonce 与会话密钥；系统 CSPRNG 失败时
+    // 绝不能退回时间/地址混合的可预测序列，直接终止并留下日志。
+    eprintln!("LanSync: 系统安全随机数不可用，已终止运行以保护密钥安全");
+    std::process::abort();
 }
 
 pub fn new_device_id() -> String {

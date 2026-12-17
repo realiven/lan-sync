@@ -2,6 +2,22 @@
 
 本项目遵循语义化版本：`主版本.次版本.修订号`。
 
+## v1.0.2 · 自动更新链路修复与遗留问题收尾（2026-12-18）
+
+针对「升级到 1.0.1 时下载成功、重启没反应、任务管理器残留旧进程」的线上问题，修复自动更新/退出链路，并逐项核实、修复遗留问题清单；同步协议与配置格式未做破坏性变更（两端同版本互通）。
+
+- **更新后「重启没反应」根因（生命周期）**：打开设置/更新等模态弹窗时收到退出请求（`/api/quit`、托盘退出或更新流程），主窗口被销毁并写完「LanSync 已停止」日志后，模态消息循环吞掉了 `WM_QUIT`，外层主消息循环永远阻塞在 `GetMessageW`，进程变成无窗口僵尸并继续占用界面端口与 `lansync.lock`。修复：`request_quit()` 同时给主窗口投递 `WM_CLOSE`；模态循环发现父窗口已销毁时把 `WM_QUIT` 继续投给外层循环（`native_theme.rs`）。
+- **更新脚本误报成功（数据/安全）**：旧版脚本等待旧进程退出超时（90 秒）后仍继续替换，仅探测 TCP 端口就宣布成功——命中旧僵尸进程占用的端口，且把运行中的旧 exe 重命名后无法删除 `lan-sync.exe.old`。新脚本：校验 PID 对应进程名防止 PID 复用；旧进程未退出则取消更新且不改动任何程序文件（`更新取消`）；重启不再用 `-WindowStyle Hidden`（旧版会把新版本主窗口隐藏）；新版本启动后用 `/api/hello` 校验 `app=LanSync`、版本号、`device_id` 与数据目录一致才报成功并清理 `.old`；失败自动回滚旧版并启动；重启参数中 `--data-dir` 转绝对路径、含空格参数加引号并追加 `--wait-lock`；脚本 `Finish` 失败状态先写入再重启旧版，重启后的实例可读取并提示。
+- **更新失败无反馈（体验）**：启动流程读取 `data/update/apply-status.json`（`cli.rs::report_last_update_result`）：成功记 INFO 日志；失败记 WARNING 日志并在交互启动时弹出原生提示框（「上次自动更新没有完成：…，程序已恢复运行」）。只消费 `done=true` 且未带 `consumed` 的结果并写回 `consumed=true`（保留原字段），脚本运行中的 `done=false` 中间状态不会被新启动的进程误报为失败。更新交接阶段不再提前把 `update_job.ok` 置真（保持 `running=true` 直到进程退出），真实结果由重启后的实例反馈。
+- **更新窗口状态机（体验）**：上一次更新失败后再次点「立即更新」会因 500ms 轮询定时器已停而永远停在「正在下载更新…」；现 `apply()` 重新开启定时器，`poll_job` 增加无终态兜底分支；更新线程启动失败或 worker panic 都会落失败终态并释放 `apply_running`。
+- **Windows 服务停止失效（功能）**：`HandlerEx` 参数顺序是 `(dwControl, dwEventType, …)`，旧代码误把第二个参数当控制码（STOP 时 `dwEventType=0`），导致 `sc stop LanSync` / 更新脚本停服务永远不触发停机事件；现按 `dwControl` 判断并接受 `SERVICE_ACCEPT_SHUTDOWN`。服务启动失败（含实例锁冲突、线程创建失败、30 秒初始化超时）统一写入 `bootstrap.log` 与 `data/logs/service-start-error.txt`，`start` 命令报错附带原因并向 SCM 报告服务专属错误码；初始 `SERVICE_START_PENDING` 的 30 秒等待提示与等待上限一致。
+- **托盘（功能）**：处理资源管理器重启广播的 `TaskbarCreated` 消息，重新注册托盘图标；托盘菜单「退出 LanSync」不再在托盘线程里 2 秒后 `process::exit(0)`（会跳过 `host.stop()` 与单实例锁释放），只投递退出请求，由主线程按序收尾。
+- **退出竞态与端口释放（生命周期）**：原生主窗口创建后若退出标志已置位则立即补投 `WM_CLOSE`，并在 `WM_TIMER` 兜底；`WebUI::stop()` 释放 `tiny_http::Server`（take+drop）以真正关闭监听 socket 与 accept 线程；`spawn_scan`/`sync_now` 创建的按需扫描线程纳入跟踪，`stop()` 在设取消标志并 join 后台线程后再 join 它们，避免「已停止」之后仍有线程写 `state.db`。
+- **配置导入（数据/身份）**：导入配置时保留本机 `device_id` 与本机 `device_key` 成对，不再出现「采用文件里的 device_id + 本机私钥」导致对端公钥绑定校验全部拒绝；校验文件夹路径重叠/嵌套、仅大小写不同的重复 id、数据目录包含关系（Windows 大小写不敏感），路径存在时写入规范化路径。
+- **调度与健壮性**：自动更新检查改在独立线程执行（`lansync-update-check` + 运行中标志），不再阻塞统一调度线程的进度/列表发布、清理与退出 join；连接注册表达 256 条上限时只淘汰最旧一条，不再清空整表（保证停机时仍能 shutdown 其余连接）；发现服务线程创建失败时置 `failed` 并返回错误，`/api/state` 的 `server.discovery` 仅在服务实际可用时为真，解析发现报文校验 `ts`（±300 秒）拒绝过期重放；`random_bytes` 不再退回时间/地址 xorshift（`getrandom` 失败时用 `BCryptGenRandom`，仍失败则终止，绝不生成弱密钥）。
+- **界面与清理**：所有窗口类 `hbrBackground` 置空，消除主题切换 `reset_brushes()` 删除画刷后窗口类持有悬空 GDI 句柄的问题；修正属性名 `"LanSync c hoice"` 笔误；`LANSYNC_TEST_DROP` 拖入测试钩子仅调试构建启用；删除无调用点的 `Dialer` 无用状态字段与 `Store::remove_base`。
+- 验证（2026-12-18，Windows 真机，发布件 `dist/lan-sync.exe` 3,278,848 字节 SHA256 `13a6623984ba8ff6b72f80cc7602aad8f0a9fa7293890c9ec544e5598c3f96f2`）：单测 185 通过 / 2 ignored（lib 183 通过 / 2 ignored + bin 2）、真实进程更新脚本端到端 2/2（正常更新 rc=0、旧进程未退出取消 rc=1 且目标哈希不变）、更新结果提示端到端 22/22（无界面 3 场景 + 隐藏桌面失败提示框 BM_CLICK 关闭后主窗口正常出现）、selftest 61/61、隐藏桌面弹窗退出复现 settings/update 均退出码 0、常规隐藏桌面回归 12/12（7 张截图）、极小工作区弹窗滚动 81/81（debug 与 release）、托盘真实图标 7/7、TaskbarCreated 恢复 4/4、发布件冒烟 19/19（第二实例 0.03 秒退出）、clippy 0 error、门禁 17/17；报告 `.runtime/runs/20261217-2300-update-fix/`。
+
 ## v1.0.1 · 内核缺陷修复与弹窗滚动（2026-12-17）
 
 代码审计发现并修复的缺陷，以及极小工作区弹窗自适应滚动；除含非 ASCII 目录名的 ID 派生规则外，未改变对外协议行为（两端仍可正常互通）。

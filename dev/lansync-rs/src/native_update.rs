@@ -150,7 +150,12 @@ mod imp {
         unsafe { theme::enable_control(ctx.hwnd, 2601, false) };
         unsafe { theme::enable_control(ctx.hwnd, 2602, false) };
         match ctx.host.apply_update() {
-            Ok(_) => set_text(ctx.status, "正在下载更新…"),
+            Ok(_) => {
+                set_text(ctx.status, "正在下载更新…");
+                // 上一次失败会停掉轮询定时器；再次开始更新时必须重新开启，
+                // 否则界面会永远停在「正在下载更新…」看不到进度和结果。
+                ctx.start_timer();
+            }
             Err(err) => {
                 set_text(ctx.status, &format!("无法更新：{err}"));
                 unsafe { theme::enable_control(ctx.hwnd, 2601, true) };
@@ -179,6 +184,11 @@ mod imp {
             ctx.stop_timer();
         } else if !error.is_empty() {
             set_text(ctx.status, &format!("更新失败：{error}"));
+            unsafe { theme::enable_control(ctx.hwnd, 2601, true) };
+            unsafe { theme::enable_control(ctx.hwnd, 2602, false) };
+            ctx.stop_timer();
+        } else {
+            set_text(ctx.status, "更新状态未知，请重试或查看日志。");
             unsafe { theme::enable_control(ctx.hwnd, 2601, true) };
             unsafe { theme::enable_control(ctx.hwnd, 2602, false) };
             ctx.stop_timer();
@@ -273,7 +283,7 @@ mod imp {
                     hInstance: instance,
                     hIcon: std::ptr::null_mut(),
                     hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                    hbrBackground: theme::bg_brush() as _,
+                    hbrBackground: std::ptr::null_mut(),
                     lpszMenuName: std::ptr::null(),
                     lpszClassName: class.as_ptr(),
                 };

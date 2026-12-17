@@ -30,7 +30,7 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, DestroyWindow, GetClientRect,
         GetCursorPos, GetMessageW, GetWindowLongPtrW, GetSystemMetrics, GetWindowRect, KillTimer, LoadCursorW,
-        MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW,
+        MessageBoxW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW,
         SetCursor, ShowWindow, SystemParametersInfoW, TranslateMessage, IDC_ARROW, IDC_HAND,
         MB_ICONWARNING, MB_OK, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, WM_CLOSE,
         WM_CREATE, WM_DESTROY, MINMAXINFO,
@@ -984,6 +984,7 @@ mod imp {
     }
 
     /// 测试钩子专用：按资源管理器 WM_DROPFILES 的格式构造 HDROP（DROPFILES 头 + UTF-16 路径列表）。
+    #[cfg(debug_assertions)]
     unsafe fn build_drop_handle(paths: &[&str]) -> Option<HDROP> {
         use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
         let mut utf16: Vec<u16> = Vec::new();
@@ -1096,7 +1097,16 @@ mod imp {
                 0
             }
             WM_TIMER if wparam == TIMER_ID => {
-                ui.refresh();
+                if ui.host.should_quit() {
+                    // 兜底：退出请求若发生在主窗口注册之前，用定时器补投 WM_CLOSE。
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            hwnd, 0x0010, 0, 0,
+                        );
+                    }
+                } else {
+                    ui.refresh();
+                }
                 0
             }
             WM_MOUSEMOVE => {
@@ -1233,7 +1243,7 @@ mod imp {
                     hInstance: instance,
                     hIcon: std::ptr::null_mut(),
                     hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                    hbrBackground: crate::native_theme::bg_brush() as _,
+                    hbrBackground: std::ptr::null_mut(),
                     lpszMenuName: std::ptr::null(),
                     lpszClassName: class.as_ptr(),
                 };
@@ -1344,12 +1354,24 @@ mod imp {
             ui.start_timer();
             ui.refresh();
             ShowWindow(hwnd, SW_SHOW);
+            if ui.host.should_quit() {
+                // WebUI/托盘先于原生窗口启动；窗口注册前收到的 /api/quit 或托盘退出
+                // 在这里补投 WM_CLOSE，避免退出标志被阻塞的消息循环忽略。
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, 0x0010, 0, 0);
+            }
             // 测试钩子：启动后模拟一次资源管理器拖入（多个路径用 | 分隔）。
+            // 仅调试构建启用：正式版不允许通过环境变量绕过共享目录确认直接注入。
+            #[cfg(debug_assertions)]
             if let Ok(spec) = std::env::var("LANSYNC_TEST_DROP") {
                 if !spec.is_empty() {
                     let paths: Vec<&str> = spec.split('|').filter(|s| !s.is_empty()).collect();
                     if let Some(hdrop) = build_drop_handle(&paths) {
-                        PostMessageW(hwnd, WM_DROPFILES, hdrop as usize, 0);
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            hwnd,
+                            WM_DROPFILES,
+                            hdrop as usize,
+                            0,
+                        );
                     }
                 }
             }

@@ -18,8 +18,6 @@ pub struct Dialer {
     host: Arc<dyn SyncHost>,
     interval: Duration,
     stop: Arc<AtomicBool>,
-    busy: Mutex<HashSet<String>>,
-    last_attempt: Mutex<HashMap<String, f64>>,
     retry_floor: f64,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -30,8 +28,6 @@ impl Dialer {
             host,
             interval,
             stop: Arc::new(AtomicBool::new(false)),
-            busy: Mutex::new(HashSet::new()),
-            last_attempt: Mutex::new(HashMap::new()),
             retry_floor: 2.0,
             handle: Mutex::new(None),
         }
@@ -42,17 +38,9 @@ impl Dialer {
         let stop = Arc::clone(&self.stop);
         let interval = self.interval;
         let retry_floor = self.retry_floor;
+        // 内部状态移到线程里；Dialer 自身只保留生命周期。
         let busy = Arc::new(Mutex::new(HashSet::new()));
         let last_attempt = Arc::new(Mutex::new(HashMap::new()));
-        // 把内部状态移到线程里；Dialer 自身只保留生命周期。
-        {
-            let mut b = self.busy.lock().unwrap();
-            b.clear();
-        }
-        {
-            let mut l = self.last_attempt.lock().unwrap();
-            l.clear();
-        }
         let handle = std::thread::Builder::new()
             .name("lansync-dialer".into())
             .spawn(move || {

@@ -96,6 +96,8 @@ pub fn run(args: &[String]) -> Result<i32> {
     logging::info("lansync", &format!("数据目录：{}（日志：{}）", cfg.data_dir.display(), cfg.log_dir().join("lansync.log").display()));
 
     let enable_ui = !flags.no_ui;
+    let interactive = enable_ui && !flags.no_browser && !flags.no_window && !flags.background;
+    report_last_update_result(&cfg, interactive);
     let host = Orchestrator::new(
         cfg.clone(),
         if flags.background { "background" } else { "console" },
@@ -219,6 +221,70 @@ pub fn run(args: &[String]) -> Result<i32> {
 fn wait_headless(host: &Arc<Orchestrator>) {
     while !host.should_quit() {
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// 替换脚本在旧进程退出后才写入最终结果；重启后的实例负责记录日志并把失败原因
+/// 告知用户（成功只记 INFO）。只处理 done=true 且未消费的结果，脚本运行中的中间
+/// 状态（done=false）不能被新启动的进程误报为失败。
+fn report_last_update_result(cfg: &Config, interactive: bool) {
+    let path = crate::appupdate::status_path(&cfg.data_dir);
+    let Some(mut status) = crate::appupdate::read_status(&cfg.data_dir) else {
+        return;
+    };
+    if status.get("done").and_then(|v| v.as_bool()) != Some(true) {
+        return;
+    }
+    if status.get("consumed").and_then(|v| v.as_bool()) == Some(true) {
+        return;
+    }
+    let ok = status.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let phase = status.get("phase").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let detail = status.get("detail").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if ok {
+        logging::info(
+            "lansync.update",
+            &format!("上次自动更新完成：{phase} - {detail}"),
+        );
+    } else {
+        logging::warn(
+            "lansync.update",
+            &format!("上次自动更新未完成：{phase} - {detail}"),
+        );
+        #[cfg(windows)]
+        if interactive {
+            let body = if phase.is_empty() && detail.is_empty() {
+                "上次自动更新没有完成，程序已恢复运行，可以稍后重试更新。".to_string()
+            } else {
+                format!(
+                    "上次自动更新没有完成：\n\n{}：{}\n\n程序已恢复运行，可以稍后重试更新。",
+                    if phase.is_empty() { "更新" } else { &phase },
+                    detail
+                )
+            };
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
+                };
+                let to_wide = |text: &str| -> Vec<u16> {
+                    text.encode_utf16().chain(std::iter::once(0)).collect()
+                };
+                let title = to_wide("LanSync 更新提示");
+                let text = to_wide(&body);
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+                );
+            }
+        }
+    }
+    if let Some(obj) = status.as_object_mut() {
+        obj.insert("consumed".into(), serde_json::Value::Bool(true));
+        if let Ok(text) = serde_json::to_string(&status) {
+            let _ = std::fs::write(&path, text);
+        }
     }
 }
 
@@ -471,5 +537,50 @@ mod tests {
         assert!(start_service_command().is_err());
         assert!(stop_service_command().is_err());
         assert!(shortcut_command(&["--remove".to_string()]).is_err());
+    }
+
+    #[test]
+    fn update_result_is_consumed_only_after_done() {
+        let dir = crate::testutil::test_dir("cli-update-result");
+        let cfg = Config::new(dir.join("data"));
+        let update_dir = cfg.data_dir.join("update");
+        std::fs::create_dir_all(&update_dir).unwrap();
+        let status_path = crate::appupdate::status_path(&cfg.data_dir);
+        // 脚本运行中的中间状态（done=false）不能被新启动的进程当成失败结果消费。
+        std::fs::write(
+            &status_path,
+            serde_json::json!({
+                "done": false,
+                "ok": false,
+                "phase": "正在启动新版本",
+                "detail": "第 1 次尝试启动 LanSync"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        report_last_update_result(&cfg, false);
+        let status = crate::appupdate::read_status(&cfg.data_dir).unwrap();
+        assert!(status.get("consumed").is_none(), "中间状态不应被消费");
+        // 最终失败结果只消费一次，保留原始字段供排查。
+        std::fs::write(
+            &status_path,
+            serde_json::json!({
+                "done": true,
+                "ok": false,
+                "phase": "启动失败",
+                "detail": "新版本未能自动启动，已恢复旧版本"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        report_last_update_result(&cfg, false);
+        let status = crate::appupdate::read_status(&cfg.data_dir).unwrap();
+        assert_eq!(status.get("consumed").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            status.get("detail").and_then(|v| v.as_str()),
+            Some("新版本未能自动启动，已恢复旧版本"),
+            "消费标记不应破坏原始状态字段"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

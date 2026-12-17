@@ -192,12 +192,16 @@ pub struct Orchestrator {
     discovery: Mutex<Option<DiscoveryService>>,
     dialer: Mutex<Option<Dialer>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// 按需触发的扫描/立即同步线程（spawn_scan、sync_now）：停机时要等它们结束，
+    /// 否则 stop() 打印「已停止」后仍可能有线程在写 state.db。
+    scan_threads: Mutex<Vec<JoinHandle<()>>>,
     enable_ui: bool,
     enable_discovery: AtomicBool,
     dial_interval: f64,
     update_info: Mutex<Option<Value>>,
     update_job: Mutex<Option<Value>>,
     last_update_check: Mutex<f64>,
+    update_check_running: AtomicBool,
     apply_running: AtomicBool,
 }
 
@@ -296,12 +300,14 @@ impl Orchestrator {
             discovery: Mutex::new(None),
             dialer: Mutex::new(None),
             threads: Mutex::new(Vec::new()),
+            scan_threads: Mutex::new(Vec::new()),
             enable_ui,
             enable_discovery: AtomicBool::new(discovery_enabled),
             dial_interval,
             update_info: Mutex::new(None),
             update_job: Mutex::new(None),
             last_update_check: Mutex::new(0.0),
+            update_check_running: AtomicBool::new(false),
             apply_running: AtomicBool::new(false),
         }))
     }
@@ -317,6 +323,10 @@ impl Orchestrator {
     pub fn request_quit(&self) {
         self.quit.store(true, Ordering::SeqCst);
         self.wake.notify();
+        // 有内嵌窗口时必须给主窗口投 WM_CLOSE：只置位退出标志的话，窗口
+        // 消息循环永远不会醒，程序看起来“没反应”，更新脚本也等不到旧进程
+        // 退出。无窗口模式返回 false，由 wait_headless 轮询退出标志收尾。
+        crate::window::request_quit();
         self.log("INFO", "收到退出请求");
     }
 
@@ -536,7 +546,20 @@ impl Orchestrator {
                                 now_secs() - last >= interval * 3600.0
                             };
                             if enabled && due {
-                                let _ = this.check_update(false);
+                                // 更新检查走网络（多代理/多源重试最长可拖到几十秒），
+                                // 不能占着调度线程：否则进度刷新、列表推送和清理都会停摆。
+                                if !this.update_check_running.swap(true, Ordering::SeqCst) {
+                                    let checker = Arc::clone(&this);
+                                    let spawned = std::thread::Builder::new()
+                                        .name("lansync-update-check".into())
+                                        .spawn(move || {
+                                            let _ = checker.check_update(false);
+                                            checker.update_check_running.store(false, Ordering::SeqCst);
+                                        });
+                                    if spawned.is_err() {
+                                        this.update_check_running.store(false, Ordering::SeqCst);
+                                    }
+                                }
                             }
                         }
                         // 启动 5 秒后做一次清理，之后每 6 小时一次。
@@ -592,6 +615,10 @@ impl Orchestrator {
         }
         let handles: Vec<JoinHandle<()>> = self.threads.lock().unwrap().drain(..).collect();
         for handle in handles {
+            let _ = handle.join();
+        }
+        let scan_handles: Vec<JoinHandle<()>> = self.scan_threads.lock().unwrap().drain(..).collect();
+        for handle in scan_handles {
             let _ = handle.join();
         }
         if let Some(discovery) = self.discovery.lock().unwrap().take() {
@@ -867,10 +894,22 @@ impl Orchestrator {
         self.scan_changed.swap(false, Ordering::Relaxed)
     }
 
+    fn track_scan_thread(&self, handle: std::io::Result<JoinHandle<()>>) {
+        if let Ok(handle) = handle {
+            let mut threads = self.scan_threads.lock().unwrap();
+            // 只保留未结束的线程句柄，避免长期运行时列表无限增长。
+            threads.retain(|h| !h.is_finished());
+            threads.push(handle);
+        }
+    }
+
     fn spawn_scan(&self, folder: FolderConfig) {
+        if self.stop.load(Ordering::SeqCst) {
+            return;
+        }
         let folder_id = folder.id.clone();
         let this = unsafe { self.arc_self() };
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name(format!("lansync-scan-{folder_id}"))
             .spawn(move || {
                 if this.folder_session_active(&folder_id) {
@@ -878,8 +917,8 @@ impl Orchestrator {
                     return;
                 }
                 let _ = this.ensure_manifest(&folder);
-            })
-            .ok();
+            });
+        self.track_scan_thread(handle);
     }
 
     unsafe fn arc_self(&self) -> Arc<Orchestrator> {
@@ -1053,7 +1092,7 @@ impl Orchestrator {
             .unwrap()
             .as_ref()
             .map(|d| d.failed())
-            .unwrap_or(false);
+            .unwrap_or(true);
         let conflicts = self
             .store
             .list_conflicts(None, 20)
@@ -1611,9 +1650,20 @@ impl Orchestrator {
             imported.peer_aliases.clear();
         }
         imported.ensure_identity();
-        let data_resolved = crate::util::resolve_path(&data_dir);
+        fn path_within(child: &str, parent: &str) -> bool {
+            if child == parent {
+                return true;
+            }
+            let parent = parent.trim_end_matches(['\\', '/']);
+            child.starts_with(parent)
+                && matches!(child.as_bytes().get(parent.len()), Some(b'\\' | b'/'))
+        }
+        let data_resolved_lower = crate::util::resolve_path(&data_dir)
+            .to_string_lossy()
+            .to_ascii_lowercase();
         let mut seen_ids = HashSet::new();
-        for folder in &imported.folders {
+        let mut seen_paths: Vec<(String, String)> = Vec::new();
+        for folder in &mut imported.folders {
             if folder.id.is_empty() || folder.path.trim().is_empty() {
                 return Err(anyhow!("配置里有文件夹缺少 id 或路径"));
             }
@@ -1622,7 +1672,8 @@ impl Orchestrator {
             if folder.id.contains('/') || folder.id.contains('\\') {
                 return Err(anyhow!("配置里的文件夹标识不合法：{}", folder.id));
             }
-            if !seen_ids.insert(folder.id.clone()) {
+            // Windows 文件系统与回收区目录大小写不敏感，仅大小写不同的 id 会互相覆盖。
+            if !seen_ids.insert(folder.id.to_lowercase()) {
                 return Err(anyhow!("配置里有重复的文件夹 id：{}", folder.id));
             }
             let path = Path::new(&folder.path);
@@ -1630,14 +1681,30 @@ impl Orchestrator {
                 return Err(anyhow!("配置里的文件夹路径必须是绝对路径：{}", folder.path));
             }
             let resolved = crate::util::resolve_path(path);
-            if resolved == data_resolved
-                || resolved.starts_with(&data_resolved)
-                || data_resolved.starts_with(&resolved)
+            let resolved_lower = resolved.to_string_lossy().to_ascii_lowercase();
+            if path_within(&resolved_lower, &data_resolved_lower)
+                || path_within(&data_resolved_lower, &resolved_lower)
             {
                 return Err(anyhow!(
                     "配置里的文件夹不能包含数据目录或位于数据目录内：{}",
                     folder.path
                 ));
+            }
+            for (prev_lower, prev_display) in &seen_paths {
+                if path_within(&resolved_lower, prev_lower)
+                    || path_within(prev_lower, &resolved_lower)
+                {
+                    return Err(anyhow!(
+                        "配置里的文件夹路径重叠：{} 与 {}",
+                        prev_display,
+                        folder.path
+                    ));
+                }
+            }
+            seen_paths.push((resolved_lower, folder.path.clone()));
+            // 与「添加共享文件夹」一致：路径存在时写入规范化后的绝对路径。
+            if resolved.exists() {
+                folder.path = resolved.to_string_lossy().into_owned();
             }
         }
         imported.migrate_defaults();
@@ -1669,8 +1736,12 @@ impl Orchestrator {
             // 自动更新仓库是本机安全配置，不能被导入的配置改走（否则可被
             // 指向第三方仓库并下发恶意更新）。
             imported.update_repo = cfg.update_repo.clone();
-            // 本机设备私钥与已绑定对端公钥不随旧配置导入而更换：
-            // 旧配置不含设备密钥，换成新密钥会让已授权对端全部拒绝本机连接。
+            // 本机设备身份（device_id + 私钥）与已绑定对端公钥不随配置导入而更换：
+            // device_id 和私钥必须成对保留，否则会拿本机私钥冒用别人的 device_id，
+            // 已授权对端按公钥绑定校验时会全部拒绝本机连接。
+            if !cfg.device_id.is_empty() {
+                imported.device_id = cfg.device_id.clone();
+            }
             if !cfg.device_key.is_empty() {
                 imported.device_key = cfg.device_key.clone();
             }
@@ -1759,16 +1830,22 @@ impl Orchestrator {
     }
 
     pub fn sync_now(&self, folder_id: Option<&str>) {
+        if self.stop.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(folder_id) = folder_id {
             if let Some(folder) = self.cfg.read().unwrap().folder(folder_id).cloned() {
                 let this = unsafe { self.arc_self() };
-                std::thread::spawn(move || {
-                    if this.folder_session_active(&folder.id) {
-                        this.wake.notify();
-                        return;
-                    }
-                    let _ = this.ensure_manifest(&folder);
-                });
+                let handle = std::thread::Builder::new()
+                    .name("lansync-sync-now".into())
+                    .spawn(move || {
+                        if this.folder_session_active(&folder.id) {
+                            this.wake.notify();
+                            return;
+                        }
+                        let _ = this.ensure_manifest(&folder);
+                    });
+                self.track_scan_thread(handle);
             }
         }
         {
@@ -2044,9 +2121,37 @@ impl Orchestrator {
         *self.update_job.lock().unwrap() = Some(job.clone());
         self.publish_job();
         let this = Arc::clone(self);
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("lansync-update-apply".into())
-            .spawn(move || this.apply_update_worker(version))?;
+            .spawn(move || {
+                // worker 内若发生 panic（release 为 unwind），必须落一个失败终态，
+                // 否则 update_job 永远停在 running=true、apply_running 永远占位。
+                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    this.apply_update_worker(version);
+                }))
+                .is_err();
+                if failed {
+                    this.apply_running.store(false, Ordering::SeqCst);
+                    this.job_set(
+                        "更新失败",
+                        100.0,
+                        "✗ 更新过程异常终止",
+                        false,
+                        "更新过程出现内部错误，请重试或查看日志",
+                    );
+                }
+            })
+        {
+            self.apply_running.store(false, Ordering::SeqCst);
+            self.job_set(
+                "更新失败",
+                100.0,
+                "✗ 启动更新线程失败",
+                false,
+                &err.to_string(),
+            );
+            return Err(anyhow!("启动更新线程失败：{err}"));
+        }
         Ok(job)
     }
 
@@ -2128,8 +2233,18 @@ impl Orchestrator {
             } else {
                 None
             };
-            let mut restart_argv: Vec<String> = std::env::args()
-                .skip(1)
+            // 重启参数里的 --data-dir 改成绝对路径：更新脚本用 Start-Process
+            // 重启时的当前目录不一定与本次启动相同，相对路径会解析到别的目录。
+            let mut restart_argv: Vec<String> = std::env::args().skip(1).collect();
+            let mut index = 0;
+            while index + 1 < restart_argv.len() {
+                if restart_argv[index] == "--data-dir" {
+                    restart_argv[index + 1] = data_dir.to_string_lossy().into_owned();
+                }
+                index += 1;
+            }
+            let restart_argv: Vec<String> = restart_argv
+                .into_iter()
                 .map(|arg| {
                     if arg.contains(' ') {
                         // Start-Process -ArgumentList 用空格拼接；含空格的路径必须自带引号。
@@ -2139,9 +2254,11 @@ impl Orchestrator {
                     }
                 })
                 .collect();
+            let mut restart_argv = restart_argv;
             if !restart_argv.iter().any(|arg| arg == "--wait-lock") {
                 restart_argv.push("--wait-lock".to_string());
             }
+            let device_id = self.cfg.read().unwrap().device_id.clone();
             self.job_set("正在安装更新", 94.0, "正在替换程序并重启", true, "");
             appupdate::schedule(&ApplyParams {
                 target: target.clone(),
@@ -2152,14 +2269,17 @@ impl Orchestrator {
                 ui_port,
                 sibling,
                 pid: std::process::id(),
+                version: version.clone(),
+                device_id,
+                wait_seconds: 90,
             })?;
             self.job_set(
                 "正在重启并替换程序",
                 96.0,
                 "更新脚本已启动，程序即将重启",
-                // 替换工作已交给外部脚本，本进程这侧算「已完成」：前端据此显示成功提示，
-                // 而不是一直转圈等一个永远不会到来的 100%。
-                false,
+                // 脚本后续的替换/重启结果由重启后的实例读取 apply-status.json
+                // 并通过启动提示告知用户；这里不能提前把 ok 置真。
+                true,
                 "",
             );
             if mode != "service" {
@@ -2977,6 +3097,7 @@ mod tests {
         cfg.save().unwrap();
         let host = Orchestrator::new(cfg, "test", false, Some(false), 5.0).unwrap();
         let local_key = host.cfg.read().unwrap().device_key.clone();
+        let local_id = host.cfg.read().unwrap().device_id.clone();
         assert!(!local_key.is_empty(), "本机应已生成设备身份私钥");
         let legacy = dir.join("legacy-config.json");
         std::fs::write(
@@ -3011,6 +3132,7 @@ mod tests {
             assert_eq!(cfg.cluster_secret, "secret123");
             assert_eq!(cfg.ui_token, "keep-token", "本机界面令牌不应被覆盖");
             assert_eq!(cfg.device_key, local_key, "导入旧配置不应更换本机设备密钥");
+            assert_eq!(cfg.device_id, local_id, "device_id 必须与本机私钥保持成对，不应被旧配置覆盖");
             assert!(
                 !cfg.peer_keys.contains_key("p1"),
                 "旧配置里的对端公钥不应覆盖本机绑定表"
@@ -3041,6 +3163,39 @@ mod tests {
         )
         .unwrap();
         assert!(host.import_config_file(&duplicate).is_err());
+        // 路径重叠/嵌套与仅大小写不同的 id 也会造成重复台账和回收区冲突，必须拒绝。
+        let nested = shared.join("child");
+        std::fs::create_dir_all(&nested).unwrap();
+        let overlap = dir.join("overlap.json");
+        std::fs::write(
+            &overlap,
+            serde_json::to_string(&json!({
+                "cluster_secret": "secret123",
+                "folders": [
+                    {"id": "parent", "path": shared.to_string_lossy()},
+                    {"id": "child", "path": nested.to_string_lossy()},
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(host.import_config_file(&overlap).is_err());
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let case_dup = dir.join("case-dup.json");
+        std::fs::write(
+            &case_dup,
+            serde_json::to_string(&json!({
+                "cluster_secret": "secret123",
+                "folders": [
+                    {"id": "SameId", "path": shared.to_string_lossy()},
+                    {"id": "sameid", "path": other.to_string_lossy()},
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(host.import_config_file(&case_dup).is_err());
         // 导入失败不应破坏当前配置
         assert_eq!(host.cfg.read().unwrap().device_name, "旧电脑");
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,7 +1,7 @@
 //! Windows 托盘图标与菜单（手写 Win32，无第三方 crate）。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -14,10 +14,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, LoadImageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-    IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
+    TranslateMessage, HICON, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_DISABLED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 
 use crate::orchestrator::Orchestrator;
@@ -31,6 +31,8 @@ static CONTEXT: OnceLock<Arc<TrayContext>> = OnceLock::new();
 static ICON_PATH: OnceLock<PathBuf> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static ICON_OK: AtomicBool = AtomicBool::new(false);
+static ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 const MENU_OPEN: u32 = 1001;
 const MENU_SYNC: u32 = 1002;
@@ -124,15 +126,11 @@ fn sync_now() {
 }
 
 fn exit_app() {
+    // 只投递退出请求并返回：主线程（有窗口时由 WM_CLOSE 唤醒，无窗口时
+    // wait_headless 轮询）负责依次停止 web/托盘/同步核心并释放单实例锁。
+    // 不能在托盘线程里 sleep 后 process::exit，否则 host.stop() 与锁释放会被跳过。
     if let Some(context) = CONTEXT.get() {
         context.host.request_quit();
-    }
-    if !crate::window::request_quit() {
-        // 没有内嵌窗口：主线程正在 wait_headless 里等这个标志，会自己走完
-        // web/tray/host 停止与单实例锁释放。先给它时间收尾，只有卡住才硬退出，
-        // 避免丢状态或把 lansync.lock 留在占用状态。
-        std::thread::sleep(std::time::Duration::from_millis(2000));
-        std::process::exit(0);
     }
 }
 
@@ -205,12 +203,36 @@ unsafe fn remove_icon(hwnd: windows_sys::Win32::Foundation::HWND) {
     ICON_OK.store(false, Ordering::Relaxed);
 }
 
+unsafe fn add_icon(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    let icon = ICON_HANDLE.load(Ordering::SeqCst) as HICON;
+    if icon.is_null() {
+        return false;
+    }
+    let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = 1;
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uCallbackMessage = WM_TRAY;
+    data.hIcon = icon;
+    copy_wide(&mut data.szTip, "LanSync 局域网文件夹同步");
+    let ok = Shell_NotifyIconW(NIM_ADD, &data) != 0;
+    ICON_OK.store(ok, Ordering::Relaxed);
+    ok
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        // 资源管理器重启后旧的托盘图标已失效，需重新向新的任务栏注册。
+        add_icon(hwnd);
+        return 0;
+    }
     match msg {
         WM_TRAY => {
             let event = lparam as u32;
@@ -236,6 +258,7 @@ unsafe extern "system" fn wnd_proc(
 
 unsafe fn run_message_loop(hwnd_slot: Arc<AtomicIsize>, ready: mpsc::SyncSender<bool>) {
     let instance = GetModuleHandleW(std::ptr::null());
+    TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::SeqCst);
     let class_name = wide("LanSyncTrayWindow");
     let mut window_class: WNDCLASSW = std::mem::zeroed();
     window_class.lpfnWndProc = Some(wnd_proc);
@@ -283,17 +306,9 @@ unsafe fn run_message_loop(hwnd_slot: Arc<AtomicIsize>, ready: mpsc::SyncSender<
             windows_sys::Win32::UI::WindowsAndMessaging::IDI_APPLICATION,
         );
     }
+    ICON_HANDLE.store(icon as isize, Ordering::SeqCst);
 
-    let mut data: NOTIFYICONDATAW = std::mem::zeroed();
-    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = hwnd;
-    data.uID = 1;
-    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    data.uCallbackMessage = WM_TRAY;
-    data.hIcon = icon;
-    copy_wide(&mut data.szTip, "LanSync 局域网文件夹同步");
-    let ok = Shell_NotifyIconW(NIM_ADD, &data) != 0;
-    ICON_OK.store(ok, Ordering::Relaxed);
+    let ok = add_icon(hwnd);
     let _ = ready.send(ok);
     if !ok {
         let _ = PostMessageW(hwnd, 0x0010, 0, 0);
@@ -305,6 +320,7 @@ unsafe fn run_message_loop(hwnd_slot: Arc<AtomicIsize>, ready: mpsc::SyncSender<
         DispatchMessageW(&message);
     }
     remove_icon(hwnd);
+    ICON_HANDLE.store(0, Ordering::SeqCst);
     if !icon.is_null() {
         DestroyIcon(icon);
     }

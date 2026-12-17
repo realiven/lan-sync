@@ -39,9 +39,12 @@ impl ConnectionRegistry {
         let clone = stream.try_clone().ok()?;
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        // 极端情况下（调用方遗漏注销）也不让表无限增长。
+        // 极端情况下（调用方遗漏注销）也不让表无限增长；只淘汰最旧的一条，
+        // 不能清空整张表——那样所有已登记连接都会失去停机时的 shutdown 兜底。
         if streams.len() >= 256 {
-            streams.clear();
+            if let Some(oldest) = streams.keys().min().copied() {
+                streams.remove(&oldest);
+            }
         }
         streams.insert(id, clone);
         Some(id)
@@ -135,6 +138,31 @@ mod tests {
         );
         drop(guard);
         assert_eq!(registry.len(), 0);
+        drop(stream);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn registry_caps_without_dropping_all_connections() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            drop(stream);
+        });
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let registry = ConnectionRegistry::new();
+        let mut ids = Vec::new();
+        for _ in 0..300 {
+            ids.push(registry.register(&stream).unwrap());
+        }
+        assert_eq!(registry.len(), 256);
+        // 淘汰最旧的一条，其余 255 条仍在册，停机时仍会被 shutdown_all 关闭。
+        registry.unregister(ids[0]);
+        assert_eq!(registry.len(), 256, "被淘汰的最旧连接不应仍在册");
+        registry.unregister(*ids.last().unwrap());
+        assert_eq!(registry.len(), 255, "最新连接必须保留在册");
         drop(stream);
         let _ = server.join();
     }

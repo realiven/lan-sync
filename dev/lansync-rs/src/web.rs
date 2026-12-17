@@ -22,7 +22,9 @@ type ShowWindow = Arc<dyn Fn() + Send + Sync>;
 const MAX_HTTP_CONNECTIONS: usize = 32;
 
 pub struct WebUI {
-    server: Arc<Server>,
+    /// 持有在 Mutex<Option> 里，stop() 时 take+drop 以触发 tiny_http::Server 的 Drop，
+    /// 关闭内部 accept 线程与监听 socket（否则 stop 后端口仍保持 LISTENING）。
+    server: Mutex<Option<Arc<Server>>>,
     port: i64,
     stop: Arc<AtomicBool>,
     handle: Mutex<Option<JoinHandle<()>>>,
@@ -72,7 +74,7 @@ impl WebUI {
         let stop = Arc::new(AtomicBool::new(false));
         let show_window: Arc<Mutex<Option<ShowWindow>>> = Arc::new(Mutex::new(None));
         let ui = Arc::new(Self {
-            server: Arc::clone(&server),
+            server: Mutex::new(Some(Arc::clone(&server))),
             port,
             stop: Arc::clone(&stop),
             handle: Mutex::new(None),
@@ -138,10 +140,15 @@ impl WebUI {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.server.unblock();
+        let server = self.server.lock().unwrap().take();
+        if let Some(server) = &server {
+            server.unblock();
+        }
         if let Some(handle) = self.handle.lock().unwrap().take() {
             let _ = handle.join();
         }
+        // 此时分发线程（及其 local Arc<Server>）已退出，drop 最后一个 Arc 会关闭监听 socket。
+        drop(server);
     }
 }
 
@@ -690,9 +697,9 @@ fn handle_request(
         return;
     }
     if method == Method::Post && path == "/api/quit" {
+        // request_quit 会同时置退出标志并给原生主窗口投 WM_CLOSE；
+        // 无窗口模式由主循环轮询退出标志收尾。
         host.request_quit();
-        // 原生窗口直接收 WM_CLOSE；无窗口模式由主循环退出标志收尾。
-        crate::window::request_quit();
         respond_json(request, 200, &json!({"ok": true}), cookie.as_deref());
         return;
     }
@@ -937,4 +944,39 @@ data: {}
         }
     }
     bus.unsubscribe(subscription);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn stop_closes_listening_socket() {
+        let dir = crate::testutil::test_dir("web-stop-listener");
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let mut cfg = Config::new(dir.join("data"));
+        cfg.ensure_identity();
+        cfg.ui_port = crate::util::free_tcp_port().unwrap() as i64;
+        cfg.sync_port = crate::util::free_tcp_port().unwrap() as i64;
+        cfg.save().unwrap();
+        let host = Orchestrator::new(cfg, "test", false, Some(false), 5.0).unwrap();
+        let web = WebUI::start(Arc::clone(&host)).unwrap();
+        let port = web.port() as u16;
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+            "启动后端口应可连接"
+        );
+        web.stop();
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut closed = false;
+        for _ in 0..40 {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err() {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(closed, "stop() 后监听 socket 必须关闭");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

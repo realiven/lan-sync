@@ -869,19 +869,6 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
         }
     }
 
-    pub fn remove_base(&self, folder_id: &str, relpath: &str, peer_id: &str) -> Result<()> {
-        let db = self.lock();
-        let mut stmt =
-            db.prepare("DELETE FROM base WHERE folder_id=? AND peer_id=? AND relpath=?")?;
-        stmt.bind_all(&[
-            Value::Text(folder_id.to_string()),
-            Value::Text(peer_id.to_string()),
-            Value::Text(relpath.to_string()),
-        ])?;
-        stmt.step()?;
-        Ok(())
-    }
-
     pub fn purge_tombstones(&self, days: i64) -> Result<i64> {
         let cutoff = now_ns() - (days.max(1) as i128 * 86_400 * 1_000_000_000) as i64;
         let db = self.lock();

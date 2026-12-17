@@ -468,7 +468,7 @@ mod imp {
                     hInstance: instance,
                     hIcon: std::ptr::null_mut(),
                     hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                    hbrBackground: theme::bg_brush() as _,
+                    hbrBackground: std::ptr::null_mut(),
                     lpszMenuName: std::ptr::null(),
                     lpszClassName: class.as_ptr(),
                 };
@@ -874,7 +874,7 @@ mod imp {
                     hInstance: instance,
                     hIcon: std::ptr::null_mut(),
                     hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                    hbrBackground: theme::bg_brush() as _,
+                    hbrBackground: std::ptr::null_mut(),
                     lpszMenuName: std::ptr::null(),
                     lpszClassName: class.as_ptr(),
                 };
