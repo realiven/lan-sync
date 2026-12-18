@@ -422,7 +422,8 @@ impl Config {
             Some(Value::Null) | None => {
                 DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect()
             }
-            Some(_) => return Err(anyhow!("ignore_patterns 字段必须是数组")),
+            // 单个字段类型不对只回退该字段默认值，不能因此把整份配置当损坏而重置设备身份。
+            Some(_) => DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect(),
         };
         let mut peer_aliases = BTreeMap::new();
         if let Some(map) = obj.get("peer_aliases").and_then(|v| v.as_object()) {
@@ -442,9 +443,9 @@ impl Config {
         let folders = match obj.get("folders") {
             Some(Value::Array(items)) => items
                 .iter()
-                .map(FolderConfig::from_value)
-                .collect::<Result<Vec<_>>>()?,
-            Some(_) => return Err(anyhow!("folders 字段必须是数组")),
+                .filter_map(|item| FolderConfig::from_value(item).ok())
+                .collect(),
+            Some(_) => Vec::new(),
             None => Vec::new(),
         };
         let share_offers = obj
@@ -482,30 +483,33 @@ impl Config {
             peer_keys,
             cluster_secret: get_string(obj, "cluster_secret", ""),
             ui_token: get_string(obj, "ui_token", ""),
-            sync_port: get_i64(obj, "sync_port", 8788)?,
-            ui_port: get_i64(obj, "ui_port", 8787)?,
+            sync_port: get_i64(obj, "sync_port", 8788).unwrap_or(8788),
+            ui_port: get_i64(obj, "ui_port", 8787).unwrap_or(8787),
             ui_bind: get_string(obj, "ui_bind", "127.0.0.1"),
             theme: normalize_theme(&get_string(obj, "theme", "system")).to_string(),
             discovery_enabled: get_bool(obj, "discovery_enabled", true),
             multicast_group: get_string(obj, "multicast_group", "239.255.77.87"),
-            multicast_port: get_i64(obj, "multicast_port", 8789)?,
-            scan_interval: get_f64(obj, "scan_interval", 10.0)?,
-            max_concurrency: get_i64(obj, "max_concurrency", 3)?,
-            chunk_size: get_i64(obj, "chunk_size", 256 * 1024)?,
+            multicast_port: get_i64(obj, "multicast_port", 8789).unwrap_or(8789),
+            scan_interval: finite_or(get_f64(obj, "scan_interval", 10.0).unwrap_or(10.0), 10.0),
+            max_concurrency: get_i64(obj, "max_concurrency", 3).unwrap_or(3),
+            chunk_size: get_i64(obj, "chunk_size", 256 * 1024).unwrap_or(256 * 1024),
             ignore_patterns,
-            max_file_size_mb: get_i64(obj, "max_file_size_mb", 0)?,
-            tombstone_days: get_i64(obj, "tombstone_days", 30)?,
-            trash_days: get_i64(obj, "trash_days", 30)?,
-            max_conflicts: get_i64(obj, "max_conflicts", 10)?,
+            max_file_size_mb: get_i64(obj, "max_file_size_mb", 0).unwrap_or(0),
+            tombstone_days: get_i64(obj, "tombstone_days", 30).unwrap_or(30),
+            trash_days: get_i64(obj, "trash_days", 30).unwrap_or(30),
+            max_conflicts: get_i64(obj, "max_conflicts", 10).unwrap_or(10),
             manual_peers: get_string_list(obj, "manual_peers"),
             peer_aliases,
             update_enabled: get_bool(obj, "update_enabled", true),
             update_repo: get_string(obj, "update_repo", "realiven/lan-sync"),
-            update_interval_hours: get_f64(obj, "update_interval_hours", 6.0)?,
+            update_interval_hours: finite_or(
+                get_f64(obj, "update_interval_hours", 6.0).unwrap_or(6.0),
+                6.0,
+            ),
             folders,
             share_offers,
             share_notices,
-            version: get_i64(obj, "version", 1)?,
+            version: get_i64(obj, "version", 1).unwrap_or(1),
             data_dir: data_dir.to_path_buf(),
             extra,
         })
@@ -582,10 +586,26 @@ impl Config {
             self.ui_token = new_ui_token();
         }
         self.theme = normalize_theme(&self.theme).to_string();
-        self.scan_interval = self.scan_interval.clamp(1.0, 60.0);
+        // 更新仓库配置自愈：空值/非法值（手改坏或旧配置）回落到官方仓库，
+        // 避免检查更新一直报“配置无效”却没有设置入口可改。
+        let update_repo = self.update_repo.trim().to_string();
+        self.update_repo = if crate::updater::repo_is_valid(&update_repo) {
+            update_repo
+        } else {
+            "realiven/lan-sync".to_string()
+        };
+        self.scan_interval = if self.scan_interval.is_finite() {
+            self.scan_interval.clamp(1.0, 60.0)
+        } else {
+            10.0
+        };
         self.max_concurrency = self.max_concurrency.clamp(1, 8);
         self.chunk_size = self.chunk_size.clamp(16 * 1024, 4 * 1024 * 1024);
-        self.update_interval_hours = self.update_interval_hours.clamp(1.0, 168.0);
+        self.update_interval_hours = if self.update_interval_hours.is_finite() {
+            self.update_interval_hours.clamp(1.0, 168.0)
+        } else {
+            6.0
+        };
         // 数值范围保护：避免导入/手改配置里的超大值导致乘法溢出或 0 天误清墓碑/回收区。
         self.max_file_size_mb = self.max_file_size_mb.clamp(0, 1_048_576);
         if !(1..=3650).contains(&self.tombstone_days) {
@@ -788,16 +808,29 @@ fn get_i64(obj: &Map<String, Value>, key: &str, default: i64) -> Result<i64> {
 }
 
 fn get_f64(obj: &Map<String, Value>, key: &str, default: f64) -> Result<f64> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(default),
+    let value = match obj.get(key) {
+        None | Some(Value::Null) => default,
         Some(Value::Number(n)) => n
             .as_f64()
-            .ok_or_else(|| anyhow!("配置项 {key} 不是数字")),
+            .ok_or_else(|| anyhow!("配置项 {key} 不是数字"))?,
         Some(Value::String(s)) => s
             .trim()
             .parse::<f64>()
-            .map_err(|_| anyhow!("配置项 {key} 不是数字")),
-        _ => Err(anyhow!("配置项 {key} 不是数字")),
+            .map_err(|_| anyhow!("配置项 {key} 不是数字"))?,
+        _ => return Err(anyhow!("配置项 {key} 不是数字")),
+    };
+    if !value.is_finite() {
+        return Err(anyhow!("配置项 {key} 必须是有限数字"));
+    }
+    Ok(value)
+}
+
+/// 非有限浮点数（NaN/Infinity）回退默认值，避免绕过范围钳制。
+fn finite_or(value: f64, default: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        default
     }
 }
 
@@ -950,11 +983,13 @@ mod tests {
             Config::from_value(&serde_json::json!({"ignore_patterns": [], "folders": []}), &dir)
                 .unwrap();
         assert!(empty.ignore_patterns.is_empty());
-        assert!(Config::from_value(
+        // 字段类型写错（如字符串而非数组）时容错回退默认忽略规则，不让整个配置加载失败。
+        let malformed = Config::from_value(
             &serde_json::json!({"ignore_patterns": "*.tmp", "folders": []}),
-            &dir
+            &dir,
         )
-        .is_err());
+        .unwrap();
+        assert_eq!(malformed.ignore_patterns.len(), DEFAULT_IGNORE.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

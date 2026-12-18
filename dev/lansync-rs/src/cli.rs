@@ -42,8 +42,16 @@ impl RunFlags {
         while i < args.len() {
             match args[i].as_str() {
                 "--data-dir" => {
-                    flags.data_dir = args.get(i + 1).cloned();
-                    i += 2;
+                    // 缺值或后面紧跟另一个 --参数 时不能把 "--wait-lock" 之类当数据目录，
+                    // 否则更新重启追加的参数会把用户数据切到错误目录。
+                    if let Some(value) = args.get(i + 1) {
+                        if !value.starts_with("--") && !value.trim().is_empty() {
+                            flags.data_dir = Some(value.clone());
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    i += 1;
                     continue;
                 }
                 "--no-ui" => flags.no_ui = true,
@@ -72,6 +80,10 @@ pub fn run(args: &[String]) -> Result<i32> {
     // 否则第二个实例或并发首次启动会改写正在使用中的配置/日志/台账。
     let mut lock = InstanceLock::new(data_dir.join("lansync.lock"));
     if !lock.acquire(if flags.wait_lock { 8.0 } else { 0.0 }) {
+        if let Some(reason) = lock.last_error() {
+            // 打不开/建不了锁文件是真实错误（权限、路径无效等），不能伪装成“已在运行”。
+            return Err(anyhow!("无法访问实例锁文件：{reason}"));
+        }
         let cfg = Config::load_read_only(&data_dir)?;
         if !focus_existing(&cfg) {
             eprintln!("LanSync 已在运行，但未能唤回它的界面");
@@ -97,7 +109,10 @@ pub fn run(args: &[String]) -> Result<i32> {
 
     let enable_ui = !flags.no_ui;
     let interactive = enable_ui && !flags.no_browser && !flags.no_window && !flags.background;
-    report_last_update_result(&cfg, interactive);
+    // 更新失败提示不在同步核心/主窗口启动前用 owner=NULL 弹框（会阻塞启动且
+    // 此时二次启动也唤不回界面），而是先记日志并返回文案，等主窗口建好后再
+    // 以主窗口为 owner 提示。
+    let update_notice = report_last_update_result(&cfg, interactive);
     let host = Orchestrator::new(
         cfg.clone(),
         if flags.background { "background" } else { "console" },
@@ -192,6 +207,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             data_dir.clone(),
             keep_in_tray,
             Arc::clone(&cleanup),
+            update_notice,
         );
         if !opened {
             logging::warn("lansync.ui", "原生窗口创建失败，回退浏览器/无界面");
@@ -227,20 +243,21 @@ fn wait_headless(host: &Arc<Orchestrator>) {
 /// 替换脚本在旧进程退出后才写入最终结果；重启后的实例负责记录日志并把失败原因
 /// 告知用户（成功只记 INFO）。只处理 done=true 且未消费的结果，脚本运行中的中间
 /// 状态（done=false）不能被新启动的进程误报为失败。
-fn report_last_update_result(cfg: &Config, interactive: bool) {
+fn report_last_update_result(cfg: &Config, interactive: bool) -> Option<String> {
     let path = crate::appupdate::status_path(&cfg.data_dir);
     let Some(mut status) = crate::appupdate::read_status(&cfg.data_dir) else {
-        return;
+        return None;
     };
     if status.get("done").and_then(|v| v.as_bool()) != Some(true) {
-        return;
+        return None;
     }
     if status.get("consumed").and_then(|v| v.as_bool()) == Some(true) {
-        return;
+        return None;
     }
     let ok = status.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let phase = status.get("phase").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let detail = status.get("detail").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut notice = None;
     if ok {
         logging::info(
             "lansync.update",
@@ -251,9 +268,8 @@ fn report_last_update_result(cfg: &Config, interactive: bool) {
             "lansync.update",
             &format!("上次自动更新未完成：{phase} - {detail}"),
         );
-        #[cfg(windows)]
         if interactive {
-            let body = if phase.is_empty() && detail.is_empty() {
+            notice = Some(if phase.is_empty() && detail.is_empty() {
                 "上次自动更新没有完成，程序已恢复运行，可以稍后重试更新。".to_string()
             } else {
                 format!(
@@ -261,23 +277,7 @@ fn report_last_update_result(cfg: &Config, interactive: bool) {
                     if phase.is_empty() { "更新" } else { &phase },
                     detail
                 )
-            };
-            unsafe {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
-                };
-                let to_wide = |text: &str| -> Vec<u16> {
-                    text.encode_utf16().chain(std::iter::once(0)).collect()
-                };
-                let title = to_wide("LanSync 更新提示");
-                let text = to_wide(&body);
-                MessageBoxW(
-                    std::ptr::null_mut(),
-                    text.as_ptr(),
-                    title.as_ptr(),
-                    MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
-                );
-            }
+            });
         }
     }
     if let Some(obj) = status.as_object_mut() {
@@ -286,6 +286,7 @@ fn report_last_update_result(cfg: &Config, interactive: bool) {
             let _ = std::fs::write(&path, text);
         }
     }
+    notice
 }
 
 /// 第二个实例：优先让已有窗口回前台；既有实例（无该接口）则打开其浏览器界面。

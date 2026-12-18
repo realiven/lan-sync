@@ -69,11 +69,11 @@ impl AtomicWriter {
             return Err(io::Error::other("writer already closed"));
         }
         self.closed = true;
-        if let Some(mut file) = self.file.take() {
-            file.flush()?;
-            file.sync_all()?;
-        }
         let result = (|| -> io::Result<()> {
+            if let Some(mut file) = self.file.take() {
+                file.flush()?;
+                file.sync_all()?;
+            }
             // 先在临时文件上设置 mtime，再原子替换目标：替换前失败不会破坏原目标。
             if let Some(ns) = mtime_ns {
                 set_mtime_ns(&self.tmp, ns)?;
@@ -82,6 +82,8 @@ impl AtomicWriter {
             Ok(())
         })();
         if result.is_err() {
+            // flush/sync/设置时间失败同样要清掉临时文件；先丢弃文件句柄再删除。
+            drop(self.file.take());
             let _ = fs::remove_file(&self.tmp);
         }
         result

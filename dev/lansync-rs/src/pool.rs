@@ -62,7 +62,13 @@ impl Drop for WorkerPool {
         // 关闭入口，阻塞在 recv 的线程拿不到任务后自行退出，再统一 join。
         let _ = self.sender.lock().unwrap().take();
         let handles: Vec<JoinHandle<()>> = self.handles.lock().unwrap().drain(..).collect();
+        // 最后一个 Arc<SyncSession> 可能在池内工作线程里释放（例如长传输
+        // 收尾时读线程和 ping 线程都已退出），此时 join 自己会死锁/panic。
+        let current = std::thread::current().id();
         for handle in handles {
+            if handle.thread().id() == current {
+                continue;
+            }
             let _ = handle.join();
         }
     }

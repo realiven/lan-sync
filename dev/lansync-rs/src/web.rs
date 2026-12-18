@@ -21,6 +21,81 @@ type ShowWindow = Arc<dyn Fn() + Send + Sync>;
 /// 本机 HTTP 同时处理的请求上限。
 const MAX_HTTP_CONNECTIONS: usize = 32;
 
+/// 请求线程计数槽：线程池槽位在线程退出（包括 panic）时必定归还。
+struct ActiveSlot(Arc<AtomicUsize>);
+impl Drop for ActiveSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 把 Host 头拆成（主机部分, 可选端口）；拒绝 `host:abc`、空主机等畸形值。
+fn split_host_port(value: &str) -> Option<(&str, Option<&str>)> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.starts_with('[') {
+        let end = value.find(']')?;
+        let host = &value[..=end];
+        let tail = &value[end + 1..];
+        if tail.is_empty() {
+            return Some((host, None));
+        }
+        let port = tail.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some((host, Some(port)));
+    }
+    match value.rsplit_once(':') {
+        Some((host, port)) => {
+            if host.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((host, Some(port)))
+        }
+        None => Some((value, None)),
+    }
+}
+
+fn is_loopback_hostname(host: &str) -> bool {
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]"
+}
+
+/// 回环监听的 Host 头必须精确是回环主机（可带合法端口），不能是 `127.0.0.1.evil.com`。
+fn host_header_allowed(host_hdr: &str) -> bool {
+    let Some((host, port)) = split_host_port(host_hdr) else {
+        return false;
+    };
+    if !is_loopback_hostname(host) {
+        return false;
+    }
+    match port {
+        Some(port) => port.parse::<u16>().map(|value| value > 0).unwrap_or(false),
+        None => true,
+    }
+}
+
+/// 回环监听的 Origin 必须是同主机、同端口（按 Host 头端口比较）的 http 页面；
+/// 防止其他本机端口上的网页借同站 Cookie 发跨端口请求。
+fn origin_allowed(origin: &str, host_hdr: &str) -> bool {
+    let origin = origin.trim();
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    let Some((origin_host, origin_port)) = split_host_port(rest) else {
+        return false;
+    };
+    if !is_loopback_hostname(origin_host) {
+        return false;
+    }
+    let Some((_, host_port)) = split_host_port(host_hdr) else {
+        return false;
+    };
+    origin_port == host_port
+}
+
 pub struct WebUI {
     /// 持有在 Mutex<Option> 里，stop() 时 take+drop 以触发 tiny_http::Server 的 Drop，
     /// 关闭内部 accept 线程与监听 socket（否则 stop 后端口仍保持 LISTENING）。
@@ -85,7 +160,7 @@ impl WebUI {
         let loop_host = Arc::clone(&host);
         let loop_server = Arc::clone(&server);
         let active = Arc::new(AtomicUsize::new(0));
-        let handle = std::thread::Builder::new()
+        let handle = match std::thread::Builder::new()
             .name("lansync-http".into())
             .spawn(move || {
                 while !loop_stop.load(Ordering::SeqCst) {
@@ -104,8 +179,18 @@ impl WebUI {
                             if std::thread::Builder::new()
                                 .name("lansync-http-conn".into())
                                 .spawn(move || {
-                                    handle_request(host, show, stop_for_conn, request);
-                                    active_for_conn.fetch_sub(1, Ordering::SeqCst);
+                                    let _slot = ActiveSlot(active_for_conn);
+                                    let handled = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            handle_request(host, show, stop_for_conn, request);
+                                        }),
+                                    );
+                                    if handled.is_err() {
+                                        crate::logging::error(
+                                            "lansync.web",
+                                            "HTTP 请求处理发生异常，已忽略该请求",
+                                        );
+                                    }
                                 })
                                 .is_err()
                             {
@@ -114,19 +199,26 @@ impl WebUI {
                         }
                         Ok(None) => continue,
                         Err(err) => {
-                            if !loop_stop.load(Ordering::SeqCst) {
-                                crate::logging::warn(
-                                    "lansync.web",
-                                    &format!("HTTP 接受请求失败: {err}"),
-                                );
+                            if loop_stop.load(Ordering::SeqCst) {
+                                break;
                             }
-                            break;
+                            // 单次 accept 错误不应让整个 HTTP 服务永久退出。
+                            crate::logging::warn(
+                                "lansync.web",
+                                &format!("HTTP 接受请求失败: {err}"),
+                            );
+                            std::thread::sleep(Duration::from_millis(100));
                         }
                     }
                 }
-            })
-            .ok();
-        *ui.handle.lock().unwrap() = handle;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                stop.store(true, Ordering::SeqCst);
+                return Err(anyhow!("无法启动 HTTP 服务线程: {err}"));
+            }
+        };
+        *ui.handle.lock().unwrap() = Some(handle);
         Ok(ui)
     }
 
@@ -271,6 +363,48 @@ fn respond_text(request: Request, code: u16, text: &str, content_type: &str) {
     let _ = request.respond(response);
 }
 
+fn respond_html(request: Request, code: u16, html: &str, cookie: Option<&str>) {
+    let mut response = Response::from_string(html)
+        .with_status_code(StatusCode(code))
+        .with_header(make_header("Content-Type", "text/html; charset=utf-8"))
+        .with_header(make_header("Cache-Control", "no-store"))
+        .with_header(make_header("X-Content-Type-Options", "nosniff"));
+    if let Some(cookie) = cookie {
+        response.add_header(make_header("Set-Cookie", cookie));
+    }
+    let _ = request.respond(response);
+}
+
+const STATUS_PAGE: &str = r#"<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LanSync 状态页</title>
+<style>
+body{margin:0;background:#f5f6f8;color:#111827;font:14px/1.6 "Microsoft YaHei",system-ui,sans-serif}
+main{max-width:860px;margin:32px auto;padding:0 16px}h1{font-size:20px;margin:0 0 4px}
+.sub{color:#6b7280;font-size:12px;margin-bottom:18px}.card{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:14px 16px;margin-bottom:12px}
+.row{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-bottom:1px solid #f3f4f6}.row:last-child{border-bottom:0}
+.muted{color:#6b7280}.pill{display:inline-block;padding:0 8px;border-radius:999px;background:#eff6ff;color:#2563eb;font-size:12px}
+button{border:1px solid #2563eb;background:#2563eb;color:#fff;border-radius:8px;padding:6px 14px;cursor:pointer;margin-right:8px}
+button.ghost{background:#fff;color:#2563eb}.bar{height:4px;background:#e5e7eb;border-radius:2px;margin-top:6px}.bar>i{display:block;height:4px;background:#2563eb;border-radius:2px}
+</style></head><body><main>
+<h1>LanSync</h1><div class="sub" id="sub">正在读取状态…</div>
+<div class="card"><div class="row"><span>设备</span><span id="dev">-</span></div><div class="row"><span>连接</span><span id="online">-</span></div><div class="row"><span>共享文件夹</span><span id="folders">-</span></div><div class="row"><span>冲突 / 失败</span><span id="bad">-</span></div></div>
+<div class="card"><div id="list" class="muted">加载中…</div></div>
+<div class="card"><button onclick="act('/api/sync')">立即同步</button><button class="ghost" onclick="act('/api/window/show')">显示窗口</button><span class="muted" id="msg"></span></div>
+</main><script>
+const $=id=>document.getElementById(id);
+async function act(path){try{let r=await fetch(path,{method:'POST'});let j=await r.json();$('msg').textContent=j.ok?'已发送':'操作失败';}catch(e){$('msg').textContent='请求失败';}load();}
+async function load(){try{let r=await fetch('/api/state',{cache:'no-store'});if(!r.ok){$('sub').textContent='会话已失效，请重新打开启动器中的地址。';return;}let s=(await r.json()).state;let d=s.device||{};let p=s.peers||[];let f=s.folders||[];let st=s.stats||{};let c=st.counts||{};
+$('sub').textContent='版本 v'+(d.version||'')+' · 本页面为浏览器回退视图，完整操作请使用桌面窗口';
+$('dev').textContent=d.device_name||'本机';$('online').textContent=p.filter(x=>x.online).length+' / '+p.length+' 台在线';
+$('folders').textContent=f.length+' 个';$('bad').textContent=(c.conflict||0)+' / '+(c.failed||0);
+let list=$('list');list.textContent='';
+if(!f.length){list.textContent='还没有共享文件夹。';}else{for(const x of f){let row=document.createElement('div');row.className='row';let n=document.createElement('span');n.textContent=(x.name||'?')+' · '+(x.enabled===false?'已暂停':'启用');let m=document.createElement('span');m.className='pill';m.textContent=(x.status||'idle')+' · '+(x.files||0)+' 个文件';row.append(n,m);list.append(row);}}
+let a=st.active||0;if(a>0){let b=document.createElement('div');b.className='bar';let i=document.createElement('i');i.style.width=Math.max(0,Math.min(100,st.percent||0))+'%';b.append(i);list.append(b);}
+}catch(e){$('sub').textContent='无法连接 LanSync 服务。';}}
+load();setInterval(load,2000);
+</script></body></html>"#;
+
 fn respond_bytes(
     request: Request,
     code: u16,
@@ -319,28 +453,16 @@ fn handle_request(
     let bind = host.ui_bind();
     let loopback_bind = bind.is_empty() || bind == "127.0.0.1" || bind == "localhost" || bind == "::1";
     if loopback_bind {
-        let host_hdr = header_value(&request, "Host").unwrap_or_default().to_ascii_lowercase();
-        let host_ok = host_hdr.starts_with("127.0.0.1")
-            || host_hdr.starts_with("[::1]")
-            || host_hdr == "localhost"
-            || host_hdr.starts_with("localhost:");
-        if !host_ok {
+        let host_hdr = header_value(&request, "Host").unwrap_or_default();
+        if !host_header_allowed(&host_hdr) {
             respond_text(request, 421, "misdirected request", "text/plain; charset=utf-8");
             return;
         }
-    }
-    if let Some(origin) = header_value(&request, "Origin") {
-        let origin_low = origin.to_ascii_lowercase();
-        let same_origin = if loopback_bind {
-            origin_low.starts_with("http://127.0.0.1")
-                || origin_low.starts_with("http://localhost")
-                || origin_low.starts_with("http://[::1]")
-        } else {
-            true
-        };
-        if !same_origin {
-            respond_text(request, 403, "cross-origin request rejected", "text/plain; charset=utf-8");
-            return;
+        if let Some(origin) = header_value(&request, "Origin") {
+            if !origin_allowed(&origin, &host_hdr) {
+                respond_text(request, 403, "cross-origin request rejected", "text/plain; charset=utf-8");
+                return;
+            }
         }
     }
     if method == Method::Get && path == "/favicon.ico" {
@@ -397,6 +519,12 @@ fn handle_request(
         .filter(|value| !value.is_empty())
         .map(|token| format!("lansync_token={token}; Path=/; HttpOnly; SameSite=Strict"));
 
+    if method == Method::Get && path == "/" {
+        // 原生窗口不可用时的浏览器回退页：本地状态面板（无需构建前端）。
+        respond_html(request, 200, STATUS_PAGE, cookie.as_deref());
+        return;
+    }
+
     if method == Method::Get && path == "/api/events" {
         serve_events(host, stop, request);
         return;
@@ -418,12 +546,18 @@ fn handle_request(
     }
     if method == Method::Get && path == "/api/conflicts" {
         let folder = query.get("folder_id").and_then(|v| v.first()).cloned();
-        let rows = host
-            .store
-            .list_conflicts(folder.as_deref(), 100)
-            .map(|rows| serde_json::to_value(rows).unwrap_or(Value::Array(Vec::new())))
-            .unwrap_or(Value::Array(Vec::new()));
-        respond_json(request, 200, &json!({"ok": true, "conflicts": rows}), cookie.as_deref());
+        match host.store.list_conflicts(folder.as_deref(), 100) {
+            Ok(rows) => {
+                let rows = serde_json::to_value(rows).unwrap_or(Value::Array(Vec::new()));
+                respond_json(request, 200, &json!({"ok": true, "conflicts": rows}), cookie.as_deref());
+            }
+            Err(err) => respond_json(
+                request,
+                500,
+                &json!({"ok": false, "error": format!("读取冲突列表失败: {err}")}),
+                cookie.as_deref(),
+            ),
+        }
         return;
     }
 
@@ -978,5 +1112,32 @@ mod tests {
         }
         assert!(closed, "stop() 后监听 socket 必须关闭");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_header_must_be_exact_loopback_host() {
+        assert!(host_header_allowed("127.0.0.1:8787"));
+        assert!(host_header_allowed("localhost:8787"));
+        assert!(host_header_allowed("[::1]:8787"));
+        assert!(host_header_allowed("127.0.0.1"));
+        // 前缀看似回环、实际是外部域名的 Host 必须拒绝。
+        assert!(!host_header_allowed("127.0.0.1.evil.com"));
+        assert!(!host_header_allowed("localhost.evil.com:8787"));
+        assert!(!host_header_allowed("[::1].evil.com:8787"));
+        assert!(!host_header_allowed("127.0.0.1:abc"));
+        assert!(!host_header_allowed(""));
+    }
+
+    #[test]
+    fn origin_must_match_loopback_host_and_port() {
+        assert!(origin_allowed("http://127.0.0.1:8787", "127.0.0.1:8787"));
+        assert!(origin_allowed("http://localhost:8787", "localhost:8787"));
+        assert!(origin_allowed("http://[::1]:8787", "[::1]:8787"));
+        // 外部域名伪装、其它本机端口、非 http 来源都不允许。
+        assert!(!origin_allowed("http://127.0.0.1.evil.com:8787", "127.0.0.1:8787"));
+        assert!(!origin_allowed("http://localhost.evil.com", "localhost:8787"));
+        assert!(!origin_allowed("http://127.0.0.1:9999", "127.0.0.1:8787"));
+        assert!(!origin_allowed("https://127.0.0.1:8787", "127.0.0.1:8787"));
+        assert!(!origin_allowed("null", "127.0.0.1:8787"));
     }
 }

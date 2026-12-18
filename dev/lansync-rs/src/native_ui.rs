@@ -18,9 +18,10 @@ mod imp {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
-        DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject, InvalidateRect,
-        SelectObject, SetBkMode, SetTextColor, RoundRect, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
-        ScreenToClient, TRANSPARENT, NULL_PEN,
+        DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW, GetStockObject,
+        InvalidateRect, MonitorFromWindow, SelectObject, SetBkMode, SetTextColor, RoundRect, HDC,
+        HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY, ScreenToClient,
+        TRANSPARENT, NULL_PEN,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -62,6 +63,9 @@ mod imp {
     fn PRIMARY_DARK() -> u32 { crate::native_theme::palette().primary_dark }
     #[allow(non_snake_case)]
     fn PRIMARY_SOFT() -> u32 { crate::native_theme::palette().primary_soft }
+    // 主色蓝按钮/图标上的前景色固定为白色，不能跟随卡片色（深色卡片色会变成深灰字）。
+    #[allow(non_snake_case)]
+    fn ON_PRIMARY() -> u32 { crate::native_theme::rgb(255, 255, 255) }
     #[allow(non_snake_case)]
     fn SUCCESS() -> u32 { crate::native_theme::palette().success }
     #[allow(non_snake_case)]
@@ -103,6 +107,7 @@ mod imp {
         conflicts: i64,
         files: i64,
         peers: usize,
+        pending: usize,
         last_sync: f64,
     }
 
@@ -147,10 +152,14 @@ mod imp {
         percent: f64,
         items: Vec<ItemRow>,
         item_total: usize,
+        share_offers: usize,
         last_sync: f64,
         hover: usize,
         tracking: bool,
         theme_mode: String,
+        /// 上次实际绘制时的界面签名与时间：内容没变时定时刷新不重绘整窗。
+        render_sig: String,
+        last_render: f64,
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -490,6 +499,11 @@ mod imp {
                             .and_then(|v| v.as_array())
                             .map(|rows| rows.len())
                             .unwrap_or(0),
+                        pending: folder
+                            .get("pending_peers")
+                            .and_then(|v| v.as_array())
+                            .map(|rows| rows.len())
+                            .unwrap_or(0),
                         last_sync: last,
                     });
                 }
@@ -502,8 +516,15 @@ mod imp {
                 .unwrap_or(100.0);
             let counts = stats.get("counts").cloned().unwrap_or_default();
             self.done = counts.get("done").and_then(|v| v.as_i64()).unwrap_or(0);
-            self.conflicts = counts.get("conflict").and_then(|v| v.as_i64()).unwrap_or(0);
+            // 冲突数以持久化台账为准（与文件夹行、冲突弹窗一致），不再用会随
+            // 进程重启/历史清理消失的会话内存计数。
+            self.conflicts = self.folders.iter().map(|folder| folder.conflicts).sum();
             self.failed = counts.get("failed").and_then(|v| v.as_i64()).unwrap_or(0);
+            self.share_offers = state
+                .get("share_offers")
+                .and_then(|v| v.as_array())
+                .map(|rows| rows.len())
+                .unwrap_or(0);
             self.items.clear();
             self.item_total = 0;
             if let Some(rows) = state.get("items").and_then(|v| v.as_array()) {
@@ -546,7 +567,49 @@ mod imp {
                     });
                 }
             }
-            unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0) };
+            // 内容签名：只有显示内容真的变化（或每 30 秒刷新相对时间）才重绘，
+            // 空闲时不再每秒整窗重绘。
+            let mut sig = format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|",
+                self.theme_mode,
+                self.device_name,
+                self.version,
+                self.online,
+                self.active,
+                self.done,
+                self.conflicts,
+                self.failed,
+                self.share_offers
+            );
+            sig.push_str(&format!("{:.1}|", self.percent));
+            for peer in &self.peers {
+                sig.push_str(&format!("{}:{}:{};", peer.name, peer.online, peer.address));
+            }
+            for folder in &self.folders {
+                sig.push_str(&format!(
+                    "{}:{}:{}:{}:{}:{}:{};",
+                    folder.name,
+                    folder.enabled,
+                    folder.status,
+                    folder.conflicts,
+                    folder.files,
+                    folder.peers,
+                    folder.pending
+                ));
+            }
+            for item in &self.items {
+                sig.push_str(&format!(
+                    "{}:{}:{}:{:.1}:{};",
+                    item.path, item.direction, item.status, item.percent, item.error
+                ));
+            }
+            let now = crate::util::now_secs();
+            let due = now - self.last_render >= 30.0;
+            if sig != self.render_sig || due {
+                self.render_sig = sig;
+                self.last_render = now;
+                unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0) };
+            }
         }
 
         fn paint(&mut self) {
@@ -589,7 +652,7 @@ mod imp {
             fill(hdc, 0, 0, width, 63, CARD());
             fill(hdc, 0, 63, width, 1, BORDER());
             round_fill(hdc, pad, 15, 34, 34, 9, PRIMARY());
-            folder_glyph(hdc, pad + 7, 22, 20, CARD());
+            folder_glyph(hdc, pad + 7, 22, 20, ON_PRIMARY());
             text(hdc, "LanSync", pad + 44, 9, 300, 24, TEXT(), self.f_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             let sub = format!("{}  ·  {} 台设备在线", self.device_name, self.online);
             text(hdc, &sub, pad + 45, 32, 460, 16, MUTED(), self.f_small, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -600,7 +663,7 @@ mod imp {
                     BTN_SYNC => {
                         let color = if self.hover == hit.id { PRIMARY_DARK() } else { PRIMARY() };
                         round_fill(hdc, hit.x, hit.y, hit.w, hit.h, 10, color);
-                        text(hdc, "立即同步", hit.x, hit.y, hit.w, hit.h, CARD(), self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        text(hdc, "立即同步", hit.x, hit.y, hit.w, hit.h, ON_PRIMARY(), self.f_bold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     }
                     BTN_SETTINGS => {
                         let fill_c = if self.hover == hit.id { PRIMARY_SOFT() } else { CARD() };
@@ -642,7 +705,7 @@ mod imp {
                         hit.y,
                         hit.w,
                         hit.h,
-                        if hot { CARD() } else { PRIMARY() },
+                        if hot { ON_PRIMARY() } else { PRIMARY() },
                         self.f_bold,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
@@ -673,6 +736,9 @@ mod imp {
                     folder_glyph(hdc, folders_rect.left + 20, y + 16, 18, PRIMARY());
                     let (bg, fg, badge) = if !folder.enabled {
                         (TRACK(), MUTED(), "已暂停")
+                    } else if folder.peers == 0 && folder.pending > 0 {
+                        // 已发出邀请、等待对方接受：不能显示成“未授权”让用户以为没操作成功。
+                        (PRIMARY_SOFT(), PRIMARY(), "待确认")
                     } else if folder.peers == 0 {
                         (TRACK(), MUTED(), "未授权")
                     } else {
@@ -685,6 +751,8 @@ mod imp {
                         format!("{} 个文件 · {} 个冲突待处理", folder.files, folder.conflicts)
                     } else if !folder.enabled {
                         format!("{} 个文件 · 已暂停同步", folder.files)
+                    } else if folder.peers == 0 && folder.pending > 0 {
+                        format!("{} 个文件 · 已邀请 {} 台设备，等待对方接受", folder.files, folder.pending)
                     } else if folder.peers == 0 {
                         format!("{} 个文件 · 未共享给设备", folder.files)
                     } else {
@@ -764,11 +832,22 @@ mod imp {
                     if self.hover == hit.id {
                         round_fill(hdc, hit.x + 4, hit.y + 4, hit.w - 8, hit.h - 8, 8, PRIMARY_SOFT());
                     }
-                    text(hdc, label, hit.x, hit.y, hit.w, hit.h, if self.hover == hit.id { PRIMARY() } else { MUTED() }, self.f_body, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    if hit.id == BTN_CONFLICTS && self.conflicts > 0 {
-                        let badge = self.conflicts.to_string();
+                    let badge_info = if hit.id == BTN_CONFLICTS && self.conflicts > 0 {
+                        Some((self.conflicts.to_string(), SOFT_RED(), DANGER()))
+                    } else if hit.id == BTN_SHARE && self.share_offers > 0 {
+                        Some((self.share_offers.to_string(), PRIMARY_SOFT(), PRIMARY()))
+                    } else {
+                        None
+                    };
+                    // 有角标时文字区域向右让出角标宽度，避免“冲突”“共享邀请”被角标盖住。
+                    let reserve = badge_info
+                        .as_ref()
+                        .map(|(badge, _, _)| 14 + badge.len() as i32 * 7 + 8)
+                        .unwrap_or(0);
+                    text(hdc, label, hit.x + 4, hit.y, hit.w - reserve - 4, hit.h, if self.hover == hit.id { PRIMARY() } else { MUTED() }, self.f_body, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    if let Some((badge, bg, fg)) = badge_info {
                         let bw = 14 + badge.len() as i32 * 7;
-                        pill(hdc, hit.x + hit.w - bw - 6, hit.y + 4, bw, 16, SOFT_RED(), DANGER(), &badge, self.f_small);
+                        pill(hdc, hit.x + hit.w - bw - 6, hit.y + 4, bw, 16, bg, fg, &badge, self.f_small);
                     }
                 }
             }
@@ -807,8 +886,8 @@ mod imp {
             let inner_x = transfers_rect.left + 18;
             let inner_w = tw - 36;
             text(hdc, "传输队列", inner_x, transfers_rect.top + 10, 160, 22, TEXT(), self.f_h2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            if !self.items.is_empty() {
-                let count = self.items.len().to_string();
+            if self.item_total > 0 {
+                let count = self.item_total.to_string();
                 let count_w = 14 + count.len() as i32 * 7;
                 pill(hdc, inner_x + 64, transfers_rect.top + 12, count_w, 18, PRIMARY_SOFT(), PRIMARY(), &count, self.f_small);
             }
@@ -1193,8 +1272,21 @@ mod imp {
             WM_GETMINMAXINFO => {
                 let info = lparam as *mut MINMAXINFO;
                 if !info.is_null() {
-                    (*info).ptMinTrackSize.x = crate::native_theme::px(740);
-                    (*info).ptMinTrackSize.y = crate::native_theme::px(500);
+                    // 最小尺寸不能超过当前显示器工作区：1366×768@150% 等小屏上
+                    // 固定 px(740)×px(500) 会超出可视区域，窗口无法完整显示。
+                    let mut min_w = crate::native_theme::px(740);
+                    let mut min_h = crate::native_theme::px(500);
+                    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+                    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if !monitor.is_null() && unsafe { GetMonitorInfoW(monitor, &mut mi) } != 0 {
+                        let work_w = mi.rcWork.right - mi.rcWork.left;
+                        let work_h = mi.rcWork.bottom - mi.rcWork.top;
+                        min_w = min_w.min((work_w - 40).max(360));
+                        min_h = min_h.min((work_h - 60).max(280));
+                    }
+                    (*info).ptMinTrackSize.x = min_w;
+                    (*info).ptMinTrackSize.y = min_h;
                 }
                 0
             }
@@ -1230,8 +1322,13 @@ mod imp {
         data_dir: PathBuf,
         keep_in_tray: bool,
         cleanup: Arc<dyn Fn() + Send + Sync>,
+        mut update_notice: Option<String>,
     ) -> bool {
         unsafe {
+            // BIF_NEWDIALOGSTYLE 的系统目录选择框要求调用线程先初始化 COM 为 STA；
+            // UI 线程统一初始化一次，弹窗关闭后进程退出时由系统回收。
+            use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
             let instance = GetModuleHandleW(std::ptr::null());
             let class = wide(CLASS_NAME);
             if !REGISTERED.swap(true, Ordering::SeqCst) {
@@ -1275,10 +1372,13 @@ mod imp {
                 percent: 100.0,
                 items: Vec::new(),
                 item_total: 0,
+                share_offers: 0,
                 last_sync: 0.0,
                 hover: 0,
                 tracking: false,
                 theme_mode: String::new(),
+                render_sig: String::new(),
+                last_render: 0.0,
             });
             let ui_ptr = &mut *ui as *mut Ui;
             let (mut w, mut h) = (crate::native_theme::px(800), crate::native_theme::px(560));
@@ -1327,8 +1427,10 @@ mod imp {
                     GetSystemMetrics(SM_CYSCREEN).max(600),
                 )
             };
-            w = w.clamp(min_w, (work_w - 20).max(min_w));
-            h = h.clamp(min_h, (work_h - 40).max(min_h));
+            let eff_min_w = min_w.min((work_w - 20).max(320));
+            let eff_min_h = min_h.min((work_h - 40).max(260));
+            w = w.clamp(eff_min_w, (work_w - 20).max(eff_min_w));
+            h = h.clamp(eff_min_h, (work_h - 40).max(eff_min_h));
             let hwnd = CreateWindowExW(
                 0,
                 class.as_ptr(),
@@ -1358,6 +1460,18 @@ mod imp {
                 // WebUI/托盘先于原生窗口启动；窗口注册前收到的 /api/quit 或托盘退出
                 // 在这里补投 WM_CLOSE，避免退出标志被阻塞的消息循环忽略。
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, 0x0010, 0, 0);
+            }
+            // 上次自动更新失败的提示：主窗口已建立后再弹（owner=主窗口），
+            // 不再在同步核心启动前用 owner=NULL 阻塞整个启动过程。
+            if let Some(notice) = update_notice.take() {
+                let title = wide("LanSync 更新提示");
+                let body = wide(&notice);
+                MessageBoxW(
+                    hwnd,
+                    body.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONWARNING,
+                );
             }
             // 测试钩子：启动后模拟一次资源管理器拖入（多个路径用 | 分隔）。
             // 仅调试构建启用：正式版不允许通过环境变量绕过共享目录确认直接注入。
@@ -1404,14 +1518,15 @@ pub fn run(
     data_dir: PathBuf,
     keep_in_tray: bool,
     cleanup: Arc<dyn Fn() + Send + Sync>,
+    update_notice: Option<String>,
 ) -> bool {
     #[cfg(windows)]
     {
-        return imp::run(host, data_dir, keep_in_tray, cleanup);
+        return imp::run(host, data_dir, keep_in_tray, cleanup, update_notice);
     }
     #[cfg(not(windows))]
     {
-        let _ = (host, data_dir, keep_in_tray, cleanup);
+        let _ = (host, data_dir, keep_in_tray, cleanup, update_notice);
         false
     }
 }

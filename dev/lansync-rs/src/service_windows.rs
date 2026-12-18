@@ -15,12 +15,13 @@ use windows_sys::Win32::Foundation::{
     ERROR_SERVICE_EXISTS, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1,
-    SE_FILE_OBJECT,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+    SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR,
+    PSECURITY_DESCRIPTOR, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
@@ -28,12 +29,14 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
-    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+    QueryServiceStatus, QUERY_SERVICE_CONFIGW,
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
     SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
     SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
+    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_START_PENDING, SERVICE_STATUS,
     SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
     SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SC_ACTION, SC_ACTION_RESTART,
     SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
@@ -72,13 +75,25 @@ fn open_service(access: u32) -> Result<*mut c_void> {
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
-            return Err(anyhow!("打开服务管理器失败（需要管理员权限）"));
+            let code = GetLastError();
+            if code == 5 {
+                return Err(anyhow!("打开服务管理器失败：权限不足（需要管理员权限）"));
+            }
+            return Err(anyhow!("打开服务管理器失败（错误码 {code}）"));
         }
         let name = wide(SERVICE_NAME);
         let service = OpenServiceW(scm, name.as_ptr(), access);
         CloseServiceHandle(scm);
         if service.is_null() {
-            return Err(anyhow!("服务 {SERVICE_NAME} 未安装"));
+            let code = GetLastError();
+            // ERROR_SERVICE_DOES_NOT_EXIST = 1060
+            if code == 1060 {
+                return Err(anyhow!("服务 {SERVICE_NAME} 未安装"));
+            }
+            if code == 5 {
+                return Err(anyhow!("打开服务 {SERVICE_NAME} 失败：权限不足（需要管理员权限）"));
+            }
+            return Err(anyhow!("打开服务 {SERVICE_NAME} 失败（错误码 {code}）"));
         }
         Ok(service)
     }
@@ -107,8 +122,9 @@ pub fn status() -> String {
 
 pub fn start_service() -> Result<String> {
     let service = open_service(SERVICE_START | SERVICE_QUERY_STATUS)?;
+    let data_dir = service_data_dir();
     let _ = std::fs::remove_file(
-        crate::util::portable_data_dir()
+        data_dir
             .join("logs")
             .join("service-start-error.txt"),
     );
@@ -152,7 +168,7 @@ pub fn start_service() -> Result<String> {
 
 /// 读取服务启动失败时落盘的原因，拼进 start 命令的报错里（服务无控制台，只能落盘）。
 fn service_start_error_detail(status: &SERVICE_STATUS) -> String {
-    let path = crate::util::portable_data_dir()
+    let path = service_data_dir()
         .join("logs")
         .join("service-start-error.txt");
     if let Ok(text) = std::fs::read_to_string(&path) {
@@ -164,6 +180,87 @@ fn service_start_error_detail(status: &SERVICE_STATUS) -> String {
     String::new()
 }
 
+/// 安装时写入服务 binPath 的 `--data-dir`（可能不是程序目录下的 data\）。
+///
+/// `start`/`stop` 命令与错误详情必须读同一个目录，否则自定义数据目录的安装
+/// 失败原因会写到别处、`start` 只看到通用错误。
+fn service_data_dir() -> PathBuf {
+    service_bin_path()
+        .and_then(|command| parse_data_dir_arg(&command))
+        .unwrap_or_else(crate::util::portable_data_dir)
+}
+
+fn service_bin_path() -> Option<String> {
+    let service = open_service(SERVICE_QUERY_CONFIG).ok()?;
+    unsafe {
+        let mut needed = 0u32;
+        QueryServiceConfigW(service, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseServiceHandle(service);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let config = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+        let ok = QueryServiceConfigW(service, config, needed, &mut needed);
+        CloseServiceHandle(service);
+        if ok == 0 {
+            return None;
+        }
+        let ptr = (*config).lpBinaryPathName;
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)))
+    }
+}
+
+/// 从服务命令行解析 `--data-dir`：支持带引号（含空格）与不带引号两种写法。
+fn parse_data_dir_arg(command: &str) -> Option<PathBuf> {
+    let chars: Vec<char> = command.chars().collect();
+    let needle: Vec<char> = "--data-dir".chars().collect();
+    let mut i = 0usize;
+    while i + needle.len() <= chars.len() {
+        if chars[i..i + needle.len()] == needle[..] {
+            // 必须是独立参数：前一个字符是空白或开头，后一个字符是空白或结尾。
+            let before_ok = i == 0 || chars[i - 1].is_whitespace();
+            let after = i + needle.len();
+            let after_ok = after >= chars.len() || chars[after].is_whitespace();
+            if before_ok && after_ok {
+                let mut j = after;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return None;
+                }
+                if chars[j] == '"' {
+                    let start = j + 1;
+                    let mut end = start;
+                    while end < chars.len() && chars[end] != '"' {
+                        end += 1;
+                    }
+                    if end <= chars.len() {
+                        return Some(PathBuf::from(chars[start..end].iter().collect::<String>()));
+                    }
+                    return None;
+                }
+                let start = j;
+                let mut end = j;
+                while end < chars.len() && !chars[end].is_whitespace() {
+                    end += 1;
+                }
+                return Some(PathBuf::from(chars[start..end].iter().collect::<String>()));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn stop_service() -> Result<String> {
     let service = open_service(SERVICE_STOP | SERVICE_QUERY_STATUS)?;
     unsafe {
@@ -171,7 +268,15 @@ pub fn stop_service() -> Result<String> {
         if QueryServiceStatus(service, &mut status) != 0
             && status.dwCurrentState != SERVICE_STOPPED
         {
-            ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+            let requested = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+            if requested == 0 {
+                let code = GetLastError();
+                // ERROR_SERVICE_NOT_ACTIVE = 1062：刚好已经停了，继续等待状态即可。
+                if code != 1062 {
+                    CloseServiceHandle(service);
+                    return Err(anyhow!("请求停止服务失败（错误码 {code}）"));
+                }
+            }
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
             while std::time::Instant::now() < deadline {
                 if QueryServiceStatus(service, &mut status) != 0
@@ -261,19 +366,92 @@ pub fn tighten_directory_acl(path: &Path) -> Result<()> {
     Ok(())
 }
 
+
+/// 判断目录是否过宽或属于系统目录（不应被重新收紧 ACL，避免破坏系统/其他程序权限）。
+fn is_broad_or_system_dir(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    let norm = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Windows / Program Files 及其子目录由系统管理，跳过 ACL 收紧。
+    for key in ["WINDIR", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot"] {
+        if let Ok(value) = std::env::var(key) {
+            if value.trim().is_empty() {
+                continue;
+            }
+            let root = PathBuf::from(value);
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
+            if norm == root || norm.starts_with(&root) {
+                return true;
+            }
+        }
+    }
+    // ProgramData 只有根目录本身过宽；C:\ProgramData\LanSync 这类子目录必须照常收紧 ACL，
+    // 否则普通用户可在服务数据目录里预置/替换配置。
+    if let Ok(value) = std::env::var("ProgramData") {
+        if !value.trim().is_empty() {
+            let root = PathBuf::from(value);
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
+            if norm == root {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn install(data_dir: &Path) -> Result<()> {
     if !is_admin() {
         return Err(anyhow!("注册 Windows 服务需要管理员权限，请右键以管理员身份运行"));
     }
+    // 服务安装会把目录 ACL 收紧成“普通用户只读”。普通用户目录（便携版常见布局）
+    // 不接受这种不可逆改动：要么用户改到受保护目录，要么明确知情再继续。
+    if crate::util::is_user_writable_path(data_dir) {
+        return Err(anyhow!(
+            "服务安装会收紧目录权限，数据目录不能放在当前用户可写目录（{}）。\n\
+             请把程序与数据目录放到受保护目录（如 C:\\ProgramData\\LanSync 或 \
+             C:\\Program Files\\LanSync），或改用 install --user 登录自启。",
+            data_dir.display()
+        ));
+    }
     let exe = std::env::current_exe()?;
+    if data_dir.parent().is_none() {
+        return Err(anyhow!(
+            "数据目录不能是磁盘根目录，请指定单独的数据目录: {}",
+            data_dir.display()
+        ));
+    }
     std::fs::create_dir_all(data_dir)?;
     // 显式收紧数据目录与程序目录权限：Service 以 LocalSystem 运行，目录不能被
-    // 普通用户写入，否则同机用户可替换 exe/配置提权。
-    tighten_directory_acl(data_dir)?;
+    // 普通用户写入，否则同机用户可替换 exe/配置提权。系统目录/盘根已有系统 ACL，
+    // 不重复收紧，避免误伤系统权限。
+    // 收紧前把原 DACL 记录到 `service-acl-backup.json`，安装失败/卸载时恢复。
+    let mut snapshots: Vec<PathBuf> = Vec::new();
+    if is_broad_or_system_dir(data_dir) {
+        logging::warn(
+            "lansync.service",
+            &format!("数据目录位于系统目录，沿用系统 ACL: {}", data_dir.display()),
+        );
+    } else {
+        backup_directory_acl(data_dir);
+        snapshots.push(data_dir.to_path_buf());
+        if let Err(err) = tighten_directory_acl(data_dir) {
+            return Err(err);
+        }
+    }
     if let Some(dir) = exe.parent() {
-        // 跳过磁盘根目录，避免误改整个盘的根 ACL。
-        if dir.parent().is_some() {
-            tighten_directory_acl(dir)?;
+        if is_broad_or_system_dir(dir) {
+            logging::warn(
+                "lansync.service",
+                &format!("程序目录位于系统目录，沿用系统 ACL: {}", dir.display()),
+            );
+        } else {
+            backup_directory_acl(dir);
+            snapshots.push(dir.to_path_buf());
+            if let Err(err) = tighten_directory_acl(dir) {
+                restore_install_acls(&snapshots);
+                return Err(err);
+            }
         }
     }
     // 位置命令 `service`（旧版 `--service` 仍兼容）确保入口进入服务分发。
@@ -382,13 +560,69 @@ pub fn install(data_dir: &Path) -> Result<()> {
     // 服务注册后立即尝试启动；start_service 成功时已保证状态为 SERVICE_RUNNING，
     // 失败时它自己返回 Err（含中文状态码说明），这里不能再拿中文状态串去比对
     // "RUNNING"——那必然对不上，会把“安装成功且正在运行”误报成“启动失败”。
-    start_service()?;
+    if let Err(err) = start_service() {
+        // 服务注册成功但启动失败：删除刚注册的服务并恢复原目录权限，
+        // 避免留下半安装状态和不可写的用户目录。
+        let _ = uninstall_quiet();
+        restore_install_acls(&snapshots);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// 删除服务但不做管理员校验/权限恢复（供 install 失败回滚使用）。
+fn uninstall_quiet() -> Result<()> {
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err(anyhow!("打开服务管理器失败"));
+        }
+        let name = wide(SERVICE_NAME);
+        let service = OpenServiceW(
+            scm,
+            name.as_ptr(),
+            SERVICE_STOP | SERVICE_QUERY_STATUS | 0x10000,
+        );
+        if service.is_null() {
+            CloseServiceHandle(scm);
+            return Ok(());
+        }
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        if QueryServiceStatus(service, &mut status) != 0
+            && status.dwCurrentState != SERVICE_STOPPED
+        {
+            ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if QueryServiceStatus(service, &mut status) != 0
+                    && status.dwCurrentState == SERVICE_STOPPED
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        DeleteService(service);
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+    }
     Ok(())
 }
 
 pub fn uninstall() -> Result<()> {
     if !is_admin() {
         return Err(anyhow!("卸载 Windows 服务需要管理员权限"));
+    }
+    // 卸载后恢复安装前的目录权限：安装时把用户目录收紧成“普通用户只读”，
+    // 卸载不移交权限会让用户自己无法再写入配置/日志。
+    let data_dir = service_data_dir();
+    let mut restore_targets: Vec<PathBuf> = vec![data_dir.clone()];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir != data_dir.as_path() {
+                restore_targets.push(dir.to_path_buf());
+            }
+        }
     }
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
@@ -425,6 +659,14 @@ pub fn uninstall() -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
+            // 服务仍在运行/停止中时不能删除，否则会报告卸载成功而实际残留。
+            if status.dwCurrentState != SERVICE_STOPPED {
+                CloseServiceHandle(service);
+                CloseServiceHandle(scm);
+                return Err(anyhow!(
+                    "服务停止超时，已取消卸载（请稍后重试或手动停止服务 LanSync）"
+                ));
+            }
         }
         if DeleteService(service) == 0 {
             let code = GetLastError();
@@ -437,7 +679,137 @@ pub fn uninstall() -> Result<()> {
     }
     let _ = crate::shortcut::remove();
     remove_user_autostart();
+    restore_install_acls(&restore_targets);
     Ok(())
+}
+
+/// 记录目录当前 DACL 到 `service-acl-backup.json`（只在本程序自己管理的
+/// 数据目录里写；程序目录通常不是我们的数据目录，失败只告警）。
+fn backup_directory_acl(dir: &Path) {
+    let Ok(dacl_text) = read_directory_dacl(dir) else {
+        logging::warn(
+            "lansync.service",
+            &format!("读取目录权限快照失败：{}", dir.display()),
+        );
+        return;
+    };
+    let backup = dir.join("service-acl-backup.json");
+    let text = serde_json::json!({
+        "version": 1,
+        "dacl": dacl_text,
+        "created_at": crate::util::now_secs(),
+    })
+    .to_string();
+    if let Err(err) = std::fs::write(&backup, text) {
+        logging::warn(
+            "lansync.service",
+            &format!("写入权限备份失败（{}）：{err}", backup.display()),
+        );
+    }
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// 读取目录 DACL 的 SDDL 文本（仅 DACL，不含 owner）。
+fn read_directory_dacl(path: &Path) -> Result<String> {
+    let path_w = wide_path(path);
+    unsafe {
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let err = GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        );
+        if err != 0 || descriptor.is_null() {
+            return Err(anyhow!("读取目录 DACL 失败（错误码 {err}）"));
+        }
+        let mut text_ptr: windows_sys::core::PWSTR = std::ptr::null_mut();
+        let mut text_len = 0u32;
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text_ptr,
+            &mut text_len,
+        );
+        let mut units = 0usize;
+        let text = if ok != 0 && !text_ptr.is_null() {
+            while *text_ptr.add(units) != 0 {
+                units += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(text_ptr, units))
+        } else {
+            String::new()
+        };
+        if !text_ptr.is_null() {
+            LocalFree(text_ptr as *mut c_void);
+        }
+        LocalFree(descriptor);
+        if text.is_empty() {
+            return Err(anyhow!("目录 DACL 为空"));
+        }
+        Ok(text)
+    }
+}
+
+/// 恢复安装前记录的目录权限（DACL SDDL 文本；owner 不落盘）。
+/// 卸载或安装失败回滚时读回并应用。文件缺失表示该目录未改过 ACL。
+fn restore_install_acls(targets: &[PathBuf]) {
+    for dir in targets {
+        let backup = dir.join("service-acl-backup.json");
+        let Ok(text) = std::fs::read_to_string(&backup) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(sddl_text) = value.get("dacl").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let path_w = wide_path(dir);
+        let sddl = wide(sddl_text);
+        unsafe {
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                continue;
+            }
+            let mut present = 0i32;
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut defaulted = 0i32;
+            if GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) != 0
+                && present != 0
+                && !dacl.is_null()
+            {
+                SetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dacl,
+                    std::ptr::null_mut(),
+                );
+            }
+            LocalFree(descriptor);
+        }
+        let _ = std::fs::remove_file(&backup);
+    }
 }
 
 // ------------------------------------------------------------------ 登录自启
@@ -786,6 +1158,27 @@ mod tests {
     fn quoted_arg_wraps_path_with_quotes() {
         let p = Path::new("D:/apps/lan-sync.exe");
         assert_eq!(quoted_arg(p), "\"D:/apps/lan-sync.exe\"");
+    }
+
+    #[test]
+    fn service_bin_path_data_dir_is_parsed() {
+        // 安装时写入的 binPath 形如： "D:\apps\lan-sync.exe" service --data-dir "D:\LanSyncData"
+        let command = r#""D:\apps with space\lan-sync.exe" service --data-dir "D:\LanSync Data""#;
+        assert_eq!(
+            parse_data_dir_arg(command).as_deref(),
+            Some(Path::new(r"D:\LanSync Data"))
+        );
+        let bare = r#"D:\apps\lan-sync.exe service --data-dir D:\LanSyncData"#;
+        assert_eq!(
+            parse_data_dir_arg(bare).as_deref(),
+            Some(Path::new(r"D:\LanSyncData"))
+        );
+        // 不带 --data-dir 或只是前缀相同的参数不能误识别。
+        assert_eq!(parse_data_dir_arg(r#""D:\apps\lan-sync.exe" service"#), None);
+        assert_eq!(
+            parse_data_dir_arg(r#"D:\apps\lan-sync.exe run --data-dirx D:\x"#),
+            None
+        );
     }
 
     #[test]

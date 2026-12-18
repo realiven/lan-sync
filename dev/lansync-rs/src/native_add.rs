@@ -22,7 +22,7 @@ mod imp {
         LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
         SetWindowTextW, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, MB_ICONINFORMATION,
         MB_ICONWARNING, MB_OK, SW_SHOW, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_PAINT, WNDCLASSW,
-        WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
     };
 
     const CLASS_NAME: &str = "LanSyncAddFolder";
@@ -114,8 +114,16 @@ mod imp {
         if ok != 0 {
             let text = String::from_utf16_lossy(&path);
             let text = text.trim_end_matches('\0');
+            let old_path = text_of(ctx.path);
+            let old_auto = std::path::Path::new(old_path.trim())
+                .file_name()
+                .map(|base| base.to_string_lossy().into_owned());
+            let current_name = text_of(ctx.name);
+            let current = current_name.trim();
+            let should_fill_name = current.is_empty()
+                || old_auto.as_deref().map(|auto| auto == current).unwrap_or(false);
             set_text(ctx.path, text);
-            if text_of(ctx.name).trim().is_empty() {
+            if should_fill_name {
                 if let Some(base) = std::path::Path::new(text).file_name() {
                     set_text(ctx.name, &base.to_string_lossy());
                 }
@@ -124,8 +132,9 @@ mod imp {
     }
 
     fn save(ctx: &AddFolder) {
-        let path = text_of(ctx.path);
-        let path = path.trim().to_string();
+        let raw_path = text_of(ctx.path);
+        // 资源管理器「复制文件地址」会带一对双引号，直接粘贴时先去掉。
+        let path = raw_path.trim().trim_matches('"').trim().to_string();
         if path.is_empty() {
             message(ctx.hwnd, "添加文件夹", "请选择或填写文件夹路径。", true);
             unsafe { theme::focus_control(ctx.path) };
@@ -223,7 +232,7 @@ mod imp {
                 0,
                 class.as_ptr(),
                 title.as_ptr(),
-                WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX,
+                WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX & !WS_MINIMIZEBOX,
                 0,
                 0,
                 theme::px(620),

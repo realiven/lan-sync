@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS peers (
     name      TEXT NOT NULL DEFAULT '',
     address   TEXT NOT NULL DEFAULT '',
     last_seen REAL NOT NULL DEFAULT 0,
-    trusted   INTEGER NOT NULL DEFAULT 1
+    trusted   INTEGER NOT NULL DEFAULT 1,
+    sync_port INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS conflicts (
@@ -104,6 +105,17 @@ CREATE TABLE IF NOT EXISTS revived (
     revived_at_ns INTEGER NOT NULL,
     PRIMARY KEY (folder_id, relpath)
 );
+
+-- 推送抑制：对端在 push_open 阶段按自己的忽略/超限规则拒绝接收的路径。
+-- 两端规则不对称时重试也不会成功；本地内容 hash 未变且未过重试间隔前不再推送。
+CREATE TABLE IF NOT EXISTS push_skips (
+    folder_id  TEXT NOT NULL,
+    relpath    TEXT NOT NULL,
+    hash       TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    skipped_at REAL NOT NULL,
+    PRIMARY KEY (folder_id, relpath)
+);
 "#;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -128,6 +140,8 @@ pub struct Peer {
     pub address: String,
     pub last_seen: f64,
     pub trusted: i64,
+    /// 对端上次握手/发现时通告的同步端口；0 表示旧版台账没有记录。
+    pub sync_port: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -158,7 +172,26 @@ pub const BUCKET_COUNT: usize = 16;
 /// 两端对同一路径必然算出同一个桶号，用于 v5 分桶摘要。
 pub fn bucket_of(relpath: &str) -> String {
     let hash = crate::hashing::hash_bytes(relpath.as_bytes());
-    format!("{:x}", hash.as_bytes()[0] & 0x0f)
+    // hash_bytes 返回十六进制字符串，必须先把前两个字符解析成字节再取低 4 位。
+    let first = u8::from_str_radix(hash.get(..2).unwrap_or("00"), 16).unwrap_or(0);
+    format!("{:x}", first & 0x0f)
+}
+
+/// 提交事务；COMMIT 本身失败时也回滚，避免把连接留在未结束事务里。
+fn commit_or_rollback(db: &Db, result: Result<()>) -> Result<()> {
+    match result {
+        Ok(()) => match db.exec("COMMIT") {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = db.exec("ROLLBACK");
+                Err(err)
+            }
+        },
+        Err(err) => {
+            let _ = db.exec("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 pub struct Store {
@@ -177,8 +210,26 @@ impl Store {
             db: Mutex::new(db),
             path: path.to_path_buf(),
         };
+        store.migrate_peer_sync_port()?;
         store.migrate_base_per_peer()?;
         Ok(store)
+    }
+
+    /// 旧版 peers 表没有 sync_port 列：补列后重启才能记住非默认端口的对端。
+    fn migrate_peer_sync_port(&self) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let columns = {
+            let mut stmt = db.prepare("PRAGMA table_info(peers)")?;
+            let mut names = Vec::new();
+            while stmt.step()? {
+                names.push(stmt.column_string(1));
+            }
+            names
+        };
+        if !columns.iter().any(|name| name == "sync_port") {
+            db.exec("ALTER TABLE peers ADD COLUMN sync_port INTEGER NOT NULL DEFAULT 0")?;
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -235,16 +286,7 @@ impl Store {
             db.exec("DROP TABLE base_legacy")?;
             Ok(())
         })();
-        match migration {
-            Ok(()) => {
-                db.exec("COMMIT")?;
-                Ok(())
-            }
-            Err(err) => {
-                let _ = db.exec("ROLLBACK");
-                Err(err)
-            }
-        }
+        commit_or_rollback(&db, migration)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Db> {
@@ -333,16 +375,7 @@ impl Store {
             }
             Ok(())
         })();
-        match result {
-            Ok(()) => {
-                db.exec("COMMIT")?;
-                Ok(())
-            }
-            Err(err) => {
-                let _ = db.exec("ROLLBACK");
-                Err(err)
-            }
-        }
+        commit_or_rollback(&db, result)
     }
 
     pub fn get_file(&self, folder_id: &str, relpath: &str) -> Result<Option<FileRecord>> {
@@ -408,6 +441,7 @@ impl Store {
             "dirs",
             "dir_tombstones",
             "revived",
+            "push_skips",
         ] {
             let mut stmt = db.prepare(&format!("DELETE FROM {table} WHERE folder_id=?"))?;
             stmt.bind_all(&[Value::Text(folder_id.to_string())])?;
@@ -456,16 +490,7 @@ impl Store {
             }
             Ok(())
         })();
-        match result {
-            Ok(()) => {
-                db.exec("COMMIT")?;
-                Ok(())
-            }
-            Err(err) => {
-                let _ = db.exec("ROLLBACK");
-                Err(err)
-            }
-        }
+        commit_or_rollback(&db, result)
     }
 
     pub fn delete_dir(&self, folder_id: &str, relpath: &str) -> Result<()> {
@@ -567,16 +592,7 @@ impl Store {
             stmt.step()?;
             Ok(())
         })();
-        match result {
-            Ok(()) => {
-                db.exec("COMMIT")?;
-                Ok(())
-            }
-            Err(err) => {
-                let _ = db.exec("ROLLBACK");
-                Err(err)
-            }
-        }
+        commit_or_rollback(&db, result)
     }
 
     pub fn remove_tombstone(&self, folder_id: &str, relpath: &str) -> Result<()> {
@@ -618,16 +634,18 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
             }
         }
         {
+            // 摘要不含墓碑时间戳：同一文件的删除在两端各自落墓碑的时刻必然不同，
+            // 把 deleted_at_ns 算进摘要会让双方摘要永远不一致，删除一次之后
+            // 摘要快速路径就永久失效（每次握手都要全量核对清单）。
             let mut stmt = db.prepare(
-                "SELECT relpath, deleted_at_ns, last_hash FROM tombstones
+                "SELECT relpath, last_hash FROM tombstones
                  WHERE folder_id=? ORDER BY relpath",
             )?;
             stmt.bind_all(&[Value::Text(folder_id.to_string())])?;
             Update::update(&mut hasher, b"T");
             while stmt.step()? {
                 Update::update(&mut hasher, stmt.column_string(0).as_bytes());
-                feed_i64(&mut hasher, stmt.column_i64(1));
-                Update::update(&mut hasher, stmt.column_string(2).as_bytes());
+                Update::update(&mut hasher, stmt.column_string(1).as_bytes());
                 Update::update(&mut hasher, b"\0");
             }
         }
@@ -696,8 +714,9 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
         }
         marker!(b"T");
         {
+            // 同 folder_digest：墓碑时间戳两端不一致，不能进入分桶摘要。
             let mut stmt = db.prepare(
-                "SELECT relpath, deleted_at_ns, last_hash FROM tombstones
+                "SELECT relpath, last_hash FROM tombstones
                  WHERE folder_id=? ORDER BY relpath",
             )?;
             stmt.bind_all(&[Value::Text(folder_id.to_string())])?;
@@ -705,8 +724,7 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
                 let rel = stmt.column_string(0);
                 let hasher = hashers.get_mut(&bucket_of(&rel)).unwrap();
                 Update::update(hasher, rel.as_bytes());
-                feed_i64(hasher, stmt.column_i64(1));
-                Update::update(hasher, stmt.column_string(2).as_bytes());
+                Update::update(hasher, stmt.column_string(1).as_bytes());
                 Update::update(hasher, b"\0");
             }
         }
@@ -857,16 +875,7 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
             }
             Ok(())
         })();
-        match result {
-            Ok(()) => {
-                db.exec("COMMIT")?;
-                Ok(())
-            }
-            Err(err) => {
-                let _ = db.exec("ROLLBACK");
-                Err(err)
-            }
-        }
+        commit_or_rollback(&db, result)
     }
 
     pub fn purge_tombstones(&self, days: i64) -> Result<i64> {
@@ -963,41 +972,104 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
         Ok(db.changes())
     }
 
+    // ------------------------------------------------------------------ 推送抑制
+    /// 记录“对端拒绝接收该路径（忽略/超限规则不对称）”。本地 hash 未变且未到
+    /// 重试间隔前不再重复推送，避免 5 秒一轮的推送/拒绝死循环与 WARNING 刷屏。
+    pub fn add_push_skip(
+        &self,
+        folder_id: &str,
+        relpath: &str,
+        hash: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let db = self.lock();
+        let mut stmt = db.prepare(
+            "INSERT INTO push_skips(folder_id, relpath, hash, reason, skipped_at) VALUES(?,?,?,?,?)
+             ON CONFLICT(folder_id, relpath) DO UPDATE SET
+               hash=excluded.hash, reason=excluded.reason, skipped_at=excluded.skipped_at",
+        )?;
+        stmt.bind_all(&[
+            Value::Text(folder_id.to_string()),
+            Value::Text(relpath.to_string()),
+            Value::Text(hash.to_string()),
+            Value::Text(reason.to_string()),
+            Value::Real(crate::util::now_secs()),
+        ])?;
+        stmt.step()?;
+        Ok(())
+    }
+
+    /// 读该文件夹被对端拒绝过的路径（relpath → (当时本地 hash, 记录时间秒)）。
+    pub fn push_skips(&self, folder_id: &str) -> Result<HashMap<String, (String, f64)>> {
+        let db = self.lock();
+        let mut stmt =
+            db.prepare("SELECT relpath, hash, skipped_at FROM push_skips WHERE folder_id=?")?;
+        stmt.bind_all(&[Value::Text(folder_id.to_string())])?;
+        let mut out = HashMap::new();
+        while stmt.step()? {
+            out.insert(
+                stmt.column_string(0),
+                (stmt.column_string(1), stmt.column_f64(2)),
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn clear_push_skip(&self, folder_id: &str, relpath: &str) -> Result<()> {
+        let db = self.lock();
+        let mut stmt = db.prepare("DELETE FROM push_skips WHERE folder_id=? AND relpath=?")?;
+        stmt.bind_all(&[
+            Value::Text(folder_id.to_string()),
+            Value::Text(relpath.to_string()),
+        ])?;
+        stmt.step()?;
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ 对端
     pub fn upsert_peer(
         &self,
         device_id: &str,
         name: &str,
         address: &str,
+        sync_port: i64,
         trusted: Option<bool>,
     ) -> Result<()> {
         let db = self.lock();
         let now = crate::util::now_secs();
+        let port = if (1..=65535).contains(&sync_port) {
+            sync_port
+        } else {
+            0
+        };
         match trusted {
             None => {
                 let mut stmt = db.prepare(
-                    "INSERT INTO peers(device_id, name, address, last_seen, trusted)
-                     VALUES(?,?,?,?,1)
+                    "INSERT INTO peers(device_id, name, address, last_seen, trusted, sync_port)
+                     VALUES(?,?,?,?,1,?)
                      ON CONFLICT(device_id) DO UPDATE SET
                        name=COALESCE(NULLIF(excluded.name,''), peers.name),
-                       address=excluded.address, last_seen=excluded.last_seen",
+                       address=excluded.address, last_seen=excluded.last_seen,
+                       sync_port=CASE WHEN excluded.sync_port > 0 THEN excluded.sync_port ELSE peers.sync_port END",
                 )?;
                 stmt.bind_all(&[
                     Value::Text(device_id.to_string()),
                     Value::Text(name.to_string()),
                     Value::Text(address.to_string()),
                     Value::Real(now),
+                    Value::Integer(port),
                 ])?;
                 stmt.step()?;
             }
             Some(flag) => {
                 let mut stmt = db.prepare(
-                    "INSERT INTO peers(device_id, name, address, last_seen, trusted)
-                     VALUES(?,?,?,?,?)
+                    "INSERT INTO peers(device_id, name, address, last_seen, trusted, sync_port)
+                     VALUES(?,?,?,?,?,?)
                      ON CONFLICT(device_id) DO UPDATE SET
                        name=COALESCE(NULLIF(excluded.name,''), peers.name),
                        address=excluded.address, last_seen=excluded.last_seen,
-                       trusted=excluded.trusted",
+                       trusted=excluded.trusted,
+                       sync_port=CASE WHEN excluded.sync_port > 0 THEN excluded.sync_port ELSE peers.sync_port END",
                 )?;
                 stmt.bind_all(&[
                     Value::Text(device_id.to_string()),
@@ -1005,6 +1077,7 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
                     Value::Text(address.to_string()),
                     Value::Real(now),
                     Value::Integer(if flag { 1 } else { 0 }),
+                    Value::Integer(port),
                 ])?;
                 stmt.step()?;
             }
@@ -1015,7 +1088,7 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
     pub fn get_peer(&self, device_id: &str) -> Result<Option<Peer>> {
         let db = self.lock();
         let mut stmt = db.prepare(
-            "SELECT device_id, name, address, last_seen, trusted FROM peers WHERE device_id=?",
+            "SELECT device_id, name, address, last_seen, trusted, sync_port FROM peers WHERE device_id=?",
         )?;
         stmt.bind_all(&[Value::Text(device_id.to_string())])?;
         if stmt.step()? {
@@ -1025,6 +1098,7 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
                 address: stmt.column_string(2),
                 last_seen: stmt.column_f64(3),
                 trusted: stmt.column_i64(4),
+                sync_port: stmt.column_i64(5),
             }))
         } else {
             Ok(None)
@@ -1034,7 +1108,7 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
     pub fn list_peers(&self) -> Result<Vec<Peer>> {
         let db = self.lock();
         let mut stmt = db.prepare(
-            "SELECT device_id, name, address, last_seen, trusted FROM peers ORDER BY name",
+            "SELECT device_id, name, address, last_seen, trusted, sync_port FROM peers ORDER BY name",
         )?;
         let mut out = Vec::new();
         while stmt.step()? {
@@ -1044,6 +1118,7 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
                 address: stmt.column_string(2),
                 last_seen: stmt.column_f64(3),
                 trusted: stmt.column_i64(4),
+                sync_port: stmt.column_i64(5),
             });
         }
         Ok(out)
@@ -1291,6 +1366,30 @@ fn _assert_stmt_send(_: &Stmt<'_>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_of_uses_low_nibble_of_first_hash_byte() {
+        // 旧实现取的是十六进制字符的低 4 位（只会得到 0-9/a-f 中的一部分），
+        // 现在必须先解析首字节再取低 4 位，保证 16 个桶都能出现。
+        let mut seen = std::collections::BTreeSet::new();
+        for index in 0..256 {
+            let bucket = bucket_of(&format!("dir/file-{index}.bin"));
+            assert_eq!(bucket.len(), 1);
+            assert!(bucket.chars().all(|c| c.is_ascii_hexdigit()));
+            let value = u8::from_str_radix(&bucket, 16).unwrap();
+            assert!(value < 16);
+            // 交叉验证：桶号就是 BLAKE2b 首字节低 4 位。
+            let hash = crate::hashing::hash_bytes(format!("dir/file-{index}.bin").as_bytes());
+            let first = u8::from_str_radix(&hash[..2], 16).unwrap();
+            assert_eq!(value, first & 0x0f);
+            seen.insert(bucket);
+        }
+        assert!(
+            seen.len() >= 12,
+            "256 个路径应覆盖大多数桶，实际只有 {} 个",
+            seen.len()
+        );
+    }
 
     fn temp_store(name: &str) -> (PathBuf, Store) {
         let dir = crate::testutil::test_dir(name);

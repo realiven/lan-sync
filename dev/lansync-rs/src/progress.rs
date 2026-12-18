@@ -236,6 +236,25 @@ impl ItemManager {
         self.finish(key, status, error);
     }
 
+    /// 仅在条目仍处于活动状态时标记失败；已有终态的条目不受影响。
+    /// 供 RAII 守卫在函数提前返回/`?` 报错时兜底，避免进度条目永远卡在“同步中”。
+    pub fn fail_if_active(&self, key: &str, error: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(item) = inner.items.get_mut(key) else {
+            return false;
+        };
+        if !ACTIVE_STATES.contains(&item.status.as_str()) {
+            return false;
+        }
+        item.status = "failed".to_string();
+        item.error = error.to_string();
+        item.finished_at = now_secs();
+        item.updated_at = item.finished_at;
+        item.speed = 0.0;
+        inner.dirty.insert(key.to_string());
+        true
+    }
+
     pub fn snapshot(&self) -> Vec<Value> {
         self.inner
             .lock()

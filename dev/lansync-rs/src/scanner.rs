@@ -242,9 +242,10 @@ pub fn scan_folder(
             format!("{rel}\0{}:{}:{}\n", entry.size, entry.mtime_ns, entry.hash).as_bytes(),
         );
     }
-    // 目录变化也要影响 digest，让编排器知道该刷新目录台账。
-    for (rel, mtime) in &state.dirs {
-        blake2::digest::Update::update(&mut hasher, format!("D:{rel}\0{mtime}\n").as_bytes());
+    // 目录变化也要影响 digest（仅目录存在性与名称；目录 mtime 不同步给对端，
+    // 临时文件增删改了子目录 mtime 不应触发整份清单重写与拨号器唤醒）。
+    for rel in state.dirs.keys() {
+        blake2::digest::Update::update(&mut hasher, format!("D:{rel}\n").as_bytes());
     }
     let digest = hex::encode(hasher.finalize());
     let total_bytes = manifest.values().map(|e| e.size).sum();
@@ -285,8 +286,14 @@ fn walk(
     };
     let entries = match std::fs::read_dir(&dir_path) {
         Ok(entries) => entries,
-        Err(_) => {
+        Err(err) => {
             // 读不到的目录整棵子树都不能当作“已删除”。
+            // 根目录读不到必须记入 errors，界面和日志才能显示错误而不是空清单。
+            if rel_dir.is_empty() {
+                state
+                    .errors
+                    .push((String::new(), format!("无法读取共享文件夹根目录: {err}")));
+            }
             state.unreadable.insert(rel_dir.to_string());
             return Ok(());
         }

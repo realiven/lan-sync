@@ -1,5 +1,38 @@
 # LanSync · 项目说明
 
+## 项目记忆（DSH · 迁移自 Claude Code）
+
+> 2026-12-18 把 Claude Code 的 LanSync 项目记忆迁入本项目：**完整细节在 `.dsh/memory/`（25 份，逐字原样复制）**，索引 `.dsh/memory/MEMORY.md`，需要细节时用 read 工具查看对应文件（正文里的 `[[名称]]` 即同目录 `<名称>.md`）。`.dsh/` 被 `.gitignore` 的 `.*/` 忽略，不入库；原始 Claude 记忆保持不动。原记忆写作时间早于本会话，个别版本表述（1.0.4/1.0.5）与当前仓库 1.0.2 不一致，以当前代码和本文件为准。
+> **接手进行中任务先读交接文档**：`.runtime/runs/20261218-0833-ui-theme-audit/HANDOFF.md`（UI/主题/100 问题审计，34 个源码文件未提交）。
+
+### 项目记忆索引
+
+- `lansync-project-state.md` — 当前状态（2026-12-18 09:07）：已发布 v1.0.2（提交 16f16a2）；工作区进行中（34 个源码文件未提交、HANDOFF 列明已修/待修）；在用版只读诊断（PID 22308 僵尸、1.0.0/1.0.1 首次升级需手动覆盖一次）；哈希/基线/待办
+- `lansync-open-issues.md` — 1.0.2 已修项清单、仍开放限制与受红线/环境限制的未覆盖测试
+- `lansync-protocol-architecture.md` — 模块地图、协议 v2–v5、signed-v2 签名握手、身份绑定、同步/删除/恢复语义、安全加固与关键模块
+- `lansync-ui-native.md` — 原生 Win32 界面：窗口/弹窗尺寸布局、主题、控件 helper、键盘/拖拽/测试钩子、更新器参数
+- `lansync-ui-standards.md` — UI 规范：所有窗口居中、字号层级 20/14/13/12/24、输入框垂直居中/占位提示/焦点环、owner-draw 列表、弹窗键盘与校验
+- `lansync-build-test-release.md` — 构建/发版流程、工具链与端口、测试命令与基线、P0–P2、审计门禁与历史报告
+- `lansync-history.md` — 1.0.0 重构、git/仓库归零与 Release、三节点与共享授权里程碑、设计取舍
+- `user-profile.md` — 用户画像：自述门外汉，要求彻底修复、大白话交付、发版后当前对话改名 `lan-sync v<版本>`
+- `user-wants-complete-verified-fixes.md` — 要求彻底排查根因、修完测完再交付；未覆盖项能安全补测就补测
+- `expect-test-evidence-after-changes.md` — 改动后重跑最小回归并主动列出测试数字、SHA256、门禁；不能用旧结果充数
+- `scenario-testing-must-cover-real-ops.md` — 测试覆盖真实操作链（含恢复/反悔/再次删除、发起方与响应方），UI 用真实 OS 消息端到端
+- `avoid-desktop-popups-during-tests.md` — 测试别弹用户桌面：隐藏桌面 `CreateDesktopW`+`PrintWindow`+`PostMessage`、剪贴板/快捷键/拖拽钩子、可见预览副本做法
+- `minimize-resource-usage.md` — 最小资源占用原则：事件驱动/按需唤醒/流式/有界缓存，优化前后给实测数字
+- `progress-ui-realtime.md` — 长任务 150–200ms 刷新，显示步骤/通道/速度/失败原因，不能停在固定百分比
+- `follow-proven-reference-implementation.md` — 照抄可靠参考实现（ITM）的参数/重试/镜像/流程，禁止自创阈值
+- `auto-continue-after-interrupt.md` — 中断后自行从最后步骤继续，不停在「要不要继续」的询问上；红线确认除外
+- `read-only-investigation.md` — 非本项目/系统问题排查默认只读，先取证再报告，不改文件/证书/注册表
+- `runtime-files-only-in-program-dir.md` — 运行数据只放 `<exe 所在目录>\data\`，不写 AppData/下载/临时目录；桌面快捷方式每个数据目录首次自检一次
+- `prefer-in-app-auto-update.md` — 升级说明先写界面「检测更新」，便携包覆盖只作兜底
+- `lansync-icon-design-preference.md` — 图标偏好：蓝底 `#2f6fe4` 圆角方块 + 居中白色文件夹，留白足、小尺寸可辨、多尺寸 ICO+SVG
+- `github-access-needs-proxy.md` — github.com 网页/OAuth/gh 需走 `127.0.0.1:7877`；api.github.com 可直连；git push/gh 统一带代理
+- `itm-updater-reference.md` — ITM 更新器参考：系统 curl 固定参数、每源重试 2 次、3 个镜像、只信官方 SHA256
+- `itm-architecture-assessment.md` — ITM 架构判断：保留 WebView2 + 优化内核，不推荐 Win32 重写；提醒其 sync2 存在同类墓碑风险
+- `windows-efs-key-tray-icon.md` — 通知区「文件夹+绿钥匙」是 Windows EFS（ITM EFS 单测触发），不是 LanSync
+- `testing-and-dir-conventions.md` — 目录与测试约定：`dev/lansync-rs/` 唯一源码区、`.runtime/` 放测试产物、测试端口与隔离参数、在用版只读
+
 ## 项目身份
 
 - slug: `lan-sync`
@@ -28,11 +61,11 @@
 - `dist/`：构建产物（已 `.gitignore`，不入库）
 - **项目根不设 `test/`，也不设 `TEST-PROMPT.md`**：Rust 单测源码在 `dev/lansync-rs/src/**/tests`，入库维护；测试规则即本文件
 
-项目分类与目录规则以 `D:\Backup\Documents\agent-workspace\workspace-standards\STANDARD.md`（v4.1，A 类软件项目）为唯一来源；本文件只写项目事实与专属规则，通用部分一律引用标准。
+项目分类与目录/测试硬规则见全局记忆（原 `workspace-standards/STANDARD.md` 已废弃并入记忆）；本文件只写项目事实与专属规则。
 
 ## 测试要点（本文件即测试规则，无需另发提示词）
 
-> 通用规则（角色、红线、隔离语义、L0–L2/LR、S0–S3、记录格式、完成定义、门禁）以 `workspace-standards/STANDARD.md` 为准，本节只补项目专属内容。
+> 通用规则（角色、红线、隔离语义、记录格式）见全局记忆（原 `workspace-standards/STANDARD.md` 已并入）；本节只补项目专属内容。
 
 | 项 | 值 |
 |---|---|
@@ -40,14 +73,14 @@
 | 启动方式 | 复制 `dist/lan-sync.exe` → `.runtime/cache/<副本>/lan-sync-test.exe`，带 `--data-dir <测试目录> --no-tray --no-discovery`（只测同步/接口时再加 `--no-browser`；它会关闭原生窗口），测试端口 `18787/18788/18789`（备用 `18797/18798/18799`），绝不直接启动 `dist/` 原件 |
 | 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
 | 重点用例 | P0-01…P0-27（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
-| 项目基线 | 版本 `1.0.2`（2026-12-18，更新链路修复 + 遗留问题修复）：单测 185 通过 / 2 ignored（lib 183 通过 / 2 ignored + bin 2）、真实进程更新脚本端到端 2/2（正常更新 + 旧进程未退出取消且不改文件）、更新结果提示端到端 22/22（无界面 3 场景 + 隐藏桌面失败提示框）、selftest 61/61、隐藏桌面界面回归 12/12、极小工作区弹窗滚动 81/81（debug + release）、弹窗打开时退出复现 settings/update 均 12 秒内退出码 0、托盘真实图标 7/7、TaskbarCreated 恢复 4/4、发布件冒烟 19/19（第二实例 0.03 秒退出）、clippy 0 error、门禁 17/17、发布件 `lan-sync.exe` 3,278,848 字节 SHA256 `13a6623984ba8ff6b72f80cc7602aad8f0a9fa7293890c9ec544e5598c3f96f2`；报告 `.runtime/runs/20261217-2300-update-fix/`；历史报告：`.runtime/runs/20261216-1326-non-ui-audit/`、`20261216-2025-hardening/`、`20261216-2115-leftovers/`、`20261216-2145-quality/`、`20261216-2323-unsafe-cleanup/`、`20261217-0210-ui-compact/`、`20261217-1430-dialog-scroll/` |
+| 项目基线 | 版本 `1.0.3`（2026-12-18，UI/主题 + 遗留问题收尾；未提交未发布）：单测 195 通过 / 2 ignored（lib 195 通过 / 2 ignored + bin 2）、clippy 0 error；上一发布基线 v1.0.2：单测 185 通过 / 2 ignored（lib 183 通过 / 2 ignored + bin 2）、真实进程更新脚本端到端 2/2（正常更新 + 旧进程未退出取消且不改文件）、更新结果提示端到端 22/22（无界面 3 场景 + 隐藏桌面失败提示框）、selftest 61/61、隐藏桌面界面回归 12/12、极小工作区弹窗滚动 81/81（debug + release）、弹窗打开时退出复现 settings/update 均 12 秒内退出码 0、托盘真实图标 7/7、TaskbarCreated 恢复 4/4、发布件冒烟 19/19（第二实例 0.03 秒退出）、clippy 0 error、门禁 17/17、发布件 `lan-sync.exe` 3,278,848 字节 SHA256 `13a6623984ba8ff6b72f80cc7602aad8f0a9fa7293890c9ec544e5598c3f96f2`；报告 `.runtime/runs/20261217-2300-update-fix/`；历史报告：`.runtime/runs/20261216-1326-non-ui-audit/`、`20261216-2025-hardening/`、`20261216-2115-leftovers/`、`20261216-2145-quality/`、`20261216-2323-unsafe-cleanup/`、`20261217-0210-ui-compact/`、`20261217-1430-dialog-scroll/` |
 
 ### 项目事实
 
 | 项 | 值 |
 |---|---|
 | 源码 | `dev/lansync-rs/src/`（Rust 2021，crate `lansync`） |
-| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 185 项通过 + 2 ignored：lib 183 通过 / 2 ignored + bin 2） |
+| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 195 项通过 + 2 ignored：lib 195 通过 / 2 ignored + bin 2） |
 | 构建 | `dev/lansync-rs/scripts/build.ps1` → `dist/lan-sync.exe`、`dist/SHA256SUMS.txt`（一行）、`dist/lan-sync-portable-<版本>.zip`；**binutils 依赖 mingw 运行库**：`as.exe`/`dlltool.exe` 需要 `libintl-8.dll`、`libzstd.dll`、`libiconv-2.dll`，缺了在链接阶段报 `0xC0000135`，可从 `C:\Program Files\Git\ucrt64\bin` 复制进 `~/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/` |
 | 工具链 | 仅 `x86_64-pc-windows-gnu`；无 MSVC、无 NSIS；SQLite 动态加载 `winsqlite3.dll`，不需要 C 编译器 |
 | 端口 | 产品 `127.0.0.1:8787`、同步 `8788`、发现 `8789`；测试用 `18787/18788/18789` |
@@ -99,7 +132,7 @@ exe 冒烟：拷贝 `dist/lan-sync.exe` → `.runtime/cache/exe-smoke/`，记录
 |---|---|---|
 | P0-01 | 产物完整性 | `lan-sync.exe` + `SHA256SUMS.txt` 齐全且匹配；便携 zip 可解压 |
 | P0-02 | 版本一致 | `Cargo.toml` / `CHANGELOG.md` / `/api/state` 三处一致 |
-| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 185 通过 + 2 ignored：lib 183 通过 / 2 ignored + bin 2） |
+| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 195 通过 + 2 ignored：lib 195 通过 / 2 ignored + bin 2） |
 | P0-04 | 端到端自检 | `selftest` 全 PASS、退出码 0（当前 61 项，含三节点两文件夹并发、共享邀请/拒绝/撤销、空闲日志降噪、回收区恢复后再同步、手动放回（含发起方 A 场景）、同名修改大小不变、3MiB 块协商续传、回收区单条删除/清空） |
 | P0-05 | exe 冒烟 | 版本、401/200、静态/favicon 200、单实例、干净退出、副本哈希不变 |
 | P0-06 | 双节点演示 | `demo --duration 45`：A/B 双向同步；24MB 文件进度到 100% |
@@ -154,7 +187,7 @@ P2-01 托盘（需桌面会话）· P2-02 桌面图标只建一次 · P2-03 配�
 - 显示与会话安全限制：进程只声明 system-DPI-aware（无 Per-Monitor V2 / `WM_DPICHANGED`），混合 DPI 多显示器下拖到非主屏时窗口整体位图缩放；主窗口固定布局无滚动条/工具提示/UIA；会话密钥由配对码（长期 PSK）+ 握手 nonce 经 HKDF 派生，不使用临时 DH，无前向保密（配对码泄露可解密历史录制的流量）。
 - 进程线程总数包含 Windows 输入法/DWM/GDI 等系统线程（有窗口时明显更多）；程序自有常驻线程为 7（窗口）/6（headless）。
 - 无 CI；桌面交互需桌面会话；真多机需用户批准。
-- 每轮记录：`.runtime/runs/<YYYYMMDD-HHMM>-<scope>/`（`run.json`、`report.md`、`evidence/`、`logs/`），收尾跑 `audit.py` 门禁，报告含「门禁」节。
+- 每轮记录：`.runtime/runs/<YYYYMMDD-HHMM>-<scope>/`（`run.json`、`report.md`、`evidence/`、`logs/`）；`audit.py` 门禁脚本已随原 workspace-standards 移除，不再跑自动门禁，改为按清单手动核对并在报告写明（报告第一行写明被测版本）。
 - 回收区永久删除/清空不可通过回收区撤销（UI 有二次确认）；旧配置导入保留本机 `ui_token`/端口，只覆盖设备、配对码、共享文件夹、忽略规则等用户配置。
 
 ## 构建与发版

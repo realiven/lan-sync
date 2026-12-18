@@ -40,6 +40,9 @@ struct Inner {
     console: bool,
     sink: Option<Sink>,
     log_path: Option<PathBuf>,
+    /// 上次轮转失败的时间：失败后 60 秒内不再重试，避免每条日志都去
+    /// 重命名（目标文件被占用时会刷盘失败并连续删备份）。
+    rotate_backoff_until: std::time::Instant,
 }
 
 static LOGGER: OnceLock<Mutex<Inner>> = OnceLock::new();
@@ -52,6 +55,7 @@ fn logger() -> &'static Mutex<Inner> {
             console: true,
             sink: None,
             log_path: None,
+            rotate_backoff_until: std::time::Instant::now(),
         })
     })
 }
@@ -59,7 +63,10 @@ fn logger() -> &'static Mutex<Inner> {
 pub fn init(log_dir: &Path, console: bool) {
     let _ = fs::create_dir_all(log_dir);
     let path = log_dir.join("lansync.log");
-    let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+    let (file, open_err) = match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => (Some(file), None),
+        Err(err) => (None, Some(err)),
+    };
     let size = file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
     let mut inner = logger().lock().unwrap();
     inner.file = file;
@@ -67,8 +74,8 @@ pub fn init(log_dir: &Path, console: bool) {
     inner.console = console;
     inner.log_path = Some(path.clone());
     drop(inner);
-    if !path.exists() {
-        bootstrap(log_dir, "无法创建 lansync.log");
+    if let Some(err) = open_err {
+        bootstrap(log_dir, &format!("无法打开日志文件 {}: {err}", path.display()));
     }
     // 安装全局 panic hook：后台线程/会话线程 panic 也会落盘，便于事后定位。
     static PANIC_HOOK: Once = Once::new();
@@ -157,7 +164,7 @@ pub fn log(level: Level, target: &str, message: &str) {
     if let Some(file) = inner.file.as_mut() {
         if writeln!(file, "{line}").is_ok() {
             let _ = file.flush();
-            inner.size += line.len() as u64 + 2;
+            inner.size += line.len() as u64 + 1;
         }
     }
 }
@@ -166,9 +173,13 @@ fn rotate(inner: &mut Inner) {
     let Some(path) = inner.log_path.clone() else {
         return;
     };
+    if std::time::Instant::now() < inner.rotate_backoff_until {
+        return;
+    }
     inner.file = None;
-    inner.size = 0;
-    // 轮转命名：.1 最新，最多保留 3 个。
+    // 轮转命名：.1 最新，最多保留 3 个。任何一步失败都放弃本次轮转并继续
+    // 追加到原日志文件，同时按磁盘实际大小恢复计数，避免重复覆盖/无限膨胀。
+    let mut failed = false;
     for index in (1..=BACKUPS).rev() {
         let from = if index == 1 {
             path.clone()
@@ -176,14 +187,35 @@ fn rotate(inner: &mut Inner) {
             path.with_extension(format!("log.{}", index - 1))
         };
         let to = path.with_extension(format!("log.{index}"));
-        if index == BACKUPS {
-            let _ = fs::remove_file(&to);
+        // 只有确实存在“更老的一代”时才删除最旧备份：直接无条件删 `.log.3`
+        // 会在中途 rename 失败时把仍然有效的备份代际清空。
+        if index == BACKUPS && to.exists() {
+            let older = path.with_extension(format!("log.{}", index - 1));
+            if older.exists() && fs::remove_file(&to).is_err() {
+                failed = true;
+                break;
+            }
         }
-        if from.exists() {
-            let _ = fs::rename(&from, &to);
+        if from.exists() && fs::rename(&from, &to).is_err() {
+            failed = true;
+            break;
         }
     }
-    inner.file = OpenOptions::new().create(true).append(true).open(&path).ok();
+    if failed {
+        // 失败后 60 秒内不再尝试，避免每条日志重复触发同一失败轮转。
+        inner.rotate_backoff_until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    } else {
+        inner.rotate_backoff_until = std::time::Instant::now();
+    }
+    match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => {
+            inner.size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            inner.file = Some(file);
+        }
+        Err(_) => {
+            inner.size = 0;
+        }
+    }
 }
 
 pub fn debug(target: &str, message: &str) {
@@ -220,14 +252,66 @@ macro_rules! log_debug {
 mod tests {
     use super::*;
 
+    /// 日志是进程级全局单例：多个测试并行 init 会互相改写同一份文件，
+    /// 这里串行化所有日志相关测试。
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn writes_and_rotates() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let dir = crate::testutil::test_dir("logging");
         init(&dir, false);
         info("lansync", "hello 中文");
         let text = fs::read_to_string(dir.join("lansync.log")).unwrap();
         assert!(text.contains("hello 中文"));
         assert!(text.contains("INFO"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotates_when_size_exceeds_limit_and_keeps_generations() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = crate::testutil::test_dir("logging-rotate");
+        init(&dir, false);
+        // 每条 ~1KB，写满 5MB 上限需要约 5500 条；轮转后应有 .log.1。
+        let filler = "x".repeat(1000);
+        for _ in 0..5600 {
+            info("lansync", &filler);
+        }
+        assert!(dir.join("lansync.log").exists());
+        assert!(
+            dir.join("lansync.log.1").exists(),
+            "超过 5MB 必须发生轮转，生成 .log.1"
+        );
+        // 继续写满下一轮，验证备份代际链 .log.1/.log.2 递推。
+        for _ in 0..5600 {
+            info("lansync", &filler);
+        }
+        assert!(dir.join("lansync.log.2").exists(), "第二次轮转应生成 .log.2");
+        // 备份数量不超过上限 3 个。
+        let backups = ["lansync.log.1", "lansync.log.2", "lansync.log.3"]
+            .iter()
+            .filter(|name| dir.join(name).exists())
+            .count();
+        assert!(backups <= BACKUPS, "备份代际超过上限：{backups}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_keeps_oldest_backup_when_middle_generation_missing() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = crate::testutil::test_dir("logging-rotate-gap");
+        init(&dir, false);
+        // 只有 .log.3（最旧代）存在、.log.2 缺失：直接删除 .log.3 会无谓丢历史。
+        fs::write(dir.join("lansync.log.3"), b"oldest-generation").unwrap();
+        let mut inner = logger().lock().unwrap();
+        rotate(&mut inner);
+        drop(inner);
+        assert_eq!(
+            fs::read_to_string(dir.join("lansync.log.3")).unwrap(),
+            "oldest-generation",
+            "没有更老代际可递推时不能删除现存最旧备份"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

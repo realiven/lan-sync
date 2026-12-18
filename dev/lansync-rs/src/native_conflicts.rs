@@ -13,18 +13,24 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        WS_MAXIMIZEBOX, WS_THICKFRAME,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
         GetWindowLongPtrW, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW,
         SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
         CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, LB_ADDSTRING, LB_GETCURSEL,
-        LB_RESETCONTENT, MB_ICONINFORMATION, MB_OK, SW_SHOW, WM_COMMAND, WM_CREATE, WM_DESTROY,
-        WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        LB_RESETCONTENT, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, SW_SHOW, WM_COMMAND,
+        WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     const CLASS_NAME: &str = "LanSyncConflicts";
     const CLIENT_W: i32 = 800;
     const CLIENT_H: i32 = 520;
+    const ID_LIST: usize = 2300;
+    const ID_OPEN_COPY: usize = 2301;
+    const ID_OPEN_ORIGINAL: usize = 2302;
+    const ID_RESOLVE: usize = 2303;
+    const ID_CLOSE: usize = 2304;
+    const ID_REFRESH: usize = 2305;
     static REGISTERED: AtomicBool = AtomicBool::new(false);
 
     fn wide(text: &str) -> Vec<u16> {
@@ -38,6 +44,11 @@ mod imp {
         let title = wide(title);
         let body = wide(body);
         unsafe { MessageBoxW(parent, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+    }
+    fn warning(parent: HWND, title: &str, body: &str) {
+        let title = wide(title);
+        let body = wide(body);
+        unsafe { MessageBoxW(parent, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
     }
     fn move_to(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
         unsafe { theme::place(hwnd, x, y, w, h) };
@@ -75,7 +86,25 @@ mod imp {
     }
 
     fn reload(ctx: &mut Ctx) {
-        ctx.rows = ctx.host.store.list_conflicts(None, 100).unwrap_or_default();
+        let prev_id = selected(ctx).map(|row| row.id);
+        let loaded = ctx.host.store.list_conflicts(None, 100);
+        let total: i64 = match &loaded {
+            Ok(rows) => {
+                let state = ctx.host.snapshot();
+                let state_total: i64 = state
+                    .get("folders")
+                    .and_then(|v| v.as_array())
+                    .map(|folders| {
+                        folders
+                            .iter()
+                            .filter_map(|f| f.get("conflicts").and_then(|c| c.as_i64()))
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                state_total.max(rows.len() as i64)
+            }
+            Err(_) => 0,
+        };
         let state = ctx.host.snapshot();
         let mut folder_names: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
@@ -90,11 +119,21 @@ mod imp {
             }
         }
         unsafe { SendMessageW(ctx.list, LB_RESETCONTENT, 0, 0) };
+        let load_error = match loaded {
+            Ok(rows) => {
+                ctx.rows = rows;
+                None
+            }
+            Err(err) => {
+                ctx.rows.clear();
+                Some(format!("{err}"))
+            }
+        };
         for row in &ctx.rows {
             let folder = folder_names
                 .get(&row.folder_id)
                 .cloned()
-                .unwrap_or_else(|| row.folder_id.clone());
+                .unwrap_or_else(|| "已移除的文件夹".to_string());
             let text = format!(
                 "{}  ·  {}  →  {}",
                 folder, row.relpath, row.conflict_path
@@ -103,17 +142,27 @@ mod imp {
             unsafe { SendMessageW(ctx.list, LB_ADDSTRING, 0, text.as_ptr() as LPARAM) };
         }
         if !ctx.rows.is_empty() {
-            // 默认选中第一条冲突，操作按钮立即可用。
-            unsafe { SendMessageW(ctx.list, 0x0186, 0, 0) };
+            // 刷新后保持原选中冲突；原项已被处理时回落到第一条。
+            let index = prev_id
+                .and_then(|id| ctx.rows.iter().position(|row| row.id == id))
+                .unwrap_or(0);
+            unsafe { SendMessageW(ctx.list, 0x0186, index, 0) };
         }
-        if ctx.rows.is_empty() {
+        if let Some(err) = load_error {
+            set_text(ctx.status, &format!("读取冲突列表失败：{err}"));
+        } else if ctx.rows.is_empty() {
             set_text(ctx.status, "没有待处理的冲突。");
         } else {
+            let shown = ctx.rows.len();
+            let count_note = if total > shown as i64 {
+                format!("共 {total} 个冲突副本，当前显示最近 {shown} 个。")
+            } else {
+                format!("共 {shown} 个冲突副本。")
+            };
             set_text(
                 ctx.status,
                 &format!(
-                    "共 {} 个冲突副本。确认内容已合并后可删除副本或标记已处理（不会删除磁盘文件）。",
-                    ctx.rows.len()
+                    "{count_note}确认内容已合并后可点「标记已处理」从列表移除（不会删除磁盘文件）。"
                 ),
             );
         }
@@ -122,9 +171,9 @@ mod imp {
 
     fn refresh_buttons(ctx: &Ctx) {
         let has = selected(ctx).is_some();
-        unsafe { theme::enable_control(ctx.hwnd, 2301, has) };
-        unsafe { theme::enable_control(ctx.hwnd, 2302, has) };
-        unsafe { theme::enable_control(ctx.hwnd, 2303, has) };
+        unsafe { theme::enable_control(ctx.hwnd, ID_OPEN_COPY as i32, has) };
+        unsafe { theme::enable_control(ctx.hwnd, ID_OPEN_ORIGINAL as i32, has) };
+        unsafe { theme::enable_control(ctx.hwnd, ID_RESOLVE as i32, has) };
     }
 
     fn selected(ctx: &Ctx) -> Option<&crate::store::Conflict> {
@@ -156,7 +205,13 @@ mod imp {
             return;
         };
         let id = row.id;
-        ctx.host.resolve_conflict(id);
+        if !ctx.host.resolve_conflict(id) {
+            warning(
+                ctx.hwnd,
+                "标记失败",
+                "无法更新这条冲突记录（可能已被处理或数据库暂时不可用），列表将刷新。",
+            );
+        }
         reload(ctx);
     }
 
@@ -185,25 +240,30 @@ mod imp {
         }
         let ctx = &mut *ptr;
         match msg {
+            WM_KEYDOWN if w == 0x74 => {
+                reload(ctx);
+                0
+            }
             WM_COMMAND => {
                 let id = w & 0xffff;
                 let code = (w >> 16) & 0xffff;
-                if id == 2300 && code == 1 {
+                if id == ID_LIST && code == 1 {
                     refresh_buttons(ctx);
                     return 0;
                 }
-                if id == 2300 && code == 2 {
+                if id == ID_LIST && code == 2 {
                     // 双击列表项：直接打开冲突副本
                     open(ctx, true);
                     return 0;
                 }
                 match id {
-                    2301 => open(ctx, true),
-                    2302 => open(ctx, false),
-                    2303 => resolve(ctx),
-                    2304 => {
+                    ID_OPEN_COPY => open(ctx, true),
+                    ID_OPEN_ORIGINAL => open(ctx, false),
+                    ID_RESOLVE => resolve(ctx),
+                    ID_CLOSE => {
                         unsafe { DestroyWindow(hwnd) };
                     }
+                    ID_REFRESH => reload(ctx),
                     _ => {}
                 }
                 0
@@ -248,7 +308,7 @@ mod imp {
                 0,
                 class.as_ptr(),
                 title.as_ptr(),
-                WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX,
+                WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX & !WS_MINIMIZEBOX,
                 0,
                 0,
                 theme::px(780),
@@ -263,19 +323,20 @@ mod imp {
             }
             theme::fit_client_size(hwnd, CLIENT_W, CLIENT_H);
             theme::center_window(hwnd, parent);
-            ctx.list = theme::create_listbox_id(hwnd, 2300);
+            ctx.list = theme::create_listbox_id(hwnd, ID_LIST);
             move_to(ctx.list, 26, 86, 748, 326);
             ctx.status = theme::create_label(hwnd, "");
             theme::place(ctx.status, 24, 420, 752, 22);
-            theme::create_button(hwnd, "打开副本", 344, 470, 100, 32, 2301, ButtonKind::Secondary);
-            theme::create_button(hwnd, "打开原文件", 452, 470, 108, 32, 2302, ButtonKind::Secondary);
-            theme::create_button(hwnd, "标记已处理", 568, 470, 112, 32, 2303, ButtonKind::Primary);
-            theme::create_button(hwnd, "关闭", 688, 470, 88, 32, 2304, ButtonKind::Secondary);
+            theme::create_button(hwnd, "刷新", 244, 470, 88, 32, ID_REFRESH, ButtonKind::Secondary);
+            theme::create_button(hwnd, "打开副本", 344, 470, 100, 32, ID_OPEN_COPY, ButtonKind::Secondary);
+            theme::create_button(hwnd, "打开原文件", 452, 470, 108, 32, ID_OPEN_ORIGINAL, ButtonKind::Secondary);
+            theme::create_button(hwnd, "标记已处理", 568, 470, 112, 32, ID_RESOLVE, ButtonKind::Primary);
+            theme::create_button(hwnd, "关闭", 688, 470, 88, 32, ID_CLOSE, ButtonKind::Secondary);
             reload(&mut ctx);
             ShowWindow(hwnd, SW_SHOW);
             theme::focus_control(ctx.list);
             // 默认回车打开冲突副本，避免直接标记已处理。
-            theme::run_modal_loop(hwnd, parent, 2301);
+            theme::run_modal_loop(hwnd, parent, ID_OPEN_COPY);
             drop(ctx);
             true
         }

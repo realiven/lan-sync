@@ -15,8 +15,9 @@ use crate::orchestrator::Orchestrator;
 mod imp {
     use super::*;
     use crate::native_theme::{self as theme, ButtonKind};
+    use crate::native_update::{self, UpdatePanel};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+    use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -26,9 +27,11 @@ mod imp {
         CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, IDYES, LB_ADDSTRING,
         LB_GETCURSEL, LB_RESETCONTENT, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING,
         MB_OK, MB_YESNO, SW_SHOW, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_PAINT, WM_TIMER,
-        WNDCLASSW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+        WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
     };
     const SETTINGS_COPY_TIMER: usize = 1;
+    const SETTINGS_SHORTCUT_TIMER: usize = 3;
+    const SETTINGS_SHORTCUT_BUTTON_ID: usize = 2008;
 
     const SETTINGS_CLASS: &str = "LanSyncSettings";
     const TRASH_CLASS: &str = "LanSyncTrash";
@@ -72,18 +75,23 @@ mod imp {
 
 // ------------------------------------------------------------------ 设置
     const SETTINGS_W: i32 = 640;
-    const SETTINGS_H: i32 = 530;
+    /// 1.0.3 压缩后的设置高度：1366×768@100%（工作区约 720px）下整窗连同
+    /// 底部按钮完整可见；150% 缩放下也只在极边缘需要轻微滚动，不再一打开
+    /// 就把「保存/取消」裁掉。
+    const SETTINGS_H: i32 = 678;
     const THEME_SYSTEM_ID: usize = 2031;
     const THEME_LIGHT_ID: usize = 2032;
     const THEME_DARK_ID: usize = 2033;
+    const UPDATE_CHECK_BUTTON_ID: usize = native_update::UPDATE_CHECK_ID;
+    const UPDATE_APPLY_BUTTON_ID: usize = native_update::UPDATE_APPLY_ID;
     const CARD_X: i32 = 24;
     const CARD_W: i32 = 592;
     const LABEL_X: i32 = 44;
-    const LABEL_W: i32 = 108;
-    const FIELD_X: i32 = 164;
-    const FIELD_W: i32 = 432;
+    const LABEL_W: i32 = 128;
+    const FIELD_X: i32 = 180;
+    const FIELD_W: i32 = 416;
     const FIELD_H: i32 = 30;
-    const SECRET_W: i32 = 296;
+    const SECRET_W: i32 = 276;
 
     fn copy_to_clipboard(parent: HWND, text: &str) -> bool {
         use windows_sys::Win32::System::DataExchange::{
@@ -122,6 +130,7 @@ mod imp {
     struct Settings {
         host: Arc<Orchestrator>,
         data_dir: PathBuf,
+        parent: HWND,
         hwnd: HWND,
         name: HWND,
         secret: HWND,
@@ -129,9 +138,13 @@ mod imp {
         concurrency: HWND,
         ignore: HWND,
         update: HWND,
+        update_details: HWND,
+        update_panel: Option<UpdatePanel>,
+        original_theme: String,
+        saved: bool,
     }
 
-    fn settings_save(ctx: &Settings) {
+    fn settings_save(ctx: &mut Settings) {
         let raw_name = unsafe { theme::text_of(ctx.name) };
         let name = raw_name.trim().to_string();
         if name.is_empty() {
@@ -182,11 +195,51 @@ mod imp {
         });
         match ctx.host.update_settings(&patch) {
             Ok(_) => {
+                ctx.saved = true;
+                theme::set_theme_mode(theme_mode);
+                if !ctx.parent.is_null() {
+                    unsafe {
+                        theme::apply_window(ctx.parent);
+                        InvalidateRect(ctx.parent, std::ptr::null(), 1);
+                    }
+                }
                 unsafe { DestroyWindow(ctx.hwnd) };
             }
             Err(err) => message(ctx.hwnd, "设置未保存", &format!("{err}"), true),
         }
         let _ = &ctx.data_dir;
+    }
+
+    /// 主题选择即时预览：设置窗口与主窗口立刻按新配色重绘，点「取消」再还原。
+    fn preview_theme(ctx: &Settings, id: usize) {
+        let mode = match id {
+            THEME_SYSTEM_ID => "system",
+            THEME_LIGHT_ID => "light",
+            THEME_DARK_ID => "dark",
+            _ => return,
+        };
+        select_theme(ctx.hwnd, id);
+        theme::set_theme_mode(mode);
+        unsafe { theme::apply_dialog(ctx.hwnd) };
+        if !ctx.parent.is_null() {
+            unsafe {
+                theme::apply_window(ctx.parent);
+                InvalidateRect(ctx.parent, std::ptr::null(), 1);
+            }
+        }
+    }
+
+    fn restore_original_theme(ctx: &Settings) {
+        if ctx.saved {
+            return;
+        }
+        theme::set_theme_mode(&ctx.original_theme);
+        if !ctx.parent.is_null() {
+            unsafe {
+                theme::apply_window(ctx.parent);
+                InvalidateRect(ctx.parent, std::ptr::null(), 1);
+            }
+        }
     }
 
     fn selected_theme(hwnd: HWND) -> &'static str {
@@ -213,7 +266,7 @@ mod imp {
     }
 
     /// 自绘设置窗口：统一头部 + 分组卡片 + 圆角输入框 + 焦点环。
-    fn paint_settings(hwnd: HWND) {
+    fn paint_settings(hwnd: HWND, update_status: &str) {
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -227,20 +280,32 @@ mod imp {
             let small = theme::ui_fonts().small;
             let line = theme::DT_LEFT | theme::DT_VCENTER | theme::DT_SINGLELINE;
 
-            theme::paint_dialog_shell(hdc, content_w, content_h, "设置", "设备、同步与忽略规则");
+            theme::paint_dialog_shell(hdc, content_w, content_h, "设置", "设备、同步、更新与忽略规则");
 
-            // 三张分组卡片：设备 / 同步（含主题与更新） / 忽略规则
-            for (top, height) in [(72, 118), (196, 148), (350, 118)] {
+            // 四张分组卡片：设备 / 同步（含主题） / 忽略规则 / 软件更新
+            for (top, height) in [(72, 106), (186, 144), (338, 106), (452, 146)] {
                 theme::draw_card(hdc, CARD_X, top, CARD_W, height);
             }
             theme::draw_text(hdc, "设备", CARD_X + 20, 82, 200, 22, p.text, h2, line);
-            theme::draw_text(hdc, "同步", CARD_X + 20, 206, 200, 22, p.text, h2, line);
-            theme::draw_text(hdc, "忽略规则", CARD_X + 20, 360, 200, 22, p.text, h2, line);
+            theme::draw_text(hdc, "同步", CARD_X + 20, 196, 200, 22, p.text, h2, line);
+            theme::draw_text(hdc, "忽略规则", CARD_X + 20, 348, 200, 22, p.text, h2, line);
+            theme::draw_text(hdc, "软件更新", CARD_X + 20, 462, 200, 22, p.text, h2, line);
+            theme::draw_text(
+                hdc,
+                &format!("当前版本 v{}", crate::VERSION),
+                CARD_X + 300,
+                462,
+                CARD_W - 320,
+                22,
+                p.muted,
+                small,
+                theme::DT_RIGHT | theme::DT_VCENTER | theme::DT_SINGLELINE,
+            );
             theme::draw_text(
                 hdc,
                 "每行一条，支持 ! 例外与 / 锚定",
                 CARD_X + 300,
-                360,
+                348,
                 CARD_W - 320,
                 22,
                 p.muted,
@@ -252,25 +317,39 @@ mod imp {
             let label = |text: &str, y: i32| {
                 theme::draw_text(hdc, text, LABEL_X, y, LABEL_W, FIELD_H, p.muted, body, line);
             };
-            label("设备名称 *", 106);
-            label("配对码 *", 142);
-            label("兜底扫描间隔（秒）", 230);
-            label("同时传输数（1–8）", 266);
-            label("主题", 302);
-            theme::draw_text(hdc, "默认 10 秒，仅作兜底", 300, 230, 296, FIELD_H, p.muted, small, line);
-            theme::draw_text(hdc, "同时传输的任务数（1–8）", 300, 266, 296, FIELD_H, p.muted, small, line);
+            label("设备名称 *", 94);
+            label("配对码 *", 130);
+            label("兜底扫描间隔（秒）", 214);
+            label("同时传输数（1–8）", 250);
+            label("主题", 286);
+            theme::draw_text(hdc, "默认 10 秒，仅作兜底", 300, 214, 296, FIELD_H, p.muted, small, line);
+            theme::draw_text(hdc, "同时传输的任务数（1–8）", 300, 250, 296, FIELD_H, p.muted, small, line);
 
             // 输入框圆角外框（内部由无边框 EDIT 子控件填充）；主题按钮为自绘分段选择
             for (x, y, w, h) in [
-                (FIELD_X, 106, FIELD_W, FIELD_H),
-                (FIELD_X, 142, SECRET_W, FIELD_H),
-                (FIELD_X, 230, 120, FIELD_H),
-                (FIELD_X, 266, 120, FIELD_H),
-                (44, 382, 552, 74),
+                (FIELD_X, 94, FIELD_W, FIELD_H),
+                (FIELD_X, 130, SECRET_W, FIELD_H),
+                (FIELD_X, 214, 120, FIELD_H),
+                (FIELD_X, 250, 120, FIELD_H),
+                (44, 372, 552, 62),
+                (44, 498, 552, 52),
             ] {
                 theme::draw_input_frame(hdc, x, y, w, h);
             }
-            theme::draw_divider(hdc, 0, 474, SETTINGS_W);
+            if !update_status.is_empty() {
+                theme::draw_text(
+                    hdc,
+                    update_status,
+                    44,
+                    480,
+                    CARD_W - 40,
+                    20,
+                    p.text,
+                    body,
+                    line | theme::DT_END_ELLIPSIS,
+                );
+            }
+            theme::draw_divider(hdc, 0, 606, SETTINGS_W);
             theme::paint_focus_outline(hwnd, hdc);
             theme::scroll_paint_end(hdc, saved);
             EndPaint(hwnd, &ps);
@@ -297,21 +376,46 @@ mod imp {
         if let Some(result) = theme::handle_common(hwnd, message, wparam, lparam) {
             return result;
         }
-        if message == WM_PAINT {
-            paint_settings(hwnd);
-            return 0;
-        }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Settings;
         if ptr.is_null() {
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         let ctx = &mut *ptr;
+        if message == WM_PAINT {
+            let status = ctx
+                .update_panel
+                .as_ref()
+                .map(|panel| panel.status())
+                .unwrap_or("");
+            paint_settings(hwnd, status);
+            return 0;
+        }
         match message {
+            WM_TIMER if wparam == SETTINGS_SHORTCUT_TIMER => {
+                unsafe { KillTimer(hwnd, SETTINGS_SHORTCUT_TIMER) };
+                let button = unsafe { GetDlgItem(hwnd, SETTINGS_SHORTCUT_BUTTON_ID as i32) };
+                if !button.is_null() {
+                    set_text(button, "放到桌面");
+                }
+                0
+            }
             WM_TIMER if wparam == SETTINGS_COPY_TIMER => {
                 unsafe { KillTimer(hwnd, SETTINGS_COPY_TIMER) };
                 let button = unsafe { GetDlgItem(hwnd, 2006) };
                 if !button.is_null() {
                     set_text(button, "复制");
+                }
+                0
+            }
+            WM_TIMER if wparam == native_update::UPDATE_TIMER_ID => {
+                if let Some(panel) = ctx.update_panel.as_mut() {
+                    panel.on_timer();
+                }
+                0
+            }
+            native_update::UPDATE_CHECK_DONE_MSG => {
+                if let Some(panel) = ctx.update_panel.as_mut() {
+                    panel.on_check_done(wparam);
                 }
                 0
             }
@@ -321,22 +425,35 @@ mod imp {
                     2002 => {
                         unsafe { DestroyWindow(hwnd) };
                     }
-                    2003 => {
-                        crate::native_update::run(Arc::clone(&ctx.host), hwnd as isize);
+                    UPDATE_CHECK_BUTTON_ID => {
+                        if let Some(panel) = ctx.update_panel.as_mut() {
+                            panel.check();
+                        }
+                    }
+                    UPDATE_APPLY_BUTTON_ID => {
+                        if let Some(panel) = ctx.update_panel.as_mut() {
+                            panel.apply();
+                        }
                     }
                     2004 => settings_import(ctx),
                     2005 => settings_generate(ctx),
                     2006 => settings_copy_secret(ctx),
+                    SETTINGS_SHORTCUT_BUTTON_ID => settings_shortcut(ctx),
                     THEME_SYSTEM_ID | THEME_LIGHT_ID | THEME_DARK_ID => {
-                        select_theme(hwnd, (wparam & 0xffff) as usize);
+                        preview_theme(ctx, (wparam & 0xffff) as usize);
                     }
                     _ => {}
                 }
                 0
             }
             WM_DESTROY => {
+                if let Some(panel) = ctx.update_panel.as_mut() {
+                    panel.cleanup();
+                }
+                restore_original_theme(ctx);
                 unsafe {
                     KillTimer(hwnd, SETTINGS_COPY_TIMER);
+                    KillTimer(hwnd, SETTINGS_SHORTCUT_TIMER);
                     PostQuitMessage(0);
                 }
                 0
@@ -388,6 +505,21 @@ mod imp {
                 "无法写入剪贴板，请手动选中复制配对码。",
                 true,
             );
+        }
+    }
+
+    fn settings_shortcut(ctx: &Settings) {
+        match crate::shortcut::create_with_icon(&ctx.data_dir) {
+            Ok(_) => {
+                unsafe {
+                    let button = GetDlgItem(ctx.hwnd, SETTINGS_SHORTCUT_BUTTON_ID as i32);
+                    if !button.is_null() {
+                        set_text(button, "已放到桌面");
+                        SetTimer(ctx.hwnd, SETTINGS_SHORTCUT_TIMER, 1800, None);
+                    }
+                }
+            }
+            Err(err) => message(ctx.hwnd, "放到桌面", &format!("{err}"), true),
         }
     }
 
@@ -490,9 +622,12 @@ mod imp {
                     .unwrap_or(fallback)
                     .to_string()
             };
+            let original_theme =
+                crate::config::normalize_theme(&get_str("theme", "system")).to_string();
             let mut ctx = Box::new(Settings {
                 host,
                 data_dir,
+                parent,
                 hwnd: std::ptr::null_mut(),
                 name: std::ptr::null_mut(),
                 secret: std::ptr::null_mut(),
@@ -500,10 +635,14 @@ mod imp {
                 concurrency: std::ptr::null_mut(),
                 ignore: std::ptr::null_mut(),
                 update: std::ptr::null_mut(),
+                update_details: std::ptr::null_mut(),
+                update_panel: None,
+                original_theme,
+                saved: false,
             });
             let ptr = &mut *ctx as *mut Settings;
             let title = wide("LanSync 设置");
-            let style = WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX;
+            let style = WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX & !WS_MINIMIZEBOX;
             let hwnd = CreateWindowExW(
                 0,
                 class.as_ptr(),
@@ -511,8 +650,8 @@ mod imp {
                 style,
                 0,
                 0,
-                theme::px(656),
-                theme::px(662),
+                theme::px(SETTINGS_W + 16),
+                theme::px(SETTINGS_H + 16),
                 parent,
                 std::ptr::null_mut(),
                 instance,
@@ -526,23 +665,25 @@ mod imp {
             let card = theme::palette().card;
 
             ctx.name = theme::create_input(hwnd, "", false);
-            theme::place_input(ctx.name, FIELD_X, 106, FIELD_W, FIELD_H);
+            theme::place_input(ctx.name, FIELD_X, 94, FIELD_W, FIELD_H);
             let device_name = get_str("device_name", "");
             set_text(ctx.name, &device_name);
             theme::set_cue(ctx.name, "例如：书房电脑");
             theme::set_max_len(ctx.name, 32);
 
             ctx.secret = theme::create_input(hwnd, "", false);
-            theme::place_input(ctx.secret, FIELD_X, 142, SECRET_W, FIELD_H);
+            theme::place_input(ctx.secret, FIELD_X, 130, SECRET_W, FIELD_H);
             let secret = get_str("cluster_secret", "");
             set_text(ctx.secret, &secret);
             theme::set_cue(ctx.secret, "至少 6 位，其他设备填相同配对码");
             theme::set_max_len(ctx.secret, 128);
-            theme::create_button(hwnd, "生成", 468, 142, 62, FIELD_H, 2005, ButtonKind::Secondary);
-            theme::create_button(hwnd, "复制", 538, 142, 58, FIELD_H, 2006, ButtonKind::Secondary);
+            let generate = theme::create_button(hwnd, "生成", 468, 130, 62, FIELD_H, 2005, ButtonKind::Secondary);
+            theme::set_button_bg(generate, card);
+            let copy = theme::create_button(hwnd, "复制", 538, 130, 58, FIELD_H, 2006, ButtonKind::Secondary);
+            theme::set_button_bg(copy, card);
 
             ctx.scan = theme::create_input(hwnd, "", false);
-            theme::place_input(ctx.scan, FIELD_X, 230, 120, FIELD_H);
+            theme::place_input(ctx.scan, FIELD_X, 214, 120, FIELD_H);
             let scan = config
                 .get("scan_interval")
                 .and_then(|v| v.as_f64())
@@ -552,7 +693,7 @@ mod imp {
             theme::set_max_len(ctx.scan, 5);
 
             ctx.concurrency = theme::create_input(hwnd, "", false);
-            theme::place_input(ctx.concurrency, FIELD_X, 266, 120, FIELD_H);
+            theme::place_input(ctx.concurrency, FIELD_X, 250, 120, FIELD_H);
             let concurrency = config
                 .get("max_concurrency")
                 .and_then(|v| v.as_i64())
@@ -573,7 +714,7 @@ mod imp {
                     hwnd,
                     label,
                     x,
-                    302,
+                    286,
                     104,
                     FIELD_H,
                     id,
@@ -583,17 +724,8 @@ mod imp {
             }
 
             // 按视觉顺序创建控件，Tab 焦点顺序从上到下
-            ctx.update = theme::create_checkbox(hwnd, "自动检查更新");
-
-            place(ctx.update, 272, 484, 150, 24);
-            let update_enabled = config
-                .get("update_enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            theme::set_checked(ctx.update, update_enabled);
-
             ctx.ignore = theme::create_input(hwnd, "", true);
-            theme::place_multiline_input(ctx.ignore, 44, 382, 552, 74);
+            theme::place_multiline_input(ctx.ignore, 44, 372, 552, 62);
             let patterns = config
                 .get("ignore_patterns")
                 .and_then(|v| v.as_array())
@@ -608,10 +740,59 @@ mod imp {
             set_text(ctx.ignore, &patterns);
             theme::set_max_len(ctx.ignore, 16384);
 
-            theme::create_button(hwnd, "检查更新", 24, 484, 104, 32, 2003, ButtonKind::Secondary);
-            theme::create_button(hwnd, "导入旧配置", 136, 484, 132, 32, 2004, ButtonKind::Secondary);
-            theme::create_button(hwnd, "保存", 432, 484, 88, 32, 2001, ButtonKind::Primary);
-            theme::create_button(hwnd, "取消", 528, 484, 88, 32, 2002, ButtonKind::Secondary);
+            // 软件更新内嵌卡片：说明框只读、按钮与自动检查开关都在同一张卡片里。
+            ctx.update_details = theme::create_input(hwnd, "", true);
+            SendMessageW(ctx.update_details, 0x00CF, 1, 0); // EM_SETREADONLY
+            theme::place_multiline_input(ctx.update_details, 44, 498, 552, 52);
+            // 更新说明最多 8000 字（updater 侧上限），这里给足，不能截断后误导用户。
+            theme::set_max_len(ctx.update_details, 16384);
+
+            let check_button = theme::create_button(
+                hwnd,
+                "检查更新",
+                44,
+                556,
+                104,
+                32,
+                UPDATE_CHECK_BUTTON_ID,
+                ButtonKind::Secondary,
+            );
+            theme::set_button_bg(check_button, card);
+            let apply_button = theme::create_button(
+                hwnd,
+                "立即更新",
+                156,
+                556,
+                104,
+                32,
+                UPDATE_APPLY_BUTTON_ID,
+                ButtonKind::Primary,
+            );
+            theme::set_button_bg(apply_button, card);
+            ctx.update = theme::create_checkbox(hwnd, "自动检查更新");
+            place(ctx.update, 426, 560, 170, 24);
+            theme::set_check_bg(ctx.update, card);
+            let update_enabled = config
+                .get("update_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            theme::set_checked(ctx.update, update_enabled);
+
+            theme::create_button(hwnd, "导入旧配置", 24, 622, 132, 32, 2004, ButtonKind::Secondary);
+            theme::create_button(
+                hwnd,
+                "放到桌面",
+                164,
+                622,
+                100,
+                32,
+                SETTINGS_SHORTCUT_BUTTON_ID,
+                ButtonKind::Secondary,
+            );
+            theme::create_button(hwnd, "保存", 432, 622, 88, 32, 2001, ButtonKind::Primary);
+            theme::create_button(hwnd, "取消", 528, 622, 88, 32, 2002, ButtonKind::Secondary);
+
+            ctx.update_panel = Some(UpdatePanel::new(Arc::clone(&ctx.host), hwnd, ctx.update_details));
             ShowWindow(hwnd, SW_SHOW);
             theme::focus_control(ctx.name);
             run_modal(hwnd, parent, 2001);
@@ -889,7 +1070,7 @@ mod imp {
             });
             let ptr = &mut *ctx as *mut Trash;
             let title = wide("LanSync 回收区");
-            let style = WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX;
+            let style = WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX & !WS_MINIMIZEBOX;
             let hwnd = CreateWindowExW(
                 0,
                 class.as_ptr(),

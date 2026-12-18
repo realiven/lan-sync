@@ -1,6 +1,6 @@
 [package]
 name = "lansync"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "LanSync 局域网文件夹同步"
 build = "build.rs"

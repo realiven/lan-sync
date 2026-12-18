@@ -15,7 +15,7 @@ use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSI
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC,
     GetDeviceCaps, GetMonitorInfoW, GetStockObject, IntersectClipRect, InvalidateRect, LineTo,
-    MapWindowPoints, MonitorFromWindow, MoveToEx, ReleaseDC, RestoreDC, RoundRect, SaveDC,
+    MapWindowPoints, MonitorFromWindow, MoveToEx, ReleaseDC, RestoreDC, RoundRect, SaveDC, ScreenToClient,
     SelectObject, SetBkColor, SetBkMode, SetTextColor, SetViewportOrgEx, CLEARTYPE_QUALITY,
     DEFAULT_CHARSET, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HGDIOBJ, LOGPIXELSY,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_PEN, PS_SOLID, TRANSPARENT,
@@ -33,11 +33,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GetClassNameW, GetClientRect, GetDlgItem, GetScrollInfo,
-    GetMessageW, GetParent, GetPropW, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GW_CHILD, GW_HWNDNEXT, IsChild, IsDialogMessageW, IsWindow,
-    MoveWindow, PostMessageW, PostQuitMessage, SendMessageW, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, TranslateMessage, GWLP_USERDATA, GWL_STYLE, MSG,
+    CreateWindowExW, DispatchMessageW, GetClassNameW, GetClientRect, GetCursorPos, GetDlgItem,
+    GetScrollInfo, GetMessageW, GetParent, GetPropW, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GW_CHILD, GW_HWNDNEXT, IsChild,
+    IsDialogMessageW, IsWindow, MoveWindow, PostMessageW, PostQuitMessage,
+    SendMessageW, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    TranslateMessage, GWLP_USERDATA, GWL_STYLE, MSG,
     SB_HORZ, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS,
     SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, WM_COMMAND, WM_KEYDOWN, WM_SETFONT,
@@ -99,12 +100,13 @@ const DARK: Palette = Palette {
     border: rgb(44, 49, 56),
     text: rgb(229, 231, 235),
     muted: rgb(156, 163, 175),
-    primary: rgb(59, 130, 246),
-    primary_dark: rgb(37, 99, 235),
+    // 主按钮用白字：深色主题下蓝色/红色填充都要保持 >= 4.5:1 对比度。
+    primary: rgb(37, 99, 235),
+    primary_dark: rgb(29, 78, 216),
     primary_soft: rgb(30, 42, 68),
     success: rgb(74, 222, 128),
     warn: rgb(251, 191, 36),
-    danger: rgb(248, 113, 113),
+    danger: rgb(185, 28, 28),
     track: rgb(44, 49, 56),
     soft_red: rgb(59, 29, 29),
     soft_green: rgb(20, 48, 31),
@@ -117,6 +119,8 @@ const DARK: Palette = Palette {
 
 static THEME_MODE: AtomicU8 = AtomicU8::new(0);
 static SYSTEM_DARK: AtomicI8 = AtomicI8::new(-1);
+/// 正在被按下的自绘复选框 HWND（拖动移出后松开不切换）。
+static CHECK_PRESSED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 fn env_forced_dark() -> Option<bool> {
     // 测试/截图钩子：LANSYNC_THEME=dark|light 可强制主题，不影响产品默认行为。
@@ -128,15 +132,51 @@ fn env_forced_dark() -> Option<bool> {
     }
 }
 
-fn registry_system_dark() -> bool {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_dark_prefers_light_theme_value() {
+        // Windows 10/11 标准：AppsUseLightTheme 0 = 深色、1 = 浅色。
+        assert!(system_dark_from_values(Some(0), None));
+        assert!(!system_dark_from_values(Some(1), None));
+        // 两个值同时存在时以 AppsUseLightTheme 为准（旧键只作兼容）。
+        assert!(system_dark_from_values(Some(0), Some(0)));
+        assert!(!system_dark_from_values(Some(1), Some(1)));
+        // 旧预览版只有 AppsUseDarkMode（非 0 = 深色）。
+        assert!(system_dark_from_values(None, Some(1)));
+        assert!(!system_dark_from_values(None, Some(0)));
+        // 都读不到时按浅色处理（与系统默认一致）。
+        assert!(!system_dark_from_values(None, None));
+    }
+
+    #[test]
+    fn theme_mode_normalizes_unknown_values() {
+        assert_eq!(set_theme_mode("dark"), "dark");
+        assert_eq!(set_theme_mode("light"), "light");
+        assert_eq!(set_theme_mode("system"), "system");
+        assert_eq!(set_theme_mode("blue"), "system");
+        let _ = set_theme_mode("system");
+    }
+}
+
+/// 把「应用使用浅色主题」与旧版「应用使用深色模式」两个注册表值换算为
+/// 当前是否为深色。Windows 10/11 标准值是 `AppsUseLightTheme`（0 深色 / 1 浅色）；
+/// 部分旧预览版只有 `AppsUseDarkMode`（非 0 深色）。
+fn system_dark_from_values(light_theme: Option<u32>, dark_mode: Option<u32>) -> bool {
+    if let Some(light) = light_theme {
+        return light == 0;
+    }
+    matches!(dark_mode, Some(value) if value != 0)
+}
+
+fn registry_personalize_dword(name: &str) -> Option<u32> {
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let value: Vec<u16> = "AppsUseDarkMode"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let value: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut data: u32 = 0;
     let mut size = std::mem::size_of::<u32>() as u32;
     let rc = unsafe {
@@ -150,7 +190,18 @@ fn registry_system_dark() -> bool {
             &mut size,
         )
     };
-    rc == 0 && data != 0
+    if rc == 0 && size as usize >= std::mem::size_of::<u32>() {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+fn registry_system_dark() -> bool {
+    system_dark_from_values(
+        registry_personalize_dword("AppsUseLightTheme"),
+        registry_personalize_dword("AppsUseDarkMode"),
+    )
 }
 
 /// 当前主题模式："system" / "light" / "dark"。
@@ -416,6 +467,12 @@ fn is_hot(hwnd: HWND) -> bool {
         .unwrap_or(false)
 }
 
+fn hot_remove(hwnd: HWND) {
+    if let Ok(mut list) = hot_set().lock() {
+        list.retain(|item| *item != hwnd as isize);
+    }
+}
+
 unsafe extern "system" fn button_subclass(
     hwnd: HWND,
     message: u32,
@@ -425,6 +482,10 @@ unsafe extern "system" fn button_subclass(
     _data: usize,
 ) -> LRESULT {
     match message {
+        0x0082 => {
+            // WM_NCDESTROY：清掉悬停记录，避免销毁后的句柄值被新控件复用时误判为悬停。
+            hot_remove(hwnd);
+        }
         WM_MOUSEMOVE => {
             let first = {
                 let mut list = match hot_set().lock() {
@@ -450,17 +511,62 @@ unsafe extern "system" fn button_subclass(
             }
         }
         WM_MOUSELEAVE => {
-            if let Ok(mut list) = hot_set().lock() {
-                list.retain(|item| *item != hwnd as isize);
-            }
+            hot_remove(hwnd);
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         0x0202 => {
             // 自绘复选框：自己切换勾选状态（BS_OWNERDRAW 不会自动切换）。
+            // 只有按下时落在控件上、松开时仍在控件内才切换，和系统复选框一致。
             let kind = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i64;
             if kind == ButtonKind::Check as i64 {
-                let next = !checked(hwnd);
-                set_checked(hwnd, next);
+                let pressed = CHECK_PRESSED.load(Ordering::SeqCst) == hwnd as isize;
+                CHECK_PRESSED.store(0, Ordering::SeqCst);
+                if pressed {
+                    let mut cursor = POINT { x: 0, y: 0 };
+                    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    let inside = if GetCursorPos(&mut cursor) != 0
+                        && ScreenToClient(hwnd, &mut cursor) != 0
+                        && GetClientRect(hwnd, &mut rc) != 0
+                    {
+                        cursor.x >= rc.left && cursor.x < rc.right && cursor.y >= rc.top && cursor.y < rc.bottom
+                    } else {
+                        let cx = (lparam & 0xffff) as i16 as i32;
+                        let cy = ((lparam >> 16) & 0xffff) as i16 as i32;
+                        GetClientRect(hwnd, &mut rc) != 0
+                            && cx >= rc.left && cx < rc.right && cy >= rc.top && cy < rc.bottom
+                    };
+                    if inside {
+                        let next = !checked(hwnd);
+                        set_checked(hwnd, next);
+                    }
+                }
+            }
+        }
+        0x0201 => {
+            let kind = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i64;
+            if kind == ButtonKind::Check as i64 {
+                CHECK_PRESSED.store(hwnd as isize, Ordering::SeqCst);
+            }
+        }
+        0x0215 => {
+            // WM_CAPTURECHANGED：按下后拖走/失去捕获，取消本次切换。
+            if CHECK_PRESSED.load(Ordering::SeqCst) == hwnd as isize {
+                CHECK_PRESSED.store(0, Ordering::SeqCst);
+            }
+        }
+        0x00F0 => {
+            // BM_GETCHECK：向系统/辅助功能暴露真实勾选状态。
+            let kind = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i64;
+            if kind == ButtonKind::Check as i64 {
+                return if checked(hwnd) { 1 } else { 0 };
+            }
+        }
+        0x00F1 => {
+            // BM_SETCHECK：同步自绘状态与系统记录。
+            let kind = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i64;
+            if kind == ButtonKind::Check as i64 {
+                set_checked(hwnd, wparam != 0);
+                return 0;
             }
         }
         0x0101 => {
@@ -708,6 +814,12 @@ pub unsafe fn run_modal_loop(hwnd: HWND, parent: HWND, default_id: usize) {
                 continue;
             }
             if vk == VK_RETURN as u32 && !focus_is_multiline(hwnd) {
+                // 忽略长按自动重复（lParam bit 30）与目标按钮不存在/被禁用的回车，
+                // 避免对着灰掉的默认按钮反复投递 WM_COMMAND。
+                let repeat = (msg.lParam & (1 << 30)) != 0;
+                if repeat {
+                    continue;
+                }
                 let focus = GetFocus();
                 let target = if !focus.is_null() {
                     let bound = GetPropW(focus, enter_prop().as_ptr()) as usize;
@@ -716,7 +828,10 @@ pub unsafe fn run_modal_loop(hwnd: HWND, parent: HWND, default_id: usize) {
                     default_id
                 };
                 if target != 0 {
-                    PostMessageW(hwnd, WM_COMMAND, target, 0);
+                    let control = GetDlgItem(hwnd, target as i32);
+                    if !control.is_null() && IsWindowEnabled(control) != 0 {
+                        PostMessageW(hwnd, WM_COMMAND, target, 0);
+                    }
                     continue;
                 }
             }
@@ -785,6 +900,18 @@ pub fn create_listbox_id(parent: HWND, id: usize) -> HWND {
         theme_control_scrollbars(hwnd);
     }
     hwnd
+}
+
+fn button_bg_prop() -> Vec<u16> {
+    "LanSync buttonBg".encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 让自绘按钮使用卡片底色，圆角外露出的背景与卡片一致。
+///
+/// # Safety
+/// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
+pub unsafe fn set_button_bg(hwnd: HWND, color: u32) {
+    unsafe { SetPropW(hwnd, button_bg_prop().as_ptr(), color as usize as _) };
 }
 
 fn check_bg_prop() -> Vec<u16> {
@@ -951,12 +1078,17 @@ pub unsafe fn place_multiline_input(hwnd: HWND, frame_x: i32, frame_y: i32, fram
 pub unsafe fn apply_window(hwnd: HWND) {
     let enabled: i32 = if is_dark() { 1 } else { 0 };
     unsafe {
-        DwmSetWindowAttribute(
+        // 20 是 Win10 2004+ / Win11 的属性号；更早的 Win10 只有 19。
+        let attr = DWMWA_USE_IMMERSIVE_DARK_MODE as u32;
+        let direct = DwmSetWindowAttribute(
             hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            attr,
             &enabled as *const i32 as *const core::ffi::c_void,
             4,
         );
+        if direct != 0 && attr != 19 {
+            DwmSetWindowAttribute(hwnd, 19, &enabled as *const i32 as *const core::ffi::c_void, 4);
+        }
         let icon = app_icon();
         if icon != 0 {
             SendMessageW(hwnd, WM_SETICON, 0, icon as LPARAM);
@@ -1036,11 +1168,18 @@ pub unsafe fn paint_background(hwnd: HWND) -> LRESULT {
 ///
 /// # Safety
 /// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
-pub unsafe fn ctl_color(message: u32, wparam: WPARAM) -> LRESULT {
+pub unsafe fn ctl_color(message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let p = palette();
     let hdc = wparam as HDC;
     match message {
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            // 只读/禁用 EDIT 的配色消息是 WM_CTLCOLORSTATIC，但外观仍应跟输入框一致。
+            let control = lparam as HWND;
+            if !control.is_null() && unsafe { is_edit_class(control) } {
+                SetTextColor(hdc, p.text);
+                SetBkColor(hdc, p.input_bg);
+                return input_brush() as LRESULT;
+            }
             SetTextColor(hdc, p.text);
             SetBkMode(hdc, TRANSPARENT as i32);
             bg_brush() as LRESULT
@@ -1052,6 +1191,12 @@ pub unsafe fn ctl_color(message: u32, wparam: WPARAM) -> LRESULT {
         }
         _ => 0,
     }
+}
+
+unsafe fn is_edit_class(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 16];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    n > 0 && String::from_utf16_lossy(&buf[..n as usize]).eq_ignore_ascii_case("edit")
 }
 
 pub const DT_LEFT: u32 = 0x0000;
@@ -1089,8 +1234,17 @@ fn scroll_state(hwnd: HWND) -> Option<DialogScroll> {
 
 /// 弹窗所在显示器的工作区尺寸（物理像素）；与 center_window 一样以父窗口为锚点。
 fn dialog_work_area(hwnd: HWND) -> (i32, i32) {
+    // 非 popup 的 owned 顶层窗口用 GetParent 取不到 owner（返回 NULL），
+    // 窗口位于 (0,0) 时会选错显示器；用 GW_OWNER 再退回自身。
     let parent = unsafe { GetParent(hwnd) };
-    let anchor = if parent.is_null() { hwnd } else { parent };
+    let owner = unsafe { GetWindow(hwnd, 4) }; // GW_OWNER
+    let anchor = if !parent.is_null() {
+        parent
+    } else if !owner.is_null() {
+        owner
+    } else {
+        hwnd
+    };
     let monitor = unsafe { MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST) };
     let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -1210,6 +1364,7 @@ pub unsafe fn fit_client_size(hwnd: HWND, client_w: i32, client_h: i32) {
             outer_h,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        theme_control_scrollbars(hwnd);
         GetClientRect(hwnd, &mut cr);
         let view_w = cr.right;
         let view_h = cr.bottom;
@@ -1725,7 +1880,8 @@ unsafe fn draw_edit_cue(hwnd: HWND) {
         return;
     }
     let mut buffer: Vec<u16> = text.encode_utf16().collect();
-    let pad = px(12);
+    // 与 create_input 的 EM_SETMARGINS 左内边距保持一致（10 逻辑像素）。
+    let pad = px(10);
     let mut rect = RECT {
         left: rc.left + pad,
         top: rc.top,
@@ -1784,15 +1940,23 @@ pub unsafe fn bind_enter(hwnd: HWND, command_id: usize) {
 /// # Safety
 /// 调用方必须保证传入的 Win32 句柄/参数有效（HWND/HDC 等为原生窗口或绘图句柄）；无效句柄属于未定义行为。
 pub unsafe fn theme_control_scrollbars(hwnd: HWND) {
-    if !is_dark() {
+    if hwnd.is_null() {
         return;
     }
-    let theme_name: Vec<u16> = "DarkMode_Explorer"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        SetWindowTheme(hwnd, theme_name.as_ptr(), std::ptr::null());
+    if is_dark() {
+        let theme_name: Vec<u16> = "DarkMode_Explorer"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SetWindowTheme(hwnd, theme_name.as_ptr(), std::ptr::null());
+        }
+    } else {
+        // 浅色时显式清掉深色主题，否则从深色切回浅色后滚动条仍是黑的。
+        let empty: [u16; 1] = [0];
+        unsafe {
+            SetWindowTheme(hwnd, empty.as_ptr(), empty.as_ptr());
+        }
     }
 }
 
@@ -1910,11 +2074,15 @@ pub unsafe fn draw_item(lparam: LPARAM) {
         }
     };
 
-    FillRect(dis.hDC, &dis.rcItem, bg_brush());
     let x = dis.rcItem.left;
     let y = dis.rcItem.top;
     let w = dis.rcItem.right - x;
     let h = dis.rcItem.bottom - y;
+    if !GetPropW(dis.hwndItem, button_bg_prop().as_ptr()).is_null() {
+        draw_fill(dis.hDC, x, y, w, h, p.card);
+    } else {
+        FillRect(dis.hDC, &dis.rcItem, bg_brush());
+    }
     round_fill(dis.hDC, x, y, w, h, px(9), border);
     round_fill(dis.hDC, x + px(1), y + px(1), w - px(2), h - px(2), px(8), fill);
 
@@ -2136,6 +2304,8 @@ unsafe fn draw_check(dis: &DRAWITEMSTRUCT, p: &Palette) {
 pub unsafe fn apply_dialog(hwnd: HWND) {
     apply_window(hwnd);
     unsafe {
+        // 弹窗自身的滚动条（fit_client_size 加的 WS_VSCROLL/WS_HSCROLL）也要跟随主题。
+        theme_control_scrollbars(hwnd);
         InvalidateRect(hwnd, std::ptr::null(), 1);
         invalidate_children(hwnd);
     }
@@ -2152,12 +2322,7 @@ unsafe fn invalidate_children(parent: HWND) {
         if n > 0 {
             let class = String::from_utf16_lossy(&buf[..n as usize]);
             if class.eq_ignore_ascii_case("edit") || class.eq_ignore_ascii_case("listbox") {
-                if is_dark() {
-                    theme_control_scrollbars(child);
-                } else {
-                    let none: Vec<u16> = std::iter::once(0).collect();
-                    SetWindowTheme(child, none.as_ptr(), std::ptr::null());
-                }
+                theme_control_scrollbars(child);
             }
         }
         child = GetWindow(child, GW_HWNDNEXT);
@@ -2182,7 +2347,7 @@ pub unsafe fn handle_common(
             Some(0)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
-            Some(ctl_color(message, wparam))
+            Some(ctl_color(message, wparam, lparam))
         }
         0x0115 => handle_scroll_message(hwnd, true, wparam),   // WM_VSCROLL
         0x0114 => handle_scroll_message(hwnd, false, wparam),  // WM_HSCROLL

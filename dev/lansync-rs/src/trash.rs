@@ -92,13 +92,17 @@ impl Trash {
                     continue;
                 }
                 let stamp_name = stamp.file_name().to_string_lossy().into_owned();
-                let deleted_at = stamp
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(0.0);
+                // 优先从时间戳目录名解析删除时间（同一秒内多个条目一致）；
+                // 目录 mtime 会因恢复/删除其中一条文件而被更新，不能作为条目时间。
+                let deleted_at = stamp_time(&stamp_name).unwrap_or_else(|| {
+                    stamp
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0)
+                });
                 let mut found = Vec::new();
                 collect_files(&stamp_path, &stamp_path, &mut found);
                 for relpath in found {
@@ -157,8 +161,11 @@ impl Trash {
                 fs::remove_file(&src).map_err(|e| e.to_string())?;
             }
         }
-        if let Ok(file) = fs::OpenOptions::new().write(true).open(&dest) {
-            let _ = file.set_times(fs::FileTimes::new().set_modified(SystemTime::now()));
+        if let Err(err) = refresh_mtime(&dest) {
+            crate::logging::warn(
+                "lansync.trash",
+                &format!("恢复后刷新修改时间失败（{}）: {err}", dest.display()),
+            );
         }
         // 时间戳目录空了就顺手清掉，避免界面里出现空条目。
         let _ = fs::remove_dir(&stamp_dir);
@@ -217,6 +224,10 @@ impl Trash {
         let cutoff = SystemTime::now()
             .checked_sub(Duration::from_secs((days as u64) * 86_400))
             .unwrap_or(SystemTime::UNIX_EPOCH);
+        let cutoff_secs = cutoff
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
         let mut removed = 0;
         let Ok(folders) = fs::read_dir(&self.root) else {
             return 0;
@@ -232,11 +243,15 @@ impl Trash {
                     if !is_real_dir(&stamp_path) {
                         continue;
                     }
-                    let old = stamp
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .map(|m| m < cutoff)
-                        .unwrap_or(false);
+                    let stamp_name = stamp.file_name().to_string_lossy().into_owned();
+                    let old = match stamp_time(&stamp_name) {
+                        Some(ts) => ts < cutoff_secs,
+                        None => stamp
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .map(|m| m < cutoff)
+                            .unwrap_or(false),
+                    };
                     if old && fs::remove_dir_all(&stamp_path).is_ok() {
                         removed += 1;
                     }
@@ -246,6 +261,30 @@ impl Trash {
         }
         removed
     }
+}
+
+/// 解析回收区时间戳目录名 `YYYYMMDD-HHMMSS`（本地时间）为秒。
+fn stamp_time(stamp: &str) -> Option<f64> {
+    let naive = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?;
+    let local = naive.and_local_timezone(Local).single()?;
+    Some(local.timestamp() as f64)
+}
+
+/// 刷新恢复文件的 mtime。只读文件不能以 write 模式打开，Windows 上用
+/// FILE_WRITE_ATTRIBUTES 权限打开句柄后调用 SetFileTime。
+fn refresh_mtime(path: &Path) -> std::io::Result<()> {
+    let file = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().access_mode(0x0100).open(path)?
+        }
+        #[cfg(not(windows))]
+        {
+            fs::OpenOptions::new().write(true).open(path)?
+        }
+    };
+    file.set_times(fs::FileTimes::new().set_modified(SystemTime::now()))
 }
 
 /// 自下而上删除空目录；只调用非递归 `remove_dir`，遇到非空或失败即停。

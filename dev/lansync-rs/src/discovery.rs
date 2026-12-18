@@ -3,7 +3,7 @@
 //! 用线程 + 阻塞 socket，而不是事件循环：Windows 上组播选项差异较多，
 //! 线程模型更容易做“绑定失败就降级为仅手动对端”的确定性处理。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -91,7 +91,11 @@ impl DiscoveryService {
                     "INFO",
                     &format!("发现服务已启动：组播 {}:{}", group, port),
                 );
-                let mut known: HashSet<String> = HashSet::new();
+                // 每个设备最近一次单播回执时间：对端重启后重新发 announce 也能及时回应，
+                // 同时保留节流避免每个包都回；过期条目定期清理。
+                let mut replied: HashMap<String, f64> = HashMap::new();
+                // 发现包 nonce → (来源 IP, 首次见到时间)：同一报文从别的 IP 重放直接丢弃。
+                let mut seen_nonces: HashMap<[u8; 12], (std::net::IpAddr, f64)> = HashMap::new();
                 let mut last_sent = 0.0f64;
                 while !stop.load(Ordering::SeqCst) {
                     let now = now_secs();
@@ -114,19 +118,53 @@ impl DiscoveryService {
                     let mut buf = [0u8; 65535];
                     match udp.recv_from(&mut buf) {
                         Ok((size, addr)) => {
-                            if let Some((device_id, peer)) =
-                                parse_announce(&buf[..size], &addr, &host_for_thread)
-                            {
-                                host_for_thread.note_peer(&peer, Some(&addr.ip().to_string()));
-                                if known.insert(device_id) {
-                                    // 单播回执，加速双向发现（有些交换机不转发未知组播）。
-                                    if let Some(reply) = payload(&host_for_thread) {
-                                        let _ = udp.send_to(
-                                            &reply,
-                                            (addr.ip(), port as u16),
-                                        );
+                            let data = &buf[..size];
+                            let header = WIRE_MAGIC.len() + WIRE_NONCE_LEN;
+                            let replay = if size >= header && &data[..WIRE_MAGIC.len()] == WIRE_MAGIC {
+                                let mut nonce = [0u8; 12];
+                                nonce.copy_from_slice(&data[WIRE_MAGIC.len()..header]);
+                                let now2 = now_secs();
+                                match seen_nonces.get(&nonce) {
+                                    Some((first_ip, at)) if now2 - *at <= 330.0 => {
+                                        *first_ip != addr.ip()
+                                    }
+                                    _ => {
+                                        seen_nonces.insert(nonce, (addr.ip(), now2));
+                                        false
                                     }
                                 }
+                            } else {
+                                false
+                            };
+                            if !replay {
+                                if let Some((device_id, peer)) =
+                                    parse_announce(data, &addr, &host_for_thread)
+                                {
+                                    host_for_thread.note_peer(&peer, Some(&addr.ip().to_string()));
+                                    let now2 = now_secs();
+                                    let due = replied
+                                        .get(&device_id)
+                                        .map(|last| now2 - *last >= 5.0)
+                                        .unwrap_or(true);
+                                    if due {
+                                        replied.insert(device_id.clone(), now2);
+                                        // 单播回执，加速双向发现（有些交换机不转发未知组播）。
+                                        if let Some(reply) = payload(&host_for_thread) {
+                                            let _ = udp.send_to(
+                                                &reply,
+                                                (addr.ip(), port as u16),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if seen_nonces.len() > 2048 {
+                                let now2 = now_secs();
+                                seen_nonces.retain(|_, (_, at)| now2 - *at <= 330.0);
+                            }
+                            if replied.len() > 256 {
+                                let now2 = now_secs();
+                                replied.retain(|_, at| now2 - *at <= 3600.0);
                             }
                         }
                         Err(err)

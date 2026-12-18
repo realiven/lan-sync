@@ -107,12 +107,20 @@ const SHORTCUT_MARKER: &str = ".shortcut-created";
 /// 仅在用户交互模式调用；服务/后台启动不碰桌面。
 pub fn ensure_on_start(data_dir: &Path) -> Result<Option<PathBuf>> {
     let marker = data_dir.join(SHORTCUT_MARKER);
-    if marker.exists() {
-        return Ok(None);
+    let exe = std::env::current_exe()?;
+    if let Ok(saved) = std::fs::read_to_string(&marker) {
+        // 标记记录创建时的 exe 路径：路径没变就尊重用户是否手动删过图标；
+        // 便携目录被移动/复制导致 exe 路径变化时自动修复快捷方式目标。
+        let saved = saved.trim();
+        // 旧版标记文件只写 "1"：继续尊重用户已处理过图标的选择；
+        // 新版标记记录创建时的 exe 路径，路径没变才跳过。
+        if saved == "1" || saved == exe.to_string_lossy() {
+            return Ok(None);
+        }
     }
     let lnk = create_with_icon(data_dir)?;
     // 标记写失败不影响快捷方式；下次启动会再试一次。
-    let _ = std::fs::write(&marker, b"1\n");
+    let _ = std::fs::write(&marker, exe.to_string_lossy().as_bytes());
     Ok(Some(lnk))
 }
 

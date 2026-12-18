@@ -270,9 +270,16 @@ impl FrameReader {
         if length as usize > self.max_frame {
             return Err(ProtocolError::FrameTooLarge(length));
         }
-        let mut payload = vec![0u8; length as usize];
-        if length > 0 {
-            self.read_exact_cancellable(&mut payload)?;
+        // 不按声明长度一次性预分配（未认证对端可声明 128MB 却一个字节都不发）；
+        // 只按实际到达的数据分块增长，减少空连接造成的内存放大。
+        let mut payload: Vec<u8> = Vec::with_capacity((length as usize).min(64 * 1024));
+        let mut remaining = length as usize;
+        while remaining > 0 {
+            let chunk = remaining.min(64 * 1024);
+            let start = payload.len();
+            payload.resize(start + chunk, 0);
+            self.read_exact_cancellable(&mut payload[start..])?;
+            remaining -= chunk;
         }
         if let Some(cipher) = &mut self.cipher {
             // 把 9 字节明文帧头当作 AAD 认证，防止 kind/sid 被篡改。
@@ -328,6 +335,12 @@ impl FrameWriter {
 
     pub fn enable_cipher(&mut self, cipher: SessionCipher) {
         self.cipher = Some(cipher);
+    }
+
+    /// 握手阶段把写超时收紧到握手期限，避免大 challenge 写入卡满 60 秒。
+    pub fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
+        self.inner.get_ref().set_write_timeout(Some(timeout))?;
+        Ok(())
     }
 
     pub fn write_json(&mut self, value: &Value, gz: bool) -> io::Result<()> {
@@ -526,6 +539,22 @@ pub fn new_nonce() -> String {
     hex::encode(random_bytes(16))
 }
 
+/// 远端传来的文本（握手错误原因、设备名等）进入日志/界面/状态前必须截断并去掉控制字符，
+/// 防止对端用超长字符串或换行伪造日志、撑爆事件流。
+pub fn clean_remote_text(raw: &str, fallback: &str, limit: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(limit)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub struct HandshakeParams<'a> {
     pub secret: &'a str,
     pub device_id: &'a str,
@@ -549,6 +578,7 @@ pub fn client_handshake(
     reader.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     reader.set_max_frame(HANDSHAKE_MAX_FRAME);
     reader.set_deadline(Some(Instant::now() + HANDSHAKE_TIMEOUT));
+    writer.set_write_timeout(HANDSHAKE_TIMEOUT)?;
     let client_nonce = new_nonce();
     let client_pub = local_public_hex(params.device_key)?;
     let hello = json!({
@@ -570,13 +600,16 @@ pub fn client_handshake(
     let challenge = reader.read_json()?;
     let kind = get_str(&challenge, "type");
     if kind == "error" {
-        return Err(ProtocolError::Auth(
-            non_empty(&get_str(&challenge, "message"), "peer rejected"),
-        ));
+        return Err(ProtocolError::Auth(clean_remote_text(
+            &get_str(&challenge, "message"),
+            "对端拒绝了握手",
+            200,
+        )));
     }
     if kind != "challenge" {
         return Err(ProtocolError::Protocol(format!(
-            "unexpected handshake message: {kind}"
+            "unexpected handshake message: {}",
+            clean_remote_text(&kind, "?", 32)
         )));
     }
     if get_i64(&challenge, "protocol") != PROTOCOL_VERSION {
@@ -590,7 +623,9 @@ pub fn client_handshake(
         ));
     }
     let peer_max = get_i64(&challenge, "protocol_max");
-    let session_version = negotiate_version(peer_max);
+    // signed-v2 握手是 1.0.x 引入的，必然支持共享邀请（v4+）；不允许声称
+    // protocol_max<4 把自己伪装成旧协议来绕过共享授权流程。
+    let session_version = negotiate_version(peer_max).max(PROTOCOL_SHARE);
     let peer_id = get_str(&challenge, "device_id");
     let peer_pub = get_str(&challenge, "device_pub").to_lowercase();
     if peer_id.is_empty() || peer_id == params.device_id || peer_pub.is_empty() {
@@ -630,15 +665,16 @@ pub fn client_handshake(
     )?;
     let welcome = reader.read_json()?;
     if get_str(&welcome, "type") == "error" {
-        return Err(ProtocolError::Auth(non_empty(
+        return Err(ProtocolError::Auth(clean_remote_text(
             &get_str(&welcome, "message"),
             "authentication failed",
+            200,
         )));
     }
     if get_str(&welcome, "type") != "welcome" {
         return Err(ProtocolError::Protocol(format!(
             "unexpected handshake message: {}",
-            get_str(&welcome, "type")
+            clean_remote_text(&get_str(&welcome, "type"), "?", 32)
         )));
     }
     if get_str(&welcome, "device_id") != peer_id
@@ -655,6 +691,7 @@ pub fn client_handshake(
     reader.set_deadline(None);
     reader.set_max_frame(MAX_FRAME);
     reader.set_read_timeout(Some(READ_TIMEOUT))?;
+    writer.set_write_timeout(Duration::from_secs(60))?;
     let server_nonce = get_str(&challenge, "nonce");
     let context = session_context(&stage2);
     reader.enable_cipher(SessionCipher::derive_with_context(
@@ -673,7 +710,7 @@ pub fn client_handshake(
     ));
     Ok(PeerInfo {
         device_id: peer_id,
-        device_name: non_empty(&get_str(&challenge, "device_name"), "peer"),
+        device_name: clean_remote_text(&get_str(&challenge, "device_name"), "peer", 64),
         device_pub: peer_pub,
         address: params.address.to_string(),
         sync_port: get_i64(&challenge, "sync_port"),
@@ -692,6 +729,7 @@ pub fn server_handshake(
     reader.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     reader.set_max_frame(HANDSHAKE_MAX_FRAME);
     reader.set_deadline(Some(Instant::now() + HANDSHAKE_TIMEOUT));
+    writer.set_write_timeout(HANDSHAKE_TIMEOUT)?;
     let hello = reader.read_json()?;
     if get_str(&hello, "type") != "hello" {
         let _ = writer.write_json(&json!({"type": "error", "message": "expected hello"}), false);
@@ -716,7 +754,8 @@ pub fn server_handshake(
         ));
     }
     let peer_max = get_i64(&hello, "protocol_max");
-    let session_version = negotiate_version(peer_max);
+    // 同客户端：signed-v2 对端一律按 v4+ 处理，堵住伪造低版本绕过共享邀请。
+    let session_version = negotiate_version(peer_max).max(PROTOCOL_SHARE);
     let peer_id = get_str(&hello, "device_id");
     let client_nonce = get_str(&hello, "nonce");
     let client_pub = get_str(&hello, "device_pub").to_lowercase();
@@ -814,6 +853,7 @@ pub fn server_handshake(
     reader.set_deadline(None);
     reader.set_max_frame(MAX_FRAME);
     reader.set_read_timeout(Some(READ_TIMEOUT))?;
+    writer.set_write_timeout(Duration::from_secs(60))?;
     let context = session_context(&stage2);
     reader.enable_cipher(SessionCipher::derive_with_context(
         params.secret,
@@ -831,7 +871,7 @@ pub fn server_handshake(
     ));
     Ok(PeerInfo {
         device_id: peer_id,
-        device_name: non_empty(&get_str(&hello, "device_name"), "peer"),
+        device_name: clean_remote_text(&get_str(&hello, "device_name"), "peer", 64),
         device_pub: client_pub,
         address: params.address.to_string(),
         sync_port: get_i64(&hello, "sync_port"),
@@ -886,14 +926,6 @@ fn digest_map(value: &Value) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
-fn non_empty(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,6 +937,17 @@ mod tests {
             hmac_hex("secret", "server-mac-v2", "abc"),
             "8a082292ea24a95c9c48dfbd1c4d371aed955efa79503234f7b335c8775efa85"
         );
+    }
+
+    #[test]
+    fn clean_remote_text_strips_control_and_truncates() {
+        // 对端可用换行伪造日志行：控制字符必须去掉。
+        assert_eq!(clean_remote_text("ok\r\nINFO 伪造", "fallback", 64), "okINFO 伪造");
+        assert_eq!(clean_remote_text("  \t\n ", "fallback", 64), "fallback");
+        assert_eq!(clean_remote_text("abcdef", "fallback", 3), "abc");
+        // 中文按字符截断，不产生半个 UTF-8。
+        assert_eq!(clean_remote_text("中文设备名", "fallback", 2), "中文");
+        assert_eq!(clean_remote_text("", "未知", 10), "未知");
     }
 
     #[test]

@@ -198,6 +198,9 @@ fn dial(
             .map_err(ProtocolError::Auth)?;
         if cfg.device_id.as_str() > peer.device_id.as_str() {
             // 对端才是合法发起方；本次连接作废，等它来连。
+            // 但仍要记下对端地址：如果本机只有手动对端、对端并不认识我们，
+            // 记录下来后对方服务器也会在拒绝方向时记录本机地址并主动回连。
+            host.note_peer(&peer, Some(address));
             return Ok(());
         }
         host.note_peer(&peer, Some(address));

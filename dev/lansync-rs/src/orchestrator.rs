@@ -31,7 +31,7 @@ use crate::trash::Trash;
 use crate::updater;
 use crate::util::{cleanup_stale_temp, now_secs, safe_join};
 
-const ONLINE_WINDOW: f64 = 45.0;
+const ONLINE_WINDOW: f64 = 90.0;
 const PEER_PUBLISH_INTERVAL: f64 = 1.5;
 
 /// 可被唤醒的定时等待（扫描循环 / 拨号循环共用）。
@@ -113,22 +113,31 @@ struct PeerRuntime {
 }
 
 impl PeerRuntime {
+    /// 仅按时间窗口判断（最近握手/会话活动 90 秒内）。是否“当前正在会话”
+    /// 由调用方结合 `State::sessions` 判断，见 `peer_is_online`。
     fn online(&self) -> bool {
         now_secs() - self.last_seen.max(self.connected_at) < ONLINE_WINDOW
     }
 
-    fn public(&self) -> Value {
+    fn public(&self, online: bool) -> Value {
         json!({
             "device_id": self.device_id,
             "name": self.name,
             "address": self.address,
             "port": self.port,
             "folders": self.folders,
-            "online": self.online(),
+            "online": online,
             "last_seen": self.last_seen,
             "protocol": self.protocol,
         })
     }
+}
+
+/// 对端是否在线：最近握手/会话活动在 90 秒窗口内，**或**当前正与该对端
+/// 会话。同步长会话可能超过 90 秒，只看时间窗口会把正在传输的对端显示成
+/// 离线，长会话结束后 90 秒内也可能误判为离线。
+fn peer_is_online(state: &State, runtime: &PeerRuntime) -> bool {
+    runtime.online() || state.sessions.contains(&runtime.device_id)
 }
 
 #[derive(Clone, Default)]
@@ -203,6 +212,10 @@ pub struct Orchestrator {
     last_update_check: Mutex<f64>,
     update_check_running: AtomicBool,
     apply_running: AtomicBool,
+    /// 握手摘要缓存：未认证连接也会请求各文件夹 digest/分桶摘要，缓存后
+    /// 重复连接不再全表扫描 SQLite；任何台账写入都会清空对应文件夹的缓存。
+    digest_cache: Mutex<HashMap<String, String>>,
+    bucket_digest_cache: Mutex<HashMap<String, HashMap<String, String>>>,
 }
 
 impl Orchestrator {
@@ -236,7 +249,11 @@ impl Orchestrator {
                     device_id: peer.device_id,
                     name: display_name,
                     address: peer.address,
-                    port: state_sync_port,
+                    port: if peer.sync_port > 0 {
+                        peer.sync_port
+                    } else {
+                        state_sync_port
+                    },
                     folders: Vec::new(),
                     last_seen: peer.last_seen,
                     connected_at: 0.0,
@@ -309,6 +326,8 @@ impl Orchestrator {
             last_update_check: Mutex::new(0.0),
             update_check_running: AtomicBool::new(false),
             apply_running: AtomicBool::new(false),
+            digest_cache: Mutex::new(HashMap::new()),
+            bucket_digest_cache: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -377,24 +396,34 @@ impl Orchestrator {
             path = exports_dir.join(format!("lansync-log-{stamp}-{index}.txt"));
             index += 1;
         }
-        let log_path = log_dir.join("lansync.log");
-        let content = match std::fs::read_to_string(&log_path) {
-            Ok(text) if !text.trim().is_empty() => text,
-            _ => {
-                // 日志文件还不可用时，退回导出界面环形缓冲里的活动日志。
-                let logs = self.logs.lock().unwrap();
-                logs.iter()
-                    .map(|entry| {
-                        format!(
-                            "{} {:<7} {}\n",
-                            entry.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                            entry.get("level").and_then(|v| v.as_str()).unwrap_or("INFO"),
-                            entry.get("message").and_then(|v| v.as_str()).unwrap_or("")
-                        )
-                    })
-                    .collect::<String>()
+        // 按时间顺序拼接轮转备份（.3 最旧、.1 最新）和当前日志，避免导出的
+        // 报告只剩最后一小段而看不到出错前的上下文。
+        let mut content = String::new();
+        for name in ["lansync.log.3", "lansync.log.2", "lansync.log.1", "lansync.log"] {
+            if let Ok(text) = std::fs::read_to_string(log_dir.join(name)) {
+                if !text.trim().is_empty() {
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    content.push_str(&text);
+                }
             }
-        };
+        }
+        if content.trim().is_empty() {
+            // 日志文件还不可用时，退回导出界面环形缓冲里的活动日志。
+            let logs = self.logs.lock().unwrap();
+            content = logs
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{} {:<7} {}\n",
+                        entry.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        entry.get("level").and_then(|v| v.as_str()).unwrap_or("INFO"),
+                        entry.get("message").and_then(|v| v.as_str()).unwrap_or("")
+                    )
+                })
+                .collect::<String>();
+        }
         std::fs::write(&path, content.as_bytes())?;
         Ok(path.to_string_lossy().into_owned())
     }
@@ -761,6 +790,9 @@ impl Orchestrator {
                 self.scan_changed.store(true, Ordering::Relaxed);
                 self.store
                     .upsert_files(&folder.id, &manifest_as_records(&result.manifest))?;
+                // 只清握手摘要；扫描摘要刚在上面更新，不能再清，否则下一轮
+                // 会误判“有变化”并反复唤醒拨号器。
+                self.invalidate_digest_caches(&folder.id);
             }
             (changed, skip_changed, error_changed)
         };
@@ -800,6 +832,7 @@ impl Orchestrator {
                     }
                     if let Some(record) = records.get(rel) {
                         let _ = self.store.add_tombstone(&folder.id, rel, &record.hash, None);
+                        self.invalidate_digest_caches(&folder.id);
                         let _ = self.store.add_history(
                             &folder.id,
                             rel,
@@ -827,11 +860,14 @@ impl Orchestrator {
         let current: BTreeSet<String> = result.dirs.keys().cloned().collect();
         if let Err(err) = self.store.upsert_dirs(&folder.id, &current) {
             self.log("WARNING", &format!("[{}] 目录台账写入失败: {err}", folder.name));
+        } else {
+            self.invalidate_digest_caches(&folder.id);
         }
         if let Ok(tombs) = self.store.list_dir_tombstones(&folder.id) {
             for rel in &current {
                 if tombs.contains_key(rel) {
                     let _ = self.store.remove_dir_tombstone(&folder.id, rel);
+                    self.invalidate_digest_caches(&folder.id);
                 }
             }
         }
@@ -851,6 +887,7 @@ impl Orchestrator {
             }
             let _ = self.store.add_dir_tombstone(&folder.id, rel, None);
             let _ = self.store.delete_dir(&folder.id, rel);
+            self.invalidate_digest_caches(&folder.id);
             let _ = self.store.add_history(
                 &folder.id,
                 rel,
@@ -931,14 +968,13 @@ impl Orchestrator {
     fn folder_views(&self) -> Vec<Value> {
         let folders = self.cfg.read().unwrap().folders.clone();
         let activity = self.items.folder_activity();
-        let peers: Vec<PeerRuntime> = self
-            .state
-            .lock()
-            .unwrap()
-            .peers
-            .values()
-            .cloned()
-            .collect();
+        let (peers, sessions): (Vec<PeerRuntime>, HashSet<String>) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.peers.values().cloned().collect(),
+                st.sessions.clone(),
+            )
+        };
         let scan_states: HashMap<String, ScanState> = self
             .state
             .lock()
@@ -953,13 +989,16 @@ impl Orchestrator {
                 .iter()
                 .filter(|rt| {
                     rt.folders.contains(&folder.id)
-                        && rt.online()
+                        && (rt.online() || sessions.contains(&rt.device_id))
                         && folder.allows(&rt.device_id)
                 })
                 .collect();
             let last_sync = self.store.get_last_sync(&folder.id).unwrap_or(0.0);
             let conflicts = self.store.count_conflicts(&folder.id).unwrap_or(0);
-            let status = if !scan.last_error.is_empty() {
+            let status = if !folder.enabled {
+                // 暂停状态优先于错误/扫描态：已暂停的文件夹不应一直显示红色报错。
+                "paused"
+            } else if !scan.last_error.is_empty() {
                 "error"
             } else if act.0 > 0 {
                 "syncing"
@@ -968,8 +1007,6 @@ impl Orchestrator {
                 // 反复在「扫描中 / 待同步」之间闪。只有首次建立索引时才
                 // 展示扫描态，之后扫描静默进行，状态保持稳定。
                 "scanning"
-            } else if !folder.enabled {
-                "paused"
             } else if matched.is_empty() {
                 "offline"
             } else if last_sync > 0.0 {
@@ -1002,11 +1039,18 @@ impl Orchestrator {
     }
 
     fn peers_view(&self) -> Vec<Value> {
-        let (peers, errors): (Vec<PeerRuntime>, HashMap<String, String>) = {
+        let (peers, errors, sessions): (Vec<PeerRuntime>, HashMap<String, String>, HashSet<String>) = {
             let state = self.state.lock().unwrap();
-            (state.peers.values().cloned().collect(), state.peer_errors.clone())
+            (
+                state.peers.values().cloned().collect(),
+                state.peer_errors.clone(),
+                state.sessions.clone(),
+            )
         };
-        let mut out: Vec<Value> = peers.iter().map(|rt| rt.public()).collect();
+        let mut out: Vec<Value> = peers
+            .iter()
+            .map(|rt| rt.public(rt.online() || sessions.contains(&rt.device_id)))
+            .collect();
         for peer in &mut out {
             let key = format!(
                 "{}:{}",
@@ -1164,8 +1208,13 @@ impl Orchestrator {
     ) -> Result<Value> {
         let folder = {
             let mut cfg = self.cfg.write().unwrap();
+            let backup = cfg.folders.clone();
             let folder = cfg.add_folder(path, name, folder_id)?;
-            cfg.save()?;
+            if let Err(err) = cfg.save() {
+                // 保存失败时回滚内存里的配置，避免出现“返回错误但界面已多出文件夹”。
+                cfg.folders = backup;
+                return Err(err);
+            }
             folder
         };
         {
@@ -1231,11 +1280,22 @@ impl Orchestrator {
     pub fn remove_folder(&self, folder_id: &str) -> bool {
         let removed_folder = {
             let mut cfg = self.cfg.write().unwrap();
+            let backup = cfg.folders.clone();
             let Some(folder) = cfg.folder(folder_id).cloned() else {
                 return false;
             };
             cfg.remove_folder(folder_id);
-            let _ = cfg.save();
+            if let Err(err) = cfg.save() {
+                // 配置没写成功时不能删同步台账：否则磁盘上文件夹还在、台账已清空，
+                // 下次启动会把它当新目录重新扫描并向对端传播一批删除。
+                cfg.folders = backup;
+                drop(cfg);
+                self.log(
+                    "ERROR",
+                    &format!("移除文件夹失败：无法保存配置（{err}）"),
+                );
+                return false;
+            }
             folder
         };
         let _ = self.store.forget_folder(folder_id);
@@ -1260,6 +1320,7 @@ impl Orchestrator {
     pub fn update_folder(&self, folder_id: &str, patch: &Value) -> Result<Value> {
         let folder = {
             let mut cfg = self.cfg.write().unwrap();
+            let backup = cfg.clone();
             let mut cleared: Vec<String> = Vec::new();
             let mut notices: Vec<(String, String)> = Vec::new();
             let snapshot = {
@@ -1326,7 +1387,10 @@ impl Orchestrator {
             for (peer, kind) in notices {
                 add_share_notice(&mut cfg, folder_id, &peer, &kind);
             }
-            cfg.save()?;
+            if let Err(err) = cfg.save() {
+                *cfg = backup;
+                return Err(err);
+            }
             snapshot
         };
         self.publish_folders(true);
@@ -1388,6 +1452,7 @@ impl Orchestrator {
             });
         let folder = {
             let mut cfg = self.cfg.write().unwrap();
+            let backup = cfg.clone();
             if cfg.folder(folder_id).is_none() {
                 let path = path
                     .map(str::trim)
@@ -1406,7 +1471,10 @@ impl Orchestrator {
             cfg.share_offers
                 .retain(|offer| !(offer.folder_id == folder_id && offer.peer_id == peer_id));
             add_share_notice(&mut cfg, folder_id, peer_id, "accept");
-            cfg.save()?;
+            if let Err(err) = cfg.save() {
+                *cfg = backup;
+                return Err(err);
+            }
             snapshot
         };
         self.log(
@@ -1423,6 +1491,7 @@ impl Orchestrator {
 
     pub fn reject_share(&self, folder_id: &str, peer_id: &str) -> Result<()> {
         let mut cfg = self.cfg.write().unwrap();
+        let backup = cfg.clone();
         let before = cfg.share_offers.len();
         cfg.share_offers
             .retain(|offer| !(offer.folder_id == folder_id && offer.peer_id == peer_id));
@@ -1430,7 +1499,10 @@ impl Orchestrator {
             return Err(anyhow!("共享邀请不存在或已处理"));
         }
         add_share_notice(&mut cfg, folder_id, peer_id, "reject");
-        cfg.save()?;
+        if let Err(err) = cfg.save() {
+            *cfg = backup;
+            return Err(err);
+        }
         drop(cfg);
         self.publish_shares();
         Ok(())
@@ -1473,7 +1545,10 @@ impl Orchestrator {
             if let Some(name) = patch.get("device_name").and_then(|v| v.as_str()) {
                 let name = name.trim();
                 if !name.is_empty() {
-                    next.device_name = name.chars().take(32).collect();
+                    // 与启动加载走同一套清洗：非法文件名字符/控制字符在保存时
+                    // 就替换掉，而不是重启后才悄悄变样。
+                    next.device_name =
+                        crate::identity::sanitize_device_name(name).chars().take(32).collect();
                 }
             }
             if let Some(value) = patch.get("scan_interval").and_then(|v| v.as_f64()) {
@@ -1672,6 +1747,14 @@ impl Orchestrator {
             if folder.id.contains('/') || folder.id.contains('\\') {
                 return Err(anyhow!("配置里的文件夹标识不合法：{}", folder.id));
             }
+            // 与「接受共享邀请」保持同一判定：未规范化的标识（大写/空格/中文等）
+            // 导入后永远收不到对端邀请，直接拒绝并提示用户修正。
+            if normalize_folder_id(&folder.id) != folder.id {
+                return Err(anyhow!(
+                    "配置里的文件夹标识不规范（应为小写字母、数字、点、下划线或连字符）：{}",
+                    folder.id
+                ));
+            }
             // Windows 文件系统与回收区目录大小写不敏感，仅大小写不同的 id 会互相覆盖。
             if !seen_ids.insert(folder.id.to_lowercase()) {
                 return Err(anyhow!("配置里有重复的文件夹 id：{}", folder.id));
@@ -1751,6 +1834,13 @@ impl Orchestrator {
             cfg.save()?;
             cfg.folders.clone()
         };
+        // 导入后配置里已不存在的旧文件夹：连同它们的台账一起清掉，避免以后
+        // 重新添加同一 id 时继承旧文件记录和墓碑。
+        for old_id in old_paths.keys() {
+            if !new_folders.iter().any(|folder| &folder.id == old_id) {
+                let _ = self.store.forget_folder(old_id);
+            }
+        }
         // 同 id 但路径变了（或全新 id）时清掉旧台账，避免新目录扫描把旧台账
         // 当成“全部被删”而向对端传播成批墓碑。
         for folder in &new_folders {
@@ -1811,7 +1901,7 @@ impl Orchestrator {
         let Some((address, port)) = parse_peer_address(entry, default_port) else {
             return Err(anyhow!("格式应为 IP:端口"));
         };
-        let text = format!("{address}:{port}");
+        let text = format_peer_address(&address, port);
         let mut cfg = self.cfg.write().unwrap();
         if !cfg.manual_peers.contains(&text) {
             cfg.manual_peers.push(text);
@@ -1846,13 +1936,6 @@ impl Orchestrator {
                         let _ = this.ensure_manifest(&folder);
                     });
                 self.track_scan_thread(handle);
-            }
-        }
-        {
-            let mut state = self.state.lock().unwrap();
-            let target = now_secs() - 5.0;
-            for peer in state.peers.values_mut() {
-                peer.last_seen = peer.last_seen.max(target);
             }
         }
         self.wake.notify();
@@ -2036,6 +2119,11 @@ impl Orchestrator {
             },
             None => PathBuf::from(&folder.path),
         };
+        // 目标已被删除/移走时不能直接调 explorer：spawn explorer 本身几乎总是
+        // 成功，界面会误报“已打开”，实际弹出一个无关的“此电脑/文档”窗口。
+        if !target.exists() {
+            return false;
+        }
         let result = if target.is_file() {
             std::process::Command::new("explorer.exe")
                 .arg(format!("/select,{}", target.to_string_lossy()))
@@ -2126,8 +2214,9 @@ impl Orchestrator {
             .spawn(move || {
                 // worker 内若发生 panic（release 为 unwind），必须落一个失败终态，
                 // 否则 update_job 永远停在 running=true、apply_running 永远占位。
-                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    this.apply_update_worker(version);
+                let worker = Arc::clone(&this);
+                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    worker.apply_update_worker(version);
                 }))
                 .is_err();
                 if failed {
@@ -2155,7 +2244,7 @@ impl Orchestrator {
         Ok(job)
     }
 
-    fn apply_update_worker(&self, version: String) {
+    fn apply_update_worker(self: &Arc<Self>, version: String) {
         let result = (|| -> Result<()> {
             let (repo, data_dir, mode, ui_port) = {
                 let cfg = self.cfg.read().unwrap();
@@ -2273,6 +2362,38 @@ impl Orchestrator {
                 device_id,
                 wait_seconds: 90,
             })?;
+            let me = Arc::clone(self);
+            let watch_dir = data_dir.clone();
+            let _ = std::thread::Builder::new()
+                .name("lansync-update-watch".into())
+                .spawn(move || {
+                    // 正常情况下本进程马上退出，这个线程随进程一起结束。
+                    // 只有旧进程因某种原因没能退出、脚本超时取消时，本进程还在跑：
+                    // 轮询脚本落盘的终态，把界面从「96% 进行中」恢复成可重试的失败态。
+                    for _ in 0..240 {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        if me.stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let Some(status) = appupdate::read_status(&watch_dir) else {
+                            continue;
+                        };
+                        if status.get("done").and_then(|v| v.as_bool()) != Some(true) {
+                            continue;
+                        }
+                        if status.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                            return;
+                        }
+                        let detail = status
+                            .get("detail")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("更新脚本已退出，但旧程序没有退出")
+                            .to_string();
+                        me.apply_running.store(false, Ordering::SeqCst);
+                        me.job_set("更新失败", 100.0, &format!("✗ {detail}"), false, &detail);
+                        return;
+                    }
+                });
             self.job_set(
                 "正在重启并替换程序",
                 96.0,
@@ -2388,6 +2509,23 @@ impl Orchestrator {
         updater::can_self_update()
     }
 
+    /// 只拷贝更新任务状态，供更新面板 500ms 轮询使用（不构造整份快照）。
+    pub fn update_job_snapshot(&self) -> Value {
+        self.update_job.lock().unwrap().clone().unwrap_or(Value::Null)
+    }
+
+    /// 只拷贝最近一次检查更新的结果。
+    pub fn update_info_snapshot(&self) -> Value {
+        self.update_info.lock().unwrap().clone().unwrap_or(json!({}))
+    }
+
+    /// 清握手摘要缓存（不碰扫描摘要）：扫描循环自己的台账写入用它即可，
+    /// 否则会把自己的扫描摘要也清掉，下一轮误判“有变化”并反复唤醒拨号器。
+    fn invalidate_digest_caches(&self, folder_id: &str) {
+        self.digest_cache.lock().unwrap().remove(folder_id);
+        self.bucket_digest_cache.lock().unwrap().remove(folder_id);
+    }
+
     fn announce(&self) {
         if let Some(discovery) = self.discovery.lock().unwrap().as_ref() {
             discovery.announce_now();
@@ -2435,14 +2573,47 @@ impl SyncHost for Orchestrator {
     }
 
     fn folder_digest(&self, folder_id: &str) -> Result<String> {
-        self.store.folder_digest(folder_id)
+        // 握手在未认证前就会调用它；重复连接不应每次都做全表扫描。
+        if let Some(cached) = self
+            .digest_cache
+            .lock()
+            .unwrap()
+            .get(folder_id)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let digest = self.store.folder_digest(folder_id)?;
+        let mut cache = self.digest_cache.lock().unwrap();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(folder_id.to_string(), digest.clone());
+        Ok(digest)
     }
 
     fn bucket_digests(&self, folder_id: &str) -> Result<HashMap<String, String>> {
-        self.store.folder_bucket_digests(folder_id)
+        if let Some(cached) = self
+            .bucket_digest_cache
+            .lock()
+            .unwrap()
+            .get(folder_id)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let digests = self.store.folder_bucket_digests(folder_id)?;
+        let mut cache = self.bucket_digest_cache.lock().unwrap();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(folder_id.to_string(), digests.clone());
+        Ok(digests)
     }
 
     fn invalidate_scan_digest(&self, folder_id: &str) {
+        self.digest_cache.lock().unwrap().remove(folder_id);
+        self.bucket_digest_cache.lock().unwrap().remove(folder_id);
         if let Some(scan) = self.state.lock().unwrap().scan_state.get_mut(folder_id) {
             scan.digest.clear();
         }
@@ -2619,7 +2790,16 @@ impl SyncHost for Orchestrator {
             .is_some_and(|folder| folder.allows(device_id));
         if already_allowed {
             // 已经接受过：回一条 accept，让对方停止重发邀请。
+            // 对方可能反复广播邀请，通知已存在时不再重复写盘。
             let mut cfg = self.cfg.write().unwrap();
+            let exists = cfg.share_notices.iter().any(|notice| {
+                notice.folder_id == folder_id
+                    && notice.peer_id == device_id
+                    && notice.kind == "accept"
+            });
+            if exists {
+                return;
+            }
             add_share_notice(&mut cfg, folder_id, device_id, "accept");
             let _ = cfg.save();
             return;
@@ -2637,6 +2817,18 @@ impl SyncHost for Orchestrator {
             return;
         }
         let mut cfg = self.cfg.write().unwrap();
+        let offer_name: String = name.chars().take(60).collect();
+        let offer_peer_name: String = device_name.chars().take(60).collect();
+        let unchanged = cfg.share_offers.iter().any(|offer| {
+            offer.folder_id == folder_id
+                && offer.peer_id == device_id
+                && offer.name == offer_name
+                && offer.peer_name == offer_peer_name
+        });
+        if unchanged {
+            // 同一条待处理邀请反复到达：不重复写配置、不重复刷日志。
+            return;
+        }
         cfg.share_offers
             .retain(|offer| !(offer.folder_id == folder_id && offer.peer_id == device_id));
         if cfg.share_offers.len() >= 64 {
@@ -2644,9 +2836,9 @@ impl SyncHost for Orchestrator {
         }
         cfg.share_offers.push(ShareOffer {
             folder_id: folder_id.to_string(),
-            name: name.chars().take(60).collect(),
+            name: offer_name,
             peer_id: device_id.to_string(),
-            peer_name: device_name.chars().take(60).collect(),
+            peer_name: offer_peer_name,
             created_at: now_secs(),
         });
         let _ = cfg.save();
@@ -2769,7 +2961,7 @@ impl SyncHost for Orchestrator {
             state
                 .peers
                 .get(&peer.device_id)
-                .map(|runtime| runtime.online())
+                .map(|runtime| peer_is_online(&state, runtime))
                 .unwrap_or(false)
         };
         self.note_peer(peer, Some(address));
@@ -2788,8 +2980,9 @@ impl SyncHost for Orchestrator {
             return;
         }
         let now = now_secs();
-        let (name, address_text) = {
+        let (name, address_text, port, changed) = {
             let mut state = self.state.lock().unwrap();
+            let existed = state.peers.contains_key(&peer.device_id);
             let runtime = state.peers.entry(peer.device_id.clone()).or_insert_with(|| {
                 PeerRuntime {
                     device_id: peer.device_id.clone(),
@@ -2802,29 +2995,52 @@ impl SyncHost for Orchestrator {
                     protocol: peer.protocol,
                 }
             });
-            if !peer.device_name.is_empty() {
+            let mut changed = !existed;
+            if !peer.device_name.is_empty() && runtime.name != peer.device_name {
                 runtime.name = peer.device_name.clone();
+                changed = true;
             }
             let candidate = address.or(Some(&peer.address)).unwrap_or("");
-            if !candidate.is_empty() {
+            if !candidate.is_empty() && runtime.address != candidate {
                 runtime.address = candidate.to_string();
+                changed = true;
             }
-            if peer.sync_port > 0 {
+            if peer.sync_port > 0 && runtime.port != peer.sync_port {
                 runtime.port = peer.sync_port;
+                changed = true;
             }
-            if !peer.folders.is_empty() {
+            // 对端可能撤下最后一个共享文件夹；必须照单全收为空，而不是保留旧列表，
+            // 否则仍会被当成「已匹配」并显示已同步。
+            if runtime.folders != peer.folders {
                 runtime.folders = peer.folders.clone();
+                changed = true;
             }
             // 发现报文里的版本只是线索（写死为 1），绝不能覆盖握手下
             // 协商出的更高版本；只允许向上升级。
             if peer.protocol > runtime.protocol {
                 runtime.protocol = peer.protocol;
+                changed = true;
             }
             runtime.last_seen = now;
-            (runtime.name.clone(), runtime.address.clone())
+            (
+                runtime.name.clone(),
+                runtime.address.clone(),
+                runtime.port,
+                changed,
+            )
         };
-        let _ = self.store.upsert_peer(&peer.device_id, &name, &address_text, None);
-        self.wake.notify();
+        let _ = self.store.upsert_peer(
+            &peer.device_id,
+            &name,
+            &address_text,
+            port,
+            None,
+        );
+        // 只有新对端/地址/文件夹发生变化时才叫醒扫描和拨号循环：
+        // 每次握手或发现广播都 notify 会把空闲退避重置成 0，扫描和拨号不停空转。
+        if changed {
+            self.wake.notify();
+        }
         self.publish_peers(true);
     }
 
@@ -2845,7 +3061,9 @@ impl SyncHost for Orchestrator {
         let mut state = self.state.lock().unwrap();
         state.sessions.remove(device_id);
         if let Some(peer) = state.peers.get_mut(device_id) {
-            peer.connected_at = 0.0;
+            // 记为“最近一次会话活动时间”而不是清零：结束后的 ONLINE_WINDOW
+            // 内仍显示在线，避免长会话一结束就闪成离线等下一轮握手。
+            peer.connected_at = now_secs();
         }
         drop(state);
         self.publish_peers(true);
@@ -2897,7 +3115,6 @@ impl SyncHost for Orchestrator {
     }
 
     fn dial_candidates(&self) -> Vec<(String, i64, Option<String>)> {
-        let now = now_secs();
         let default_port = self.cfg.read().unwrap().sync_port;
         let peers: Vec<PeerRuntime> = self
             .state
@@ -2913,9 +3130,10 @@ impl SyncHost for Orchestrator {
             if peer.device_id.is_empty() || peer.address.is_empty() {
                 continue;
             }
-            if now - peer.last_seen > 120.0 && peer.connected_at == 0.0 {
-                continue;
-            }
+            // 已知对端即使超过 120 秒没握手也要继续拨号：发现被禁用/被防火墙
+            // 拦掉时，握手是唯一会刷新 last_seen 的途径，按 last_seen 跳过会让
+            // 重启或断网 >120 秒后的对端永远不再重连。重试节奏交给拨号器的
+            // 5 秒→指数退避（最长 60 秒），不在这里永久排除。
             let key = (peer.address.clone(), if peer.port > 0 { peer.port } else { default_port });
             if seen.insert(key.clone()) {
                 out.push((key.0, key.1, Some(peer.device_id)));
@@ -2957,17 +3175,36 @@ pub fn parse_peer_address(entry: &str, default_port: i64) -> Option<(String, i64
         } else {
             port.parse::<i64>().ok()?
         };
-        return Some((host.to_string(), port));
+        if !(1..=65535).contains(&port) || host.trim().is_empty() {
+            return None;
+        }
+        return Some((host.trim().to_string(), port));
     }
     if text.matches(':').count() == 1 {
         let (host, port) = text.rsplit_once(':')?;
-        return port
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .map(|port| (host.trim().to_string(), port));
+        let host = host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let port = port.trim().parse::<i64>().ok()?;
+        if !(1..=65535).contains(&port) {
+            return None;
+        }
+        return Some((host.to_string(), port));
+    }
+    if text.is_empty() || !(1..=65535).contains(&default_port) {
+        return None;
     }
     Some((text.to_string(), default_port))
+}
+
+/// 手动对端条目展示/保存格式：IPv6 地址必须带方括号，否则再解析时会被当成 host:port。
+pub fn format_peer_address(host: &str, port: i64) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 fn add_share_notice(cfg: &mut Config, folder_id: &str, peer_id: &str, kind: &str) {

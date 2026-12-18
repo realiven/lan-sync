@@ -24,7 +24,9 @@ pub const CANONICAL_EXE: &str = "lan-sync.exe";
 pub const LEGACY_EXE: &str = "LanSync.exe";
 
 const CACHE_TTL: f64 = 120.0;
-const LOCAL_PROXY_PORTS: &[u16] = &[7877, 7890, 7891, 1080, 10808, 2080];
+/// 只探测本机常见 **HTTP/混合** 代理端口。SOCKS 专用端口（1080/10808/7891 等）
+/// 不是 HTTP 代理，TCP 能连上不代表能当 HTTP 代理用，放进来会被 curl 误用而失败。
+const LOCAL_PROXY_PORTS: &[u16] = &[7877, 7890, 10809, 8080, 8888];
 
 /// 公共 GitHub 加速镜像。镜像可能被第三方投毒，因此只有拿到官方 SHA256
 /// 时才启用，并且下载完成后必须校验一致。
@@ -130,13 +132,15 @@ fn exe_name_candidates(preferred: &str) -> Vec<String> {
 }
 
 /// 规范化代理地址：`127.0.0.1:7890`、`http=...;https=...`（Windows 系统代理
-/// 常见写法）都转成 `http://host:port`。拿不到可用的 HTTP 代理时返回 None。
+/// 常见写法）都转成 `http://host:port`；只有 `socks=` 条目时转成 curl 认识的
+/// `socks5h://host:port`。拿不到可用代理时返回 None。
 fn normalize_proxy_server(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
     let mut chosen: Option<&str> = None;
+    let mut socks: Option<&str> = None;
     if raw.contains('=') {
         for part in raw.split([';', ' ']) {
             let part = part.trim();
@@ -150,18 +154,29 @@ fn normalize_proxy_server(raw: &str) -> Option<String> {
             if scheme.eq_ignore_ascii_case("http") && chosen.is_none() {
                 chosen = Some(value.trim());
             }
+            if scheme.eq_ignore_ascii_case("socks") && socks.is_none() {
+                socks = Some(value.trim());
+            }
         }
     } else {
         chosen = Some(raw);
     }
-    let value = chosen?.trim();
+    if let Some(value) = chosen.map(str::trim).filter(|v| !v.is_empty()) {
+        if value.contains("://") {
+            return Some(value.to_string());
+        }
+        return Some(format!("http://{value}"));
+    }
+    // 没有 HTTP/HTTPS 代理条目时才回退到 socks=：交给 curl 的 socks5h
+    // （DNS 也走代理解析）。
+    let value = socks?.trim();
     if value.is_empty() {
         return None;
     }
     if value.contains("://") {
         Some(value.to_string())
     } else {
-        Some(format!("http://{value}"))
+        Some(format!("socks5h://{value}"))
     }
 }
 
@@ -316,7 +331,9 @@ fn proxy_candidates() -> Vec<Option<String>> {
 /// 更新链路统一走 curl：系统证书、系统代理、重定向和 HTTP/2 都由它处理。
 fn curl_get(url: &str, proxy: Option<&str>, max_secs: u64) -> Result<(String, String)> {
     let mut args: Vec<String> = vec![
-        "-sSL".into(),
+        // -f：HTTP 4xx/5xx 必须让 curl 以非零码退出，否则 404 页面会被当成功正文，
+        // friendly_error 里的 404/403 分支永远不会命中。
+        "-fsSL".into(),
         "--proto".into(),
         "=https".into(),
         "--proto-redir".into(),
@@ -348,9 +365,12 @@ fn curl_get(url: &str, proxy: Option<&str>, max_secs: u64) -> Result<(String, St
         .output()
         .map_err(|err| anyhow!("调用系统 curl 失败：{err}"))?;
     if !out.status.success() {
+        let code = out.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // 不把可能带账号密码的代理地址写进错误文本。
         return Err(anyhow!(
-            "请求失败：{}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "请求失败（curl 退出码 {code}）：{}",
+            mask_proxy_text(stderr.trim())
         ));
     }
     let text = String::from_utf8_lossy(&out.stdout);
@@ -370,12 +390,50 @@ fn http_text(url: &str, timeout: Duration) -> Result<(String, String)> {
         match http_get_once(url, proxy.as_deref(), timeout) {
             Ok(value) => return Ok(value),
             Err(err) => {
-                eprintln!("[updater] {url} via {:?} failed: {err}", proxy);
-                last = err.to_string();
+                let message = err.to_string();
+                eprintln!(
+                    "[updater] {url} via {} failed: {message}",
+                    proxy
+                        .as_deref()
+                        .map(mask_proxy)
+                        .unwrap_or_else(|| "直连".to_string())
+                );
+                // 404/403 是服务端明确答复，换代理重试没有意义，直接返回保留状态码。
+                if message.contains("HTTP") || message.contains("404") || message.contains("403") {
+                    return Err(anyhow!(message));
+                }
+                last = message;
             }
         }
     }
     Err(anyhow!(last))
+}
+
+/// 隐藏代理 URL 里的密码：`http://user:pass@host:port` → `http://user:***@host:port`。
+fn mask_proxy(proxy: &str) -> String {
+    if let Some((scheme, rest)) = proxy.split_once("://") {
+        if let Some((userinfo, host)) = rest.rsplit_once('@') {
+            let user = userinfo.split(':').next().unwrap_or("");
+            return format!("{scheme}://{user}:***@{host}");
+        }
+    }
+    proxy.to_string()
+}
+
+fn mask_proxy_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        out.push_str(&rest[..pos + 3]);
+        rest = &rest[pos + 3..];
+        let end = rest
+            .find(|ch: char| ch.is_whitespace() || ch == '\'' || ch == '"')
+            .unwrap_or(rest.len());
+        out.push_str(&mask_proxy(&format!("x://{}", &rest[..end]))[4..]);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 元数据（版本、资产 URL、SHA256）只信任官方 HTTPS 端点；
@@ -437,7 +495,7 @@ pub fn check_for_update(repo: &str, current: &str, fresh: bool) -> UpdateInfo {
     };
     if !repo_is_valid(repo) {
         info.configured = false;
-        info.error = "尚未配置更新仓库（请在设置中填写 owner/repo）".to_string();
+        info.error = "更新仓库配置无效（请编辑程序目录 data\\config.json 的 update_repo，格式 owner/repo）".to_string();
         return info;
     }
     if !fresh {
@@ -686,7 +744,11 @@ pub fn resolve_assets(repo: &str, version: &str, exe_name: &str) -> Result<Resol
                 .or_else(|| {
                     assets.iter().find_map(|asset| {
                         let name = asset.get("name").and_then(|v| v.as_str())?;
-                        if !name.to_ascii_lowercase().ends_with(".exe") {
+                        let lower = name.to_ascii_lowercase();
+                        // 只接受 LanSync 自己的 exe，避免 Release 里别的工具 exe 被误选。
+                        if !lower.ends_with(".exe")
+                            || !(lower.contains("lan-sync") || lower.contains("lansync"))
+                        {
                             return None;
                         }
                         let url = safe_url(
@@ -722,29 +784,36 @@ pub fn resolve_assets(repo: &str, version: &str, exe_name: &str) -> Result<Resol
             }
         }
     }
-    // 约定地址兜底。
+    // 约定地址兜底：首选名缺校验值时继续试下一个候选名（例如 lan-sync.exe 缺失
+    // 但 LanSync.exe 有 SHA256），全部候选都缺才报拒绝原因。
+    let mut found_without_digest = false;
     for name in preferred {
         let url = format!("https://github.com/{repo}/releases/download/v{version}/{name}");
-        if is_download_host(&url) {
-            let digest = checksums
-                .get(&name.to_ascii_lowercase())
-                .cloned()
-                .unwrap_or_default();
-            if !valid_digest(&digest) {
-                return Err(anyhow!(
-                    "发布包缺少官方 SHA256 校验值，已拒绝自动更新（请手动下载发布页文件）"
-                ));
-            }
-            return Ok(ResolvedAssets {
-                version: version.to_string(),
-                exe: Asset {
-                    name: name.clone(),
-                    url,
-                    digest,
-                    size: 0,
-                },
-            });
+        if !is_download_host(&url) {
+            continue;
         }
+        let digest = checksums
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
+        if !valid_digest(&digest) {
+            found_without_digest = true;
+            continue;
+        }
+        return Ok(ResolvedAssets {
+            version: version.to_string(),
+            exe: Asset {
+                name: name.clone(),
+                url,
+                digest,
+                size: 0,
+            },
+        });
+    }
+    if found_without_digest {
+        return Err(anyhow!(
+            "发布包缺少官方 SHA256 校验值，已拒绝自动更新（请手动下载发布页文件）"
+        ));
     }
     Err(anyhow!("找不到对应版本的安装包"))
 }
@@ -788,7 +857,7 @@ fn download_sources(
         out.push(DownloadSource {
             label: match proxy {
                 None => "GitHub 直连".to_string(),
-                Some(p) => format!("代理 {p}"),
+                Some(p) => format!("代理 {}", mask_proxy(p)),
             },
             url: url.to_string(),
             proxy: proxy.clone(),
@@ -1220,7 +1289,20 @@ mod tests {
             Some("http://127.0.0.1:7890")
         );
         assert_eq!(normalize_proxy_server(""), None);
-        assert_eq!(normalize_proxy_server("socks=127.0.0.1:1080"), None);
+        // 只有 socks= 条目时转成 curl 的 socks5h://，不再直接丢掉。
+        assert_eq!(
+            normalize_proxy_server("socks=127.0.0.1:1080").as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        // 有 HTTP/HTTPS 条目时优先用 HTTP 代理，socks 只作兜底。
+        assert_eq!(
+            normalize_proxy_server("http=127.0.0.1:7890;socks=127.0.0.1:1080").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        // 探测列表不能把 SOCKS 专用端口（1080/10808/7891）当 HTTP 代理。
+        assert!(!LOCAL_PROXY_PORTS.contains(&1080));
+        assert!(!LOCAL_PROXY_PORTS.contains(&10808));
+        assert!(!LOCAL_PROXY_PORTS.contains(&7891));
     }
 
     #[test]

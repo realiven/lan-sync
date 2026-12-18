@@ -32,7 +32,7 @@ use crate::scanner::ScanResult;
 use crate::store::Store;
 use crate::transfer::{quarantine_existing, AtomicWriter};
 use crate::trash::Trash;
-use crate::util::{case_collision, prune_conflicts, prune_empty_dirs, safe_join, now_ns};
+use crate::util::{case_collision, prune_conflicts, safe_join, now_ns};
 
 pub const MANIFEST_PAGE: usize = 1500;
 pub const CONFLICT_WINDOW_NS: i64 = 2 * 1024 * 1024 * 1024; // 2 秒
@@ -40,6 +40,55 @@ pub const CLOCK_SKEW_NS: i64 = 300 * 1024 * 1024 * 1024; // 5 分钟
 /// 用户恢复文件后的保护窗口：这段时间内拒绝对端基于旧墓碑的删除请求，
 /// 直到对端收到文件并清掉自己的墓碑。
 pub const REVIVED_WINDOW_NS: i64 = 600 * 1024 * 1024 * 1024; // 10 分钟
+
+/// 续传协商（块哈希/块计划）等待时长：固定 60 秒在大文件/慢盘上必然超时，
+/// 按 10MiB/s 的保守下限随文件大小放宽，最长 15 分钟。
+fn resume_timeout_for_size(size: i64) -> Duration {
+    let extra = (size.max(0) as u64) / (10 * 1024 * 1024);
+    Duration::from_secs(60u64.saturating_add(extra).min(900))
+}
+
+/// 对端以“本机忽略/超限”拒绝推送后的抑制时长：期间本地文件 hash 未变就不再
+/// 重复推送（避免两端规则不对称时 5 秒一轮的 push→拒绝→WARNING 死循环）。
+const PUSH_SKIP_RETRY_SECS: f64 = 3600.0;
+
+/// 对端在 push_open 阶段以本地忽略/超限规则拒绝该路径的提示。
+fn peer_push_skip_reason(error: &str) -> Option<&str> {
+    let trimmed = error.trim();
+    if trimmed.contains("本机忽略该路径") {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// 进度条目守卫：持有点在函数返回（含 `?` 提前返回）时仍处于活动状态则标记失败。
+struct ItemGuard<'a> {
+    items: &'a ItemManager,
+    key: String,
+    armed: bool,
+}
+
+impl<'a> ItemGuard<'a> {
+    fn new(items: &'a ItemManager, key: &str) -> Self {
+        Self {
+            items,
+            key: key.to_string(),
+            armed: true,
+        }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ItemGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.items.fail_if_active(&self.key, "传输中断");
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryView {
@@ -396,6 +445,8 @@ pub fn decide_with_recovered(
 /// 对端请求删除依据的是“恢复之前的旧墓碑”吗？
 /// 没有 deleted_at 的旧对端按旧指令处理（保护优先）。
 fn stale_delete_request(request_deleted_at: Option<i64>, revived_at: i64) -> bool {
+    // 恢复之后对端重新发起的删除（deleted_at 晚于 revived_at）必须照常生效；
+    // 若在这里加 CLOCK_SKEW_NS 容差，恢复后 5 分钟内的正常删除都会被误判成旧请求。
     request_deleted_at.map_or(true, |deleted_at| deleted_at <= revived_at)
 }
 
@@ -443,7 +494,10 @@ pub fn decide_dirs(
             (None, Some(remote_mtime)) => {
                 if let Some(tomb) = local_tombs.get(path) {
                     // 对端目录明显晚于本机墓碑 → 对端删除后又重建，保留对端版本。
-                    if *remote_mtime > tomb + CONFLICT_WINDOW_NS {
+                    // 这是跨主机时间戳比较：墓碑由本机打上（含删除后的第二次扫描
+                    // 时间），对端目录 mtime 来自对端时钟，必须按 CLOCK_SKEW_NS
+                    // 的允许对时误差比较，不能用 2 秒的冲突窗口。
+                    if *remote_mtime > tomb.saturating_add(CLOCK_SKEW_NS) {
                         actions.push(Action {
                             op: "mkdir_local".into(),
                             path: path.clone(),
@@ -468,7 +522,8 @@ pub fn decide_dirs(
                 if let Some(tomb) = remote_tombs.get(path) {
                     // 本地目录明显晚于墓碑 → 用户删除后又重建，保留并推回对端。
                     // 否则尝试删空目录（执行层非递归 remove_dir，非空自动保留）。
-                    if *local_mtime > tomb + CONFLICT_WINDOW_NS {
+                    // 同上是跨主机 mtime 比较，按 CLOCK_SKEW_NS 容忍对时误差。
+                    if *local_mtime > tomb.saturating_add(CLOCK_SKEW_NS) {
                         actions.push(Action {
                             op: "mkdir_remote".into(),
                             path: path.clone(),
@@ -573,6 +628,8 @@ struct IncomingPush {
     mode: PushMode,
     /// 进度字节（包含本地已复用的断点块）。
     received: i64,
+    /// 本地复用的断点字节数：统计网络接收量时要扣掉。
+    base_received: i64,
     item_key: String,
 }
 
@@ -623,6 +680,7 @@ impl IncomingPush {
                 None,
             );
         }
+        let mut pending_partial: Option<crate::resume::PartialFile> = None;
         let mut writer = match mode {
             PushMode::Atomic { mut writer, hasher } => {
                 let digest = hex::encode(hasher.finalize());
@@ -646,10 +704,15 @@ impl IncomingPush {
                 };
                 if let Err(err) = partial.copy_into(&mut writer) {
                     writer.abort();
-                    partial.discard();
-                    return (false, err.to_string(), None);
+                    let detail = err.to_string();
+                    if detail.contains("哈希校验失败") {
+                        partial.discard();
+                        return (false, "hash mismatch".to_string(), None);
+                    }
+                    partial.keep();
+                    return (false, detail, None);
                 }
-                partial.discard();
+                pending_partial = Some(partial);
                 writer
             }
         };
@@ -689,6 +752,9 @@ impl IncomingPush {
         }
         if let Err(err) = writer.commit(Some(mtime_ns)) {
             return (false, err.to_string(), conflict_rel);
+        }
+        if let Some(mut partial) = pending_partial {
+            partial.discard();
         }
         (true, String::new(), conflict_rel)
     }
@@ -742,11 +808,15 @@ pub struct SyncSession {
     /// 本会话作为响应方参与同步的文件夹：收到 `bye` 后据此更新
     /// “最近同步”，让被动接收的一方界面也能显示“已同步”。
     seen_folders: Mutex<HashSet<String>>,
+    /// 响应方本轮有动作失败的文件夹：不写入“最近同步”。
+    failed_folders: Mutex<HashSet<String>>,
     pub stats: SessionStats,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
     ping_handle: Mutex<Option<JoinHandle<()>>>,
     /// 固定工作线程池：不再为每条 push/pull/delete 消息新建线程。
     workers: WorkerPool,
+    /// 控制类短任务（删除/目录/收尾/清单）独立线程池，避免排在大文件传输后面。
+    control_workers: WorkerPool,
 }
 
 impl SyncSession {
@@ -758,10 +828,15 @@ impl SyncSession {
         is_initiator: bool,
     ) -> Arc<Self> {
         let cfg = host.session_config();
+        // 流式 worker 池要接得住「对端发起方 max_concurrency 最高 8」的并发
+        // pull_open/push_open：对端并发数不受本机 cfg 控制，另一方配置默认 3
+        // 时旧公式只有 6 个 worker，超出的 pull_open 会排在长传输后面直到 60s
+        // 元数据超时。因此池大小 = max_concurrency + 8 的余量（9..16）。
         let workers = WorkerPool::new(
             "lansync-worker",
-            (cfg.max_concurrency as usize).clamp(2, 8),
+            ((cfg.max_concurrency as usize).clamp(1, 8) + 8).clamp(9, 16),
         );
+        let control_workers = WorkerPool::new("lansync-control", 4);
         Arc::new(Self {
             host,
             cfg,
@@ -781,10 +856,12 @@ impl SyncSession {
             next_sid: AtomicU32::new(1),
             held_folders: Mutex::new(HashSet::new()),
             seen_folders: Mutex::new(HashSet::new()),
+            failed_folders: Mutex::new(HashSet::new()),
             stats: SessionStats::default(),
             reader_handle: Mutex::new(None),
             ping_handle: Mutex::new(None),
             workers,
+            control_workers,
         })
     }
 
@@ -812,6 +889,13 @@ impl SyncSession {
     {
         // 固定线程池：高并发小文件时不再反复创建/销毁线程。
         self.workers.spawn(job);
+    }
+
+    fn spawn_control<F>(&self, job: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.control_workers.spawn(job);
     }
 
     fn send_json(&self, value: &Value, gz: bool) -> Result<()> {
@@ -1107,6 +1191,12 @@ impl SyncSession {
                 if let Err(err) = self.accept_push(&msg) {
                     let sid = get_i64(&msg, "sid") as u32;
                     let path = get_str(&msg, "path");
+                    // 响应方本地动作失败（忽略规则不一致/超限/写文件失败等）：
+                    // 该文件夹不能在本会话结束时被记成“最近同步”。
+                    let folder_id = get_str(&msg, "folder_id");
+                    if !folder_id.is_empty() {
+                        self.failed_folders.lock().unwrap().insert(folder_id);
+                    }
                     self.host.log(
                         "WARNING",
                         &format!("接收文件失败（{path}）: {err}"),
@@ -1120,7 +1210,7 @@ impl SyncSession {
             "push_end" => {
                 let this = unsafe { self.arc_self() };
                 let msg_clone = msg.clone();
-                self.spawn_worker("lansync-finish-push", move || {
+                self.spawn_control(move || {
                     this.finish_push(&msg_clone);
                 });
             }
@@ -1134,21 +1224,21 @@ impl SyncSession {
             "delete" => {
                 let this = unsafe { self.arc_self() };
                 let msg_clone = msg.clone();
-                self.spawn_worker("lansync-remote-delete", move || {
+                self.spawn_control(move || {
                     this.apply_remote_delete(&msg_clone);
                 });
             }
             "mkdir" => {
                 let this = unsafe { self.arc_self() };
                 let msg_clone = msg.clone();
-                self.spawn_worker("lansync-remote-mkdir", move || {
+                self.spawn_control(move || {
                     this.apply_remote_mkdir(&msg_clone);
                 });
             }
             "rmdir" => {
                 let this = unsafe { self.arc_self() };
                 let msg_clone = msg.clone();
-                self.spawn_worker("lansync-remote-rmdir", move || {
+                self.spawn_control(move || {
                     this.apply_remote_rmdir(&msg_clone);
                 });
             }
@@ -1617,10 +1707,61 @@ impl SyncSession {
         let matcher = self.host.matcher_for(folder);
         remote.retain(|path, entry| !matcher.ignored_path(path, entry.size.max(0) as u64));
 
+        // 复活保护修正：`recovered` 里的“保护窗口内复活”路径，只有在远端墓碑是
+        // 恢复之前发出的旧删除（deleted_at ≤ revived_at + 钟差）时才算“用户恢复了
+        // 文件、挡住旧墓碑”。若对端墓碑明显晚于本机恢复时刻，那是对端在恢复之后
+        // 发起的新删除 → 从 recovered 移除，交回常规三方裁决（内容一致就随删除，
+        // 本地改过则按冲突推回），10 分钟窗口不再把之后的新删除一律驳回。
+        if !recovered.is_empty() && !remote_tombs.is_empty() {
+            let revived_in_window = self
+                .host
+                .store()
+                .list_revived(&folder.id, REVIVED_WINDOW_NS)
+                .unwrap_or_default();
+            let mut stale_recovery = Vec::new();
+            for path in recovered.iter() {
+                let Some((remote_deleted_at, _)) = remote_tombs.get(path) else {
+                    continue;
+                };
+                if !revived_in_window.contains(path) {
+                    // 没有恢复时间记录（本地新出现/无台账）：保持原有的保护语义。
+                    continue;
+                }
+                let revived_at = self
+                    .host
+                    .store()
+                    .revived_at(&folder.id, path)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                if !stale_delete_request(Some(*remote_deleted_at), revived_at) {
+                    stale_recovery.push(path.clone());
+                }
+            }
+            for path in stale_recovery {
+                recovered.remove(&path);
+            }
+        }
+
         let mut suppress_pull = self.host.pending_deletions(&folder.id);
         suppress_pull.extend(unknown.iter().cloned());
         let mut suppress_push = remote_pending;
         suppress_push.extend(unknown.iter().cloned());
+        // 对端曾以本机忽略/超限拒绝过的路径：本地内容 hash 未变且未到重试间隔时
+        // 不再重复推送；文件被修改或间隔到了自动解除，重新尝试一次。
+        let peer_skips = self.host.store().push_skips(&folder.id).unwrap_or_default();
+        let skip_now = crate::util::now_secs();
+        for (path, (skipped_hash, skipped_at)) in peer_skips {
+            let same_content = local
+                .get(&path)
+                .is_some_and(|entry| entry.hash == skipped_hash);
+            let fresh = skip_now - skipped_at < PUSH_SKIP_RETRY_SECS;
+            if same_content && fresh {
+                suppress_push.insert(path);
+            } else {
+                let _ = self.host.store().clear_push_skip(&folder.id, &path);
+            }
+        }
         let (actions, agree) = decide_with_recovered(
             &local,
             &remote,
@@ -1724,13 +1865,28 @@ impl SyncSession {
             }
         }
 
+        // 本机还残留墓碑、但磁盘上文件已恢复且两端内容一致：清掉旧墓碑并进入
+        // 保护窗口，否则双方摘要/清单会一直把它当成待删除文件。
+        for path in local_tombs.keys() {
+            let deleting = actions.iter().any(|a| &a.path == path && a.op.starts_with("delete"));
+            if deleting || !scan.manifest.contains_key(path) {
+                continue;
+            }
+            if self
+                .host
+                .store()
+                .get_tombstone(&folder.id, path)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                let _ = self.host.store().remove_tombstone(&folder.id, path);
+                let _ = self.host.store().mark_revived(&folder.id, path);
+            }
+        }
         self.host
             .store()
             .set_base_map(&folder.id, &agree, &self.peer.device_id)?;
-        self.host.store().set_last_sync(&folder.id, None)?;
-        self.host.bus().publish(
-            json!({"type": "folder_synced", "folder_id": folder.id, "ts": crate::util::now_secs()}),
-        );
         let delta = (
             self.stats.pushed.load(Ordering::Relaxed) - before.0,
             self.stats.pulled.load(Ordering::Relaxed) - before.1,
@@ -1738,6 +1894,13 @@ impl SyncSession {
             self.stats.conflicts.load(Ordering::Relaxed) - before.3,
             self.stats.failed.load(Ordering::Relaxed) - before.4,
         );
+        // 有动作失败时不更新“最近同步”，界面不会把失败的一轮显示成绿色已同步。
+        if delta.4 == 0 {
+            self.host.store().set_last_sync(&folder.id, None)?;
+            self.host.bus().publish(
+                json!({"type": "folder_synced", "folder_id": folder.id, "ts": crate::util::now_secs()}),
+            );
+        }
         let active = delta.0 + delta.1 + delta.2 + delta.3 + delta.4 > 0;
         if active {
             self.host.log(
@@ -1927,6 +2090,39 @@ impl SyncSession {
         }
     }
 
+    /// 对端在 push_open 阶段因本地忽略/超限规则拒绝接收：不是网络故障，重试
+    /// 也不会成功。记入推送抑制，条目标为 skipped、不计失败，避免死循环。
+    fn note_peer_push_skip(
+        &self,
+        folder: &FolderConfig,
+        action: &Action,
+        item_key: &str,
+        error: &str,
+    ) -> bool {
+        let Some(reason) = peer_push_skip_reason(error) else {
+            return false;
+        };
+        let _ = self.host.store().add_push_skip(
+            &folder.id,
+            &action.path,
+            &action.hash,
+            reason,
+        );
+        self.host.items().fail_status(
+            item_key,
+            "对端规则忽略/超限该路径，已跳过（本地修改或稍后重试）",
+            "skipped",
+        );
+        self.host.log(
+            "INFO",
+            &format!(
+                "[{}] 对端忽略/超限该路径，已跳过推送：{}（{reason}）",
+                folder.name, action.path
+            ),
+        );
+        true
+    }
+
     fn push(&self, folder: &FolderConfig, action: &Action) -> Result<()> {
         let src = safe_join(Path::new(&folder.path), &action.path).map_err(|e| anyhow!(e))?;
         let item_key = self.host.items().begin(
@@ -1938,6 +2134,7 @@ impl SyncSession {
             &self.peer.device_name,
             action.size,
         );
+        let _guard = ItemGuard::new(self.host.items(), &item_key);
         let meta = match std::fs::metadata(&src) {
             Ok(meta) => meta,
             Err(err) => {
@@ -1970,7 +2167,15 @@ impl SyncSession {
                     return Err(anyhow!(err));
                 }
             };
-            let post = std::fs::metadata(&src)?;
+            let post = match std::fs::metadata(&src) {
+                Ok(post) => post,
+                Err(err) => {
+                    self.host
+                        .items()
+                        .fail_status(&item_key, "文件已不存在，下一轮重试", "skipped");
+                    return Err(anyhow!(err));
+                }
+            };
             if whole != action.hash
                 || post.len() as i64 != action.size
                 || crate::scanner::mtime_ns(&post) != action.mtime_ns
@@ -1996,7 +2201,7 @@ impl SyncSession {
                 }),
                 false,
             )?;
-            let need_deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let need_deadline = std::time::Instant::now() + resume_timeout_for_size(action.size);
             let need_msg = loop {
                 if let Ok(early) = ack_waiter.try_recv() {
                     let err = match early {
@@ -2006,6 +2211,9 @@ impl SyncSession {
                         WaiterMsg::Error(err) => err,
                     };
                     self.waiters.lock().unwrap().remove(&format!("need:{sid}"));
+                    if self.note_peer_push_skip(folder, action, &item_key, &err) {
+                        return Ok(());
+                    }
                     self.host.items().fail(&item_key, &err);
                     return Err(anyhow!(err));
                 }
@@ -2030,6 +2238,9 @@ impl SyncSession {
             };
             if get_str(&need_msg, "type") == "ack" && !get_bool(&need_msg, "ok") {
                 let error = non_empty(&get_str(&need_msg, "error"), "对端拒绝");
+                if self.note_peer_push_skip(folder, action, &item_key, &error) {
+                    return Ok(());
+                }
                 self.host.items().fail(&item_key, &error);
                 self.host.log(
                     "WARNING",
@@ -2129,6 +2340,9 @@ impl SyncSession {
                         }
                         WaiterMsg::Error(err) => err,
                     };
+                    if self.note_peer_push_skip(folder, action, &item_key, &err) {
+                        return Ok(());
+                    }
                     self.host.items().fail(&item_key, &err);
                     return Err(anyhow!(err));
                 }
@@ -2185,6 +2399,9 @@ impl SyncSession {
         };
         if !get_bool(&ack, "ok") {
             let error = non_empty(&get_str(&ack, "error"), "对端拒绝");
+            if self.note_peer_push_skip(folder, action, &item_key, &error) {
+                return Ok(());
+            }
             self.host.items().fail(&item_key, &error);
             self.host.log(
                 "WARNING",
@@ -2205,15 +2422,19 @@ impl SyncSession {
             .set_base(&folder.id, &action.path, &digest, &self.peer.device_id)?;
         // 推回去的是一个“已删除/刚恢复”的文件：清掉本地墓碑，并开启
         // 保护窗口，防止对端在收到文件前仍按旧墓碑要求删除。
-        if action.revived
-            || self
-                .host
-                .store()
-                .get_tombstone(&folder.id, &action.path)?
-                .is_some()
-        {
+        let had_tombstone = self.host.store().get_tombstone(&folder.id, &action.path)?.is_some();
+        if action.revived || had_tombstone {
             self.host.store().remove_tombstone(&folder.id, &action.path)?;
-            self.host.store().mark_revived(&folder.id, &action.path)?;
+            // 只在“用户恢复后首次推回”（或上一次保护窗口已过期）时开启新的
+            // 保护窗口；重复推送不再把 revived_at 刷新成当前时间（否则 10 分钟
+            // 窗口会被无限续期，对端之后的合法删除永远被拒绝）。
+            let stale_marker = match self.host.store().revived_at(&folder.id, &action.path)? {
+                None => true,
+                Some(ts) => now_ns() - ts > REVIVED_WINDOW_NS,
+            };
+            if action.revived && stale_marker {
+                self.host.store().mark_revived(&folder.id, &action.path)?;
+            }
             self.host
                 .log("INFO", &format!("已恢复并重新同步：{}", action.path));
         }
@@ -2264,6 +2485,7 @@ impl SyncSession {
             &self.peer.device_name,
             action.size,
         );
+        let _guard = ItemGuard::new(self.host.items(), &item_key);
         let resume = self.peer.supports_v5() && action.size >= crate::resume::MIN_RESUME_SIZE;
         let meta_waiter = self.register_waiter("meta", &sid.to_string());
         let done_waiter = self.register_waiter("pull_done", &sid.to_string());
@@ -2305,7 +2527,8 @@ impl SyncSession {
                 self.host.items().fail(&item_key, &msg);
                 return Err(anyhow!(msg));
             }
-            let plan = match self.wait_pull_msg(&plan_waiter, "plan", sid, 60) {
+            let plan_timeout = resume_timeout_for_size(action.size).as_secs();
+            let plan = match self.wait_pull_msg(&plan_waiter, "plan", sid, plan_timeout) {
                 Ok(value) => value,
                 Err(err) => {
                     if let Some(msg) = err {
@@ -2531,6 +2754,9 @@ impl SyncSession {
             return Err(anyhow!("接收字节数与对端声明不符"));
         }
         let digest;
+        // 断点文件要等原子提交成功后才删除：磁盘满、目标被占用、大小写冲突等
+        // 提交前错误都保留已下载的断点，下次不必重新传整个文件。
+        let mut resume_partial: Option<crate::resume::PartialFile> = None;
         let mut writer = match mode {
             SinkMode::Atomic { mut writer, hasher } => {
                 let value = hex::encode(hasher.finalize());
@@ -2567,12 +2793,20 @@ impl SyncSession {
                 };
                 if let Err(err) = partial.copy_into(&mut writer) {
                     writer.abort();
-                    partial.discard();
-                    self.host.items().fail(item_key, "哈希校验失败");
+                    let detail = err.to_string();
+                    if detail.contains("哈希校验失败") {
+                        partial.discard();
+                        self.host.items().fail(item_key, "哈希校验失败");
+                        return Err(anyhow!("哈希校验失败"));
+                    }
+                    partial.keep();
+                    self.host
+                        .items()
+                        .fail(item_key, &format!("组装断点文件失败: {detail}"));
                     return Err(anyhow!(err));
                 }
-                partial.discard();
                 digest = action.hash.clone();
+                resume_partial = Some(partial);
                 writer
             }
         };
@@ -2615,6 +2849,9 @@ impl SyncSession {
         if let Err(err) = writer.commit(Some(mtime_ns)) {
             self.host.items().fail(item_key, &err.to_string());
             return Err(anyhow!(err));
+        }
+        if let Some(mut partial) = resume_partial.take() {
+            partial.discard();
         }
 
         if let Some(conflict) = &conflict_rel {
@@ -2714,6 +2951,7 @@ impl SyncSession {
             &self.peer.device_name,
             action.size,
         );
+        let _guard = ItemGuard::new(self.host.items(), &item_key);
         let meta = match std::fs::metadata(&dest) {
             Ok(meta) => meta,
             Err(_) => {
@@ -2766,7 +3004,6 @@ impl SyncSession {
             );
             return Ok(());
         }
-        prune_empty_dirs(Path::new(&folder.path), &dest);
         self.host.store().delete_file(&folder.id, &action.path)?;
         self.host
             .store()
@@ -2794,6 +3031,7 @@ impl SyncSession {
             &self.peer.device_name,
             action.size,
         );
+        let _guard = ItemGuard::new(self.host.items(), &item_key);
         let waiter = self.register_waiter("delete", &action.path);
         // 带上这次删除的落墓碑时间：对端据此区分“旧的删除意图”和
         // “用户恢复之后又发起的删除”。旧对端没有该字段，按旧行为处理。
@@ -2863,7 +3101,11 @@ impl SyncSession {
     /// 的一侧如果不补记，界面会永远停在“待同步”。
     fn record_synced_folders(&self) {
         let folders: Vec<String> = self.seen_folders.lock().unwrap().drain().collect();
+        let failed = self.failed_folders.lock().unwrap().clone();
         for folder_id in folders {
+            if failed.contains(&folder_id) {
+                continue;
+            }
             if let Err(err) = self.host.store().set_last_sync(&folder_id, None) {
                 if cfg!(debug_assertions) {
                     self.host
@@ -2904,9 +3146,6 @@ impl SyncSession {
                 }
                 "manifest_req" => {
                     let folder_id = get_str(&msg, "folder_id");
-                    if !folder_id.is_empty() {
-                        self.seen_folders.lock().unwrap().insert(folder_id.clone());
-                    }
                     // 先校验当前实时授权，再抢文件夹会话锁：未授权/已暂停/已移除的
                     // folder_id 不能占用会话槽位，避免被用来阻塞合法同步。
                     if let Err(err) = self.authorized_folder(&folder_id) {
@@ -2915,6 +3154,9 @@ impl SyncSession {
                             false,
                         );
                         continue;
+                    }
+                    if !folder_id.is_empty() {
+                        self.seen_folders.lock().unwrap().insert(folder_id.clone());
                     }
                     // v3 起启用文件夹级会话互斥：同一文件夹可能同时被另一
                     // 台设备同步（本机既可能是发起方也可能是响应方）。抢不到
@@ -2949,7 +3191,7 @@ impl SyncSession {
                                 .collect()
                         });
                     let this = Arc::clone(self);
-                    self.spawn_worker("lansync-send-manifest", move || {
+                    self.spawn_control(move || {
                         this.send_manifest(&folder_id, filter);
                     });
                 }
@@ -3109,6 +3351,7 @@ impl SyncSession {
             &self.peer.device_name,
             size,
         );
+        let mut guard = ItemGuard::new(self.host.items(), &item_key);
         self.host.items().status(&item_key, "transferring");
         let blocks: Option<Vec<String>> = msg.get("blocks").and_then(|v| v.as_array()).map(|rows| {
             rows.iter()
@@ -3167,11 +3410,13 @@ impl SyncSession {
                 conflict: get_bool(msg, "conflict"),
                 device_name: self.cfg.device_name.clone(),
                 expected_local_hash: record.map(|r| r.hash).unwrap_or_default(),
+                base_received: if use_resume { received } else { 0 },
                 mode,
                 received,
                 item_key,
             },
         );
+        guard.disarm();
         Ok(())
     }
     fn finish_push(&self, msg: &Value) {
@@ -3203,35 +3448,52 @@ impl SyncSession {
         let mtime_ns = sink.mtime_ns;
         let root = sink.root.clone();
         let received = sink.received;
-        let (ok, error, conflict_rel) = sink.finalize();
+        let net_received = (received - sink.base_received).max(0);
+        let (mut ok, mut error, conflict_rel) = sink.finalize();
         if ok {
             let store = self.host.store();
-            let _ = store.upsert_file(&folder_id, &relpath, expected_size, mtime_ns, &expected_hash);
-            let _ = store.set_base(&folder_id, &relpath, &expected_hash, &self.peer.device_id);
-            if store.get_tombstone(&folder_id, &relpath).ok().flatten().is_some() {
-                let _ = store.mark_revived(&folder_id, &relpath);
+            let stored = (|| -> Result<()> {
+                store.upsert_file(&folder_id, &relpath, expected_size, mtime_ns, &expected_hash)?;
+                store.set_base(&folder_id, &relpath, &expected_hash, &self.peer.device_id)?;
+                // 恢复标记与冲突登记都属于同步结果的一部分：失败时不能 ack 成功，
+                // 否则会留下“文件在盘上、台账没登记”的不一致（冲突副本不在 UI/清理集合里）。
+                if store.get_tombstone(&folder_id, &relpath)?.is_some() {
+                    store.mark_revived(&folder_id, &relpath)?;
+                }
+                store.remove_tombstone(&folder_id, &relpath)?;
+                if let Some(conflict) = &conflict_rel {
+                    store.add_conflict(
+                        &folder_id,
+                        &relpath,
+                        conflict,
+                        &self.peer.device_id,
+                    )?;
+                }
+                store.add_history(
+                    &folder_id,
+                    &relpath,
+                    "down",
+                    "ok",
+                    expected_size,
+                    &self.peer.device_name,
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = stored {
+                // 台账写入失败时绝不能 ack 成功：否则文件在磁盘上、台账里没有，
+                // 下一轮会被当成不存在或被当成“新文件”。
+                ok = false;
+                error = format!("写入同步台账失败: {err}");
             }
-            let _ = store.remove_tombstone(&folder_id, &relpath);
-            let _ = store.add_history(
-                &folder_id,
-                &relpath,
-                "down",
-                "ok",
-                expected_size,
-                &self.peer.device_name,
-            );
+        }
+        if ok {
+            let store = self.host.store();
             self.stats.pulled.fetch_add(1, Ordering::Relaxed);
             self.stats
                 .bytes_received
-                .fetch_add(received as u64, Ordering::Relaxed);
+                .fetch_add(net_received as u64, Ordering::Relaxed);
             if let Some(conflict) = &conflict_rel {
                 self.stats.conflicts.fetch_add(1, Ordering::Relaxed);
-                let _ = store.add_conflict(
-                    &folder_id,
-                    &relpath,
-                    conflict,
-                    &self.peer.device_id,
-                );
                 let registered: std::collections::HashSet<String> = store
                     .conflict_paths(&folder_id, &relpath)
                     .unwrap_or_default()
@@ -3244,14 +3506,22 @@ impl SyncSession {
                     &registered,
                 );
                 if !removed.is_empty() {
-                    let _ = store.remove_conflicts_by_paths(&folder_id, &removed);
-                    self.host.log(
-                        "INFO",
-                        &format!(
-                            "冲突副本超过上限，清理最旧的 {} 个（{relpath}）",
-                            removed.len()
+                    match store.remove_conflicts_by_paths(&folder_id, &removed) {
+                        Ok(_) => self.host.log(
+                            "INFO",
+                            &format!(
+                                "冲突副本超过上限，清理最旧的 {} 个（{relpath}）",
+                                removed.len()
+                            ),
                         ),
-                    );
+                        Err(err) => self.host.log(
+                            "ERROR",
+                            &format!(
+                                "冲突副本已清理 {} 个但移除台账登记失败（{relpath}）：{err}",
+                                removed.len()
+                            ),
+                        ),
+                    }
                 }
                 self.host.log(
                     "WARNING",
@@ -3264,6 +3534,7 @@ impl SyncSession {
                 "",
             );
         } else {
+            self.failed_folders.lock().unwrap().insert(folder_id.clone());
             self.host.items().fail(&item_key, &error);
             self.stats.failed.fetch_add(1, Ordering::Relaxed);
         }
@@ -3282,12 +3553,19 @@ impl SyncSession {
     fn serve_pull(&self, msg: &Value) {
         let sid = get_i64(msg, "sid") as u32;
         let mut item_key: Option<String> = None;
+        // 协议阶段：决定出错时回复哪种消息；发错类型会让拉取方等到自己的
+        // 固定超时（60 秒或 15 分钟）才失败，还显示成超时而不是真实原因。
+        let mut phase = "meta";
         let result = (|| -> Result<()> {
             let folder = self.authorized_folder(&get_str(msg, "folder_id"))?;
             let relpath = get_str(msg, "path");
             let src = safe_join(Path::new(&folder.path), &relpath).map_err(|e| anyhow!(e))?;
             let meta = std::fs::metadata(&src)?;
             if self.locally_ignored(&folder, &relpath, meta.len() as i64) {
+                self.failed_folders
+                    .lock()
+                    .unwrap()
+                    .insert(folder.id.clone());
                 self.send_json(
                     &json!({"type": "pull_meta", "sid": sid, "error": "本机忽略该路径"}),
                     false,
@@ -3318,6 +3596,7 @@ impl SyncSession {
             let resume = get_bool(msg, "resume")
                 && self.peer.supports_v5()
                 && size >= crate::resume::MIN_RESUME_SIZE;
+            phase = if resume { "plan" } else { "end" };
             let sent;
             let digest;
             if resume {
@@ -3326,6 +3605,10 @@ impl SyncSession {
                 if post.len() != meta.len()
                     || crate::scanner::mtime_ns(&post) != crate::scanner::mtime_ns(&meta)
                 {
+                    self.failed_folders
+                        .lock()
+                        .unwrap()
+                        .insert(folder.id.clone());
                     self.send_json(
                         &json!({"type": "pull_plan", "sid": sid, "error": "文件在传输中变化"}),
                         false,
@@ -3346,7 +3629,8 @@ impl SyncSession {
                     }),
                     false,
                 )?;
-                let need_msg = match waiter.recv_timeout(Duration::from_secs(60)) {
+                phase = "end";
+                let need_msg = match waiter.recv_timeout(resume_timeout_for_size(size)) {
                     Ok(WaiterMsg::Value(value)) => value,
                     Ok(WaiterMsg::Error(err)) => return Err(anyhow!(err)),
                     Err(_) => {
@@ -3433,6 +3717,10 @@ impl SyncSession {
             if post.len() != meta.len()
                 || crate::scanner::mtime_ns(&post) != crate::scanner::mtime_ns(&meta)
             {
+                self.failed_folders
+                    .lock()
+                    .unwrap()
+                    .insert(folder.id.clone());
                 self.send_json(
                     &json!({"type": "pull_end", "sid": sid, "error": "文件在传输中变化"}),
                     false,
@@ -3459,23 +3747,30 @@ impl SyncSession {
             Ok(())
         })();
         if let Err(err) = &result {
+            let folder_id = get_str(msg, "folder_id");
+            if !folder_id.is_empty() {
+                self.failed_folders.lock().unwrap().insert(folder_id);
+            }
             if let Some(key) = &item_key {
                 self.host.items().fail(key, &err.to_string());
             }
-            if err
+            let detail = if err
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             {
-                let _ = self.send_json(
-                    &json!({"type": "pull_meta", "sid": sid, "error": "文件已不存在"}),
-                    false,
-                );
+                "文件已不存在".to_string()
             } else {
-                let _ = self.send_json(
-                    &json!({"type": "pull_end", "sid": sid, "error": err.to_string()}),
-                    false,
-                );
-            }
+                err.to_string()
+            };
+            let reply_type = match phase {
+                "meta" => "pull_meta",
+                "plan" => "pull_plan",
+                _ => "pull_end",
+            };
+            let _ = self.send_json(
+                &json!({"type": reply_type, "sid": sid, "error": detail}),
+                false,
+            );
         }
     }
 
@@ -3486,6 +3781,12 @@ impl SyncSession {
         let request_deleted_at = msg.get("deleted_at").and_then(|v| v.as_i64());
         let result = (|| -> Result<bool> {
             let folder = self.authorized_folder(&folder_id)?;
+            if !Path::new(&folder.path).is_dir() {
+                // 共享根目录暂时不可用（移动盘拔出/网络盘断开/目录被改名）时
+                // 不能当作“文件已不存在”确认删除，否则台账删除后文件还会复活。
+                self.send_delete_ack(&path, false, "共享文件夹不可用")?;
+                return Ok(false);
+            }
             let dest = safe_join(Path::new(&folder.path), &path).map_err(|e| anyhow!(e))?;
             if dest.exists() {
                 let size = std::fs::metadata(&dest)?.len() as i64;
@@ -3542,7 +3843,6 @@ impl SyncSession {
                     self.send_delete_ack(&path, false, &format!("移入回收区失败: {err}"))?;
                     return Ok(false);
                 }
-                prune_empty_dirs(Path::new(&folder.path), &dest);
             }
             self.host.store().delete_file(&folder.id, &path)?;
             self.host.store().add_tombstone(
@@ -3858,7 +4158,10 @@ mod tests {
         assert!(stale_delete_request(None, 100));
         assert!(stale_delete_request(Some(100), 100));
         assert!(stale_delete_request(Some(99), 100));
+        // 恢复之后重新发起的删除（deleted_at 晚于 revived_at）必须照常生效，
+        // 不能再按 CLOCK_SKEW_NS 放宽——否则恢复后几分钟内的正常删除都会被拒。
         assert!(!stale_delete_request(Some(101), 100));
+        assert!(!stale_delete_request(Some(100 + CLOCK_SKEW_NS), 100));
     }
 
     #[test]
@@ -3868,7 +4171,7 @@ mod tests {
         let mut remote = HashMap::new();
         remote.insert(
             "a".to_string(),
-            view(1, tomb_at + CONFLICT_WINDOW_NS + 1, "h1"),
+            view(1, tomb_at + CLOCK_SKEW_NS + 1, "h1"),
         );
         let mut tombs = HashMap::new();
         tombs.insert("a".to_string(), (tomb_at, "h1".to_string()));

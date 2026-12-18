@@ -52,9 +52,12 @@ impl TrayHandle {
                 use windows_sys::Win32::Foundation::HWND;
                 PostMessageW(hwnd as HWND, 0x0010, 0, 0); // WM_CLOSE
             }
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        } else if let Some(handle) = self.handle.take() {
+            // 托盘线程在创建窗口前就卡住/超时时，不能无限 join；直接分离线程。
+            drop(handle);
         }
     }
 }
@@ -85,11 +88,16 @@ pub fn start(host: Arc<Orchestrator>, url: String, icon_dir: PathBuf) -> Option<
     let ready = rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false);
     if !ready {
         crate::logging::warn("lansync.tray", "托盘图标创建失败，关窗将直接退出");
-        let mut handle = TrayHandle {
-            hwnd: hwnd_slot,
-            handle: Some(handle),
-        };
-        handle.stop();
+        // 若线程已经创建了窗口但尚未/无法报告就绪，补发 WM_CLOSE；不 join，
+        // 避免线程卡在窗口创建阶段时阻塞启动或退出流程。
+        let hwnd = hwnd_slot.swap(0, Ordering::SeqCst);
+        if hwnd != 0 {
+            unsafe {
+                use windows_sys::Win32::Foundation::HWND;
+                PostMessageW(hwnd as HWND, 0x0010, 0, 0);
+            }
+        }
+        drop(handle);
         return None;
     }
     Some(TrayHandle {
@@ -289,6 +297,7 @@ unsafe fn run_message_loop(hwnd_slot: Arc<AtomicIsize>, ready: mpsc::SyncSender<
     TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
 
     let mut icon = std::ptr::null_mut();
+    let mut icon_owned = false;
     if let Some(path) = ICON_PATH.get() {
         let wide_path = wide(&path.to_string_lossy());
         icon = LoadImageW(
@@ -299,12 +308,15 @@ unsafe fn run_message_loop(hwnd_slot: Arc<AtomicIsize>, ready: mpsc::SyncSender<
             0,
             LR_LOADFROMFILE | LR_DEFAULTSIZE,
         ) as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+        icon_owned = !icon.is_null();
     }
     if icon.is_null() {
+        // LoadIconW 返回系统共享图标，不能 DestroyIcon。
         icon = windows_sys::Win32::UI::WindowsAndMessaging::LoadIconW(
             std::ptr::null_mut(),
             windows_sys::Win32::UI::WindowsAndMessaging::IDI_APPLICATION,
         );
+        icon_owned = false;
     }
     ICON_HANDLE.store(icon as isize, Ordering::SeqCst);
 
@@ -321,7 +333,7 @@ unsafe fn run_message_loop(hwnd_slot: Arc<AtomicIsize>, ready: mpsc::SyncSender<
     }
     remove_icon(hwnd);
     ICON_HANDLE.store(0, Ordering::SeqCst);
-    if !icon.is_null() {
+    if icon_owned && !icon.is_null() {
         DestroyIcon(icon);
     }
     hwnd_slot.store(0, Ordering::SeqCst);

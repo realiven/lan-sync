@@ -4,6 +4,7 @@
 //! 并把真实阶段写进 `update/apply-status.json`。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -58,11 +59,21 @@ pub fn build_script(params: &ApplyParams) -> String {
         r#"$ErrorActionPreference = 'SilentlyContinue'
 $log = {log}
 $statusFile = {status}
-function Log($m) {{ Add-Content -LiteralPath $log -Value ((Get-Date -Format 'HH:mm:ss') + '  ' + $m) -Encoding utf8 }}
+# Windows PowerShell 5.1 的 -LiteralPath 不支持 >260 字符长路径；程序装在长目录
+# 时直接替换会静默失败。这里统一在进程内启用长路径支持，并把路径转成 \\?\ 形式。
+try {{ [AppContext]::SetSwitch('Switch.System.IO.UseLegacyPathHandling', $false); [AppContext]::SetSwitch('Switch.System.IO.BlockLongPaths', $false) }} catch {{ }}
+function LongPath($p) {{
+  if ([string]::IsNullOrEmpty($p)) {{ return $p }}
+  if ($p.StartsWith('\\?\')) {{ return $p }}
+  if ($p.StartsWith('\\')) {{ return '\\?\UNC\' + $p.Substring(2) }}
+  return '\\?\' + $p
+}}
+function Log($m) {{ Add-Content -LiteralPath (LongPath $log) -Value ((Get-Date -Format 'HH:mm:ss') + '  ' + $m) -Encoding utf8 -ErrorAction SilentlyContinue }}
 function Step($pct, $phase, $detail, $done, $ok) {{
   Log ($phase + ' - ' + $detail)
   $obj = @{{ percent=$pct; phase=$phase; detail=$detail; at=(Get-Date -Format 'o'); done=$done; ok=$ok }}
-  $obj | ConvertTo-Json -Compress | Set-Content -LiteralPath $statusFile -Encoding utf8
+  try {{ $obj | ConvertTo-Json -Compress | Set-Content -LiteralPath (LongPath $statusFile) -Encoding utf8 -ErrorAction Stop }}
+  catch {{ try {{ [System.IO.File]::WriteAllText((LongPath $statusFile), ($obj | ConvertTo-Json -Compress)) }} catch {{ }} }}
 }}
 function Finish($ok, $phase, $detail) {{ Step 100 $phase $detail $true $ok }}
 Log '=== begin update ==='
@@ -81,6 +92,11 @@ $version = {version}
 $deviceId = {device_id}
 $waitSeconds = {wait_seconds}
 $targetName = [System.IO.Path]::GetFileName($target)
+$targetL = LongPath $target
+$newL = LongPath $new
+$siblingL = if ($sibling) {{ LongPath $sibling }} else {{ '' }}
+$backup = $target + '.old'
+$backupL = LongPath $backup
 
 function Test-OldRunning {{
   $proc = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
@@ -131,6 +147,7 @@ function Start-App {{
     $proc = Start-Process -FilePath $target -WorkingDirectory $workdir -PassThru
   }}
   if ($null -ne $proc) {{ $script:startedIds += $proc.Id }}
+  else {{ Log 'Start-Process 返回空（启动失败，可能被杀软/组策略拦截）' }}
 }}
 function Stop-Started {{
   foreach ($id in $startedIds) {{
@@ -142,13 +159,17 @@ function Stop-Started {{
   $script:startedIds = @()
 }}
 function Restart-Old {{
-  if ($mode -eq 'service') {{ sc.exe start {service} | Out-Null }}
+  if ($mode -eq 'service') {{
+    $svcOut = sc.exe start {service} 2>&1 | Out-String
+    Log ('sc restart -> ' + $svcOut.Trim())
+  }}
   else {{ Start-App }}
 }}
 
 if ($mode -eq 'service') {{
   Log 'stopping service'
-  sc.exe stop {service} | Out-Null
+  $svcOut = sc.exe stop {service} 2>&1 | Out-String
+  Log ('sc stop -> ' + $svcOut.Trim())
 }}
 $oldGone = $false
 for ($i = 0; $i -lt ($waitSeconds * 2); $i++) {{
@@ -163,11 +184,10 @@ if (-not $oldGone) {{
 Log 'old process gone'
 Step 97 '旧程序已退出' 'exe 文件句柄已释放，开始替换' $false $false
 
-$backup = "$target.old"
-Remove-Item -LiteralPath $backup -Force
+Remove-Item -LiteralPath $backupL -Force -ErrorAction SilentlyContinue
 $moved = $false
 for ($i = 0; $i -lt 20; $i++) {{
-  try {{ Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop; $moved = $true; break }}
+  try {{ Move-Item -LiteralPath $targetL -Destination $backupL -Force -ErrorAction Stop; $moved = $true; break }}
   catch {{ Start-Sleep -Milliseconds 500 }}
 }}
 if (-not $moved) {{
@@ -179,19 +199,27 @@ if (-not $moved) {{
 
 $copied = $false
 for ($i = 0; $i -lt 20; $i++) {{
-  try {{ Copy-Item -LiteralPath $new -Destination $target -Force -ErrorAction Stop; $copied = $true; break }}
+  try {{ Copy-Item -LiteralPath $newL -Destination $targetL -Force -ErrorAction Stop; $copied = $true; break }}
   catch {{ Start-Sleep -Milliseconds 500 }}
 }}
 if (-not $copied) {{
   Log 'copy new exe failed, rolling back'
-  Finish $false '更新失败' '无法写入新程序文件（可能被安全软件锁定），已恢复旧版本'
-  Move-Item -LiteralPath $backup -Destination $target -Force
+  $restored = $false
+  for ($i = 0; $i -lt 10; $i++) {{
+    try {{ Move-Item -LiteralPath $backupL -Destination $targetL -Force -ErrorAction Stop; $restored = $true; break }}
+    catch {{ Start-Sleep -Milliseconds 500 }}
+  }}
+  if ($restored) {{
+    Finish $false '更新失败' '无法写入新程序文件（可能被安全软件锁定），已恢复旧版本'
+  }} else {{
+    Finish $false '更新失败' '无法写入新程序文件，且自动恢复旧版本失败；请到发布页手动下载便携包覆盖'
+  }}
   Restart-Old
   exit 1
 }}
 
 if ($sibling) {{
-  try {{ Copy-Item -LiteralPath $target -Destination $sibling -Force -ErrorAction Stop; Log 'sibling synced' }}
+  try {{ Copy-Item -LiteralPath $targetL -Destination $siblingL -Force -ErrorAction Stop; Log 'sibling synced' }}
   catch {{ Log 'sibling sync failed' }}
 }}
 Log 'replace done'
@@ -200,7 +228,8 @@ Step 98 '程序文件已替换' '新版本已写入，准备重新启动' $false
 if ($mode -eq 'service') {{
   Log 'starting service'
   Step 99 '正在启动后台服务' '正在重新启动 LanSync 服务' $false $false
-  sc.exe start {service} | Out-Null
+  $svcOut = sc.exe start {service} 2>&1 | Out-String
+  Log ('sc start -> ' + $svcOut.Trim())
 }} else {{
   Start-Sleep -Seconds 2
   for ($i = 0; $i -lt 6; $i++) {{
@@ -209,8 +238,8 @@ if ($mode -eq 'service') {{
     Start-Sleep -Seconds 2
     if (Test-NewApp) {{
       Log ('new version ' + $version + ' confirmed listening')
-      Remove-Item -LiteralPath $backup -Force
-      Remove-Item -LiteralPath $new -Force
+      Remove-Item -LiteralPath $backupL -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
       Finish $true '更新完成' ('新版本 v' + $version + ' 已启动')
       exit 0
     }}
@@ -218,10 +247,10 @@ if ($mode -eq 'service') {{
   Log 'new version failed to start, rolling back'
   try {{
     Stop-Started
-    Copy-Item -LiteralPath $backup -Destination $target -Force -ErrorAction Stop
-    if ($sibling) {{ Copy-Item -LiteralPath $target -Destination $sibling -Force -ErrorAction SilentlyContinue }}
-    Remove-Item -LiteralPath $backup -Force
-    Remove-Item -LiteralPath $new -Force
+    Copy-Item -LiteralPath $backupL -Destination $targetL -Force -ErrorAction Stop
+    if ($sibling) {{ Copy-Item -LiteralPath $targetL -Destination $siblingL -Force -ErrorAction SilentlyContinue }}
+    Remove-Item -LiteralPath $backupL -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
   }} catch {{ Log ('rollback failed: ' + $_.Exception.Message) }}
   Finish $false '启动失败' '新版本未能自动启动，已恢复旧版本'
   Start-App
@@ -230,19 +259,20 @@ if ($mode -eq 'service') {{
 Start-Sleep -Seconds 3
 if (Test-NewApp) {{
   Log ('new version ' + $version + ' confirmed listening')
-  Remove-Item -LiteralPath $backup -Force
-  Remove-Item -LiteralPath $new -Force
+  Remove-Item -LiteralPath $backupL -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
   Finish $true '更新完成' ('后台服务已启动，新版本 v' + $version + ' 运行中')
 }} else {{
   Log 'service start failed, rolling back'
   try {{
-    Copy-Item -LiteralPath $backup -Destination $target -Force -ErrorAction Stop
-    if ($sibling) {{ Copy-Item -LiteralPath $target -Destination $sibling -Force -ErrorAction SilentlyContinue }}
-    Remove-Item -LiteralPath $backup -Force
-    Remove-Item -LiteralPath $new -Force
+    Copy-Item -LiteralPath $backupL -Destination $targetL -Force -ErrorAction Stop
+    if ($sibling) {{ Copy-Item -LiteralPath $targetL -Destination $siblingL -Force -ErrorAction SilentlyContinue }}
+    Remove-Item -LiteralPath $backupL -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
   }} catch {{ Log ('rollback failed: ' + $_.Exception.Message) }}
   Finish $false '启动失败' '服务未能启动，已恢复旧版本'
-  sc.exe start {service} | Out-Null
+  $svcOut = sc.exe start {service} 2>&1 | Out-String
+  Log ('sc restart -> ' + $svcOut.Trim())
 }}
 Log '=== done ==='
 "#,
@@ -275,7 +305,7 @@ pub fn schedule(params: &ApplyParams) -> Result<PathBuf> {
     let text = build_script(params);
     let mut bytes = vec![0xEF, 0xBB, 0xBF]; // UTF-8 BOM：PowerShell 5.1 必需
     bytes.extend_from_slice(text.as_bytes());
-    std::fs::write(&script, bytes)?;
+    write_new_file(&script, &bytes)?;
     let status = status_path(&params.data_dir);
     if status.exists() {
         let _ = std::fs::remove_file(&status);
@@ -284,7 +314,7 @@ pub fn schedule(params: &ApplyParams) -> Result<PathBuf> {
         "WindowsPowerShell/v1.0/powershell.exe",
         "powershell.exe",
     );
-    std::process::Command::new(powershell)
+    let mut child = std::process::Command::new(powershell)
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -296,7 +326,68 @@ pub fn schedule(params: &ApplyParams) -> Result<PathBuf> {
         .arg(&script)
         .spawn()
         .map_err(|err| anyhow!("启动更新脚本失败：{err}"))?;
+    // 脚本正常情况下会等旧进程退出（最长 90 秒），绝不会立刻结束。
+    // 瞬间退出说明它被组策略/安全软件拦截或语法拒绝：此时不能直接退出程序，
+    // 否则用户只看到窗口消失、没有任何提示。
+    std::thread::sleep(Duration::from_millis(500));
+    if let Ok(Some(status)) = child.try_wait() {
+        let _ = std::fs::remove_file(&script);
+        return Err(anyhow!(
+            "更新脚本启动后立即退出（{}），可能被安全软件或组策略拦截，程序未改动",
+            status
+        ));
+    }
+    cleanup_stale(&update_dir);
     Ok(script)
+}
+
+/// 独占创建（create_new）：同名脚本已存在时直接失败，绝不覆盖别人预置的文件。
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| anyhow!("创建更新脚本失败：{err}"))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// 清理 update 目录里超过 24 小时的旧脚本/下载包/回滚残留，避免失败重试不断堆积；
+/// 只删我们自己的文件，且保留时间余量以免误删并发/刚重启的更新。
+fn cleanup_stale(update_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(update_dir) else {
+        return;
+    };
+    // 启动时做一次“失败残留”归零：脚本结束（成功或回滚）后自身已无用途，
+    // 但无法安全自删正在执行的脚本，于是保留 10 分钟余量供更新结果排查；
+    // 回滚遗留的 lan-sync-*.exe / .exe.old 同理。
+    let recent = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(600))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(24 * 3600))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_script = name.starts_with("apply_update-") && name.ends_with(".ps1");
+        let is_package = name.starts_with("lan-sync-") || name.ends_with(".exe.old");
+        if !is_script && !is_package {
+            continue;
+        }
+        // 脚本：10 分钟后清理；下载包/回滚残留：24 小时后清理。
+        let limit = if is_script { recent } else { cutoff };
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map(|modified| modified < limit)
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -346,7 +437,9 @@ mod tests {
         assert!(script.contains("更新取消"));
         assert!(script.contains("exit 1"));
         let abort = script.find("if (-not $oldGone)").unwrap();
-        let replace = script.find("Move-Item -LiteralPath $target -Destination $backup").unwrap();
+        let replace = script
+            .find("Move-Item -LiteralPath $targetL -Destination $backupL")
+            .unwrap();
         assert!(abort < replace, "旧进程未退出时必须先中止，不能继续替换");
     }
 

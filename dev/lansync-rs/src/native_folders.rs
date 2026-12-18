@@ -15,14 +15,14 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        WS_MAXIMIZEBOX, WS_THICKFRAME,
-        CreateWindowExW, DefWindowProcW, DestroyWindow,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer,
         GetClientRect, GetWindowLongPtrW, LoadCursorW, MessageBoxW,
         PostQuitMessage, RegisterClassW,
-        SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+        SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
         CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, LB_ADDSTRING, LB_GETCURSEL,
         LB_RESETCONTENT, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, SW_SHOW, WM_COMMAND,
-        WM_CREATE, WM_DESTROY, WM_PAINT, WNDCLASSW,
+        WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_PAINT, WM_TIMER, WNDCLASSW,
         WS_OVERLAPPEDWINDOW,
     };
 
@@ -30,6 +30,19 @@ mod imp {
     const CLIENT_W: i32 = 860;
     const CLIENT_H: i32 = 560;
     const FIELD_H: i32 = 34;
+    const ID_FOLDERS: usize = 2401;
+    const ID_TOGGLE_ENABLED: usize = 2402;
+    const ID_REMOVE: usize = 2403;
+    const ID_TOGGLE_PEER: usize = 2404;
+    const ID_CLOSE: usize = 2405;
+    const ID_RENAME: usize = 2406;
+    const ID_PEERS: usize = 2407;
+    const ID_NAME_EDIT: usize = 2408;
+    const ID_REFRESH: usize = 2409;
+    /// 弹窗打开期间每 2 秒检查一次共享状态（对端接受/拒绝/撤销授权后
+    /// 界面不再停留在旧的「待接受」，避免据此误点取消把对方刚接受的授权撤掉）。
+    const TIMER_REFRESH: usize = 2420;
+    const REFRESH_MS: u32 = 2000;
     static REGISTERED: AtomicBool = AtomicBool::new(false);
 
     fn wide(text: &str) -> Vec<u16> {
@@ -66,7 +79,7 @@ mod imp {
                 content_w,
                 content_h,
                 "共享文件夹与授权",
-                "左侧选择共享文件夹，右侧勾选允许同步的设备",
+                "左侧选择共享文件夹，右侧选择设备后点「授权/取消授权」",
             );
             let p = theme::palette();
             let bold = theme::ui_fonts().bold;
@@ -86,6 +99,7 @@ mod imp {
     struct FolderRow {
         id: String,
         name: String,
+        path: String,
         enabled: bool,
         peers: Vec<String>,
         pending: Vec<String>,
@@ -104,15 +118,67 @@ mod imp {
         name_edit: HWND,
         rows: Vec<FolderRow>,
         peer_rows: Vec<PeerRow>,
+        /// 上次 reload 时的数据签名：定时器只在共享状态真的变化时才重建列表。
+        last_sig: String,
+        /// 程序上次写入名称输入框的内容；输入框内容与它不同说明用户正在改名。
+        name_shown: String,
+        /// 名称输入框当前对应的文件夹 id，用于切换文件夹时重置名称框。
+        shown_folder_id: String,
     }
 
     fn snapshot(host: &Orchestrator) -> Value {
         host.snapshot()
     }
 
-    fn reload(ctx: &mut Ctx) {
-        let prev_folder = selected_folder(ctx).map(|i| ctx.rows[i].id.clone());
+    /// 只提取文件夹弹窗关心的字段做签名：共享授权/待接受设备/设备名/在线态。
+    fn rows_signature(state: &Value) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(folders) = state.get("folders").and_then(|v| v.as_array()) {
+            for f in folders {
+                parts.push(format!(
+                    "F|{}|{}|{}|{}|{}|{}",
+                    f.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                    f.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    f.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+                    f.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                    f.get("peers").map(|v| v.to_string()).unwrap_or_default(),
+                    f.get("pending_peers")
+                        .or_else(|| f.get("pending"))
+                        .map(|v| v.to_string())
+                        .unwrap_or_default(),
+                ));
+            }
+        }
+        if let Some(peers) = state.get("peers").and_then(|v| v.as_array()) {
+            for p in peers {
+                parts.push(format!(
+                    "P|{}|{}|{}",
+                    p.get("device_id").and_then(|v| v.as_str()).unwrap_or(""),
+                    p.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    p.get("online").and_then(|v| v.as_bool()).unwrap_or(false),
+                ));
+            }
+        }
+        parts.join("\n")
+    }
+
+    /// 定时器回调：共享状态（尤其 pending_peers/peers）变化时刷新；用户正在改名
+    /// 或输入框有未提交内容时保留输入框文字，不覆盖。
+    fn auto_refresh(ctx: &mut Ctx) {
         let state = snapshot(&ctx.host);
+        if rows_signature(&state) != ctx.last_sig {
+            apply_reload(ctx, &state);
+        }
+    }
+
+    fn reload(ctx: &mut Ctx) {
+        let state = snapshot(&ctx.host);
+        apply_reload(ctx, &state);
+    }
+
+    fn apply_reload(ctx: &mut Ctx, state: &Value) {
+        ctx.last_sig = rows_signature(state);
+        let prev_folder = selected_folder(ctx).map(|i| ctx.rows[i].id.clone());
         ctx.rows.clear();
         unsafe { SendMessageW(ctx.folders, LB_RESETCONTENT, 0, 0) };
         if let Some(items) = state.get("folders").and_then(|v| v.as_array()) {
@@ -123,6 +189,7 @@ mod imp {
                     .unwrap_or("")
                     .to_string();
                 let name = folder.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                let path = folder.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let enabled = folder.get("enabled").and_then(|v| v.as_bool()) != Some(false);
                 let peers: Vec<String> = folder
                     .get("peers")
@@ -143,22 +210,39 @@ mod imp {
                             .collect()
                     })
                     .unwrap_or_default();
-                let text = format!(
-                    "{}  ·  {}  ·  授权 {} 台{}",
-                    name,
-                    if enabled { "启用" } else { "已暂停" },
-                    peers.len(),
-                    if pending.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · 待接受 {}", pending.len())
-                    }
-                );
+                let text = if path.is_empty() {
+                    format!(
+                        "{}  ·  {}  ·  授权 {} 台{}",
+                        name,
+                        if enabled { "启用" } else { "已暂停" },
+                        peers.len(),
+                        if pending.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · 待接受 {}", pending.len())
+                        }
+                    )
+                } else {
+                    // 含路径，两个同名文件夹（如 D:\work\Docs 与 D:\home\Docs）可以区分。
+                    format!(
+                        "{}  ·  {}  ·  {}  ·  授权 {} 台{}",
+                        name,
+                        path,
+                        if enabled { "启用" } else { "已暂停" },
+                        peers.len(),
+                        if pending.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · 待接受 {}", pending.len())
+                        }
+                    )
+                };
                 let text = wide(&text);
                 unsafe { SendMessageW(ctx.folders, LB_ADDSTRING, 0, text.as_ptr() as LPARAM) };
                 ctx.rows.push(FolderRow {
                     id,
                     name: name.to_string(),
+                    path: path.to_string(),
                     enabled,
                     peers,
                     pending,
@@ -178,7 +262,7 @@ mod imp {
         } else {
             set_text(
                 ctx.status,
-                "选中左侧文件夹，在右侧勾选/取消授权设备；未授权设备不同步该文件夹。",
+                "选中左侧文件夹，在右侧选择设备并点「授权/取消授权」；未授权设备不同步该文件夹。",
             );
         }
     }
@@ -199,6 +283,8 @@ mod imp {
         ctx.peer_rows.clear();
         unsafe { SendMessageW(ctx.peers, LB_RESETCONTENT, 0, 0) };
         let Some(index) = selected_folder(ctx) else {
+            ctx.name_shown.clear();
+            ctx.shown_folder_id.clear();
             set_text(ctx.name_edit, "");
             refresh_buttons(ctx);
             return;
@@ -247,17 +333,54 @@ mod imp {
             unsafe { SendMessageW(ctx.peers, 0x0186, index, 0) };
         }
         let name = ctx.rows[index].name.clone();
-        set_text(ctx.name_edit, &name);
+        let folder_id = ctx.rows[index].id.clone();
+        let current = unsafe { theme::text_of(ctx.name_edit) };
+        // 切换文件夹，或输入框内容仍是程序上次写入的名称（用户没有改过）时才更新；
+        // 用户手动输入了新名称时，定时刷新绝不能覆盖他的输入。
+        if ctx.shown_folder_id != folder_id || current == ctx.name_shown {
+            set_text(ctx.name_edit, &name);
+            ctx.name_shown = name;
+        }
+        ctx.shown_folder_id = folder_id;
         refresh_buttons(ctx);
     }
 
     fn refresh_buttons(ctx: &Ctx) {
-        let has_folder = selected_folder(ctx).is_some();
-        let has_peer = has_folder && selected_peer(ctx).is_some();
-        unsafe { theme::enable_control(ctx.hwnd, 2402, has_folder) };
-        unsafe { theme::enable_control(ctx.hwnd, 2403, has_folder) };
-        unsafe { theme::enable_control(ctx.hwnd, 2406, has_folder) };
-        unsafe { theme::enable_control(ctx.hwnd, 2404, has_peer) };
+        let folder_index = selected_folder(ctx);
+        let has_folder = folder_index.is_some();
+        let peer_index = selected_peer(ctx);
+        let has_peer = has_folder && peer_index.is_some();
+        unsafe { theme::enable_control(ctx.hwnd, ID_TOGGLE_ENABLED as i32, has_folder) };
+        unsafe { theme::enable_control(ctx.hwnd, ID_REMOVE as i32, has_folder) };
+        unsafe { theme::enable_control(ctx.hwnd, ID_RENAME as i32, has_folder) };
+        unsafe { theme::enable_control(ctx.hwnd, ID_NAME_EDIT as i32, has_folder) };
+        unsafe { theme::enable_control(ctx.hwnd, ID_TOGGLE_PEER as i32, has_peer) };
+        // 按钮文字直接说明点下去会发生什么，避免「暂停/启用」二义性。
+        let enabled_label = match folder_index {
+            Some(index) if !ctx.rows[index].enabled => "启用",
+            _ => "暂停",
+        };
+        set_text(
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(ctx.hwnd, ID_TOGGLE_ENABLED as i32) },
+            enabled_label,
+        );
+        let peer_label = match (folder_index, peer_index) {
+            (Some(fi), Some(pi)) => {
+                let peer_id = &ctx.peer_rows[pi].id;
+                if ctx.rows[fi].peers.iter().any(|p| p == peer_id)
+                    || ctx.rows[fi].pending.iter().any(|p| p == peer_id)
+                {
+                    "取消授权"
+                } else {
+                    "授权"
+                }
+            }
+            _ => "授权",
+        };
+        set_text(
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(ctx.hwnd, ID_TOGGLE_PEER as i32) },
+            peer_label,
+        );
     }
 
     fn selected_peer(ctx: &Ctx) -> Option<usize> {
@@ -280,41 +403,41 @@ mod imp {
         };
         let folder_id = ctx.rows[fi].id.clone();
         let peer_id = ctx.peer_rows[pi].id.clone();
-        let was_requested = ctx.rows[fi].peers.iter().any(|p| p == &peer_id)
-            || ctx.rows[fi].pending.iter().any(|p| p == &peer_id);
         let state = snapshot(&ctx.host);
-        let mut desired: Vec<String> = state
+        // 方向以最新快照为准：弹窗打开期间对端可能刚接受/撤销邀请，缓存的
+        // [待接受] 行不代表当前真实授权状态。
+        let fresh = state
             .get("folders")
             .and_then(|v| v.as_array())
             .and_then(|rows| {
                 rows.iter().find(|f| {
                     f.get("id").and_then(|v| v.as_str()) == Some(folder_id.as_str())
                 })
-            })
-            .and_then(|f| f.get("peers").or_else(|| f.get("pending")))
-            .and_then(|v| v.as_array())
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(f) = state
-            .get("folders")
-            .and_then(|v| v.as_array())
-            .and_then(|rows| {
-                rows.iter().find(|f| {
-                    f.get("id").and_then(|v| v.as_str()) == Some(folder_id.as_str())
-                })
-            })
-        {
-            if let Some(pending) = f.get("pending_peers").and_then(|v| v.as_array()) {
-                for id in pending.iter().filter_map(|v| v.as_str()) {
-                    if !desired.iter().any(|p| p == id) {
-                        desired.push(id.to_string());
+            });
+        let mut desired: Vec<String> = Vec::new();
+        let mut was_requested = false;
+        if let Some(folder) = fresh {
+            for key in ["peers", "pending_peers", "pending"] {
+                if let Some(rows) = folder.get(key).and_then(|v| v.as_array()) {
+                    for id in rows.iter().filter_map(|v| v.as_str()) {
+                        if id == peer_id {
+                            was_requested = true;
+                        }
+                        if !desired.iter().any(|p| p == id) {
+                            desired.push(id.to_string());
+                        }
                     }
                 }
             }
+        } else {
+            was_requested = ctx.rows[fi].peers.iter().any(|p| p == &peer_id)
+                || ctx.rows[fi].pending.iter().any(|p| p == &peer_id);
+            desired = ctx.rows[fi]
+                .peers
+                .iter()
+                .chain(ctx.rows[fi].pending.iter())
+                .cloned()
+                .collect();
         }
         if was_requested {
             desired.retain(|p| p != &peer_id);
@@ -375,8 +498,15 @@ mod imp {
             return;
         };
         let folder_id = ctx.rows[fi].id.clone();
+        let folder_name = ctx.rows[fi].name.clone();
+        let folder_path = ctx.rows[fi].path.clone();
         let title = wide("移除共享文件夹");
-        let body = wide("只从同步列表移除，不会删除磁盘上的文件。确定移除？");
+        let body_text = if folder_path.is_empty() {
+            format!("只从同步列表移除，不会删除磁盘上的文件。\r\n\r\n文件夹：{folder_name}\r\n\r\n确定移除？")
+        } else {
+            format!("只从同步列表移除，不会删除磁盘上的文件。\r\n\r\n文件夹：{folder_name}\r\n路径：{folder_path}\r\n\r\n确定移除？")
+        };
+        let body = wide(&body_text);
         let answer = unsafe {
             MessageBoxW(
                 ctx.hwnd,
@@ -416,40 +546,50 @@ mod imp {
         }
         let ctx = &mut *ptr;
         match msg {
+            WM_TIMER if w == TIMER_REFRESH => {
+                auto_refresh(ctx);
+                0
+            }
+            WM_KEYDOWN if w == 0x74 => {
+                reload(ctx);
+                0
+            }
             WM_COMMAND => {
                 let id = w & 0xffff;
                 let code = (w >> 16) & 0xffff;
-                if id == 2401 && code == 1 {
+                if id == ID_FOLDERS && code == 1 {
                     reload_peers(ctx);
                     return 0;
                 }
-                if id == 2401 && code == 2 {
+                if id == ID_FOLDERS && code == 2 {
                     // 双击文件夹：聚焦名称框并全选，方便直接改名
-                    theme::focus_control_id(hwnd, 2408);
+                    theme::focus_control_id(hwnd, ID_NAME_EDIT as i32);
                     return 0;
                 }
-                if id == 2407 && code == 1 {
+                if id == ID_PEERS && code == 1 {
                     refresh_buttons(ctx);
                     return 0;
                 }
-                if id == 2407 && code == 2 {
+                if id == ID_PEERS && code == 2 {
                     // 双击设备：快速切换授权
                     toggle_peer(ctx);
                     return 0;
                 }
                 match id {
-                    2402 => toggle_enabled(ctx),
-                    2403 => remove(ctx),
-                    2404 => toggle_peer(ctx),
-                    2406 => rename(ctx),
-                    2405 => {
+                    ID_TOGGLE_ENABLED => toggle_enabled(ctx),
+                    ID_REMOVE => remove(ctx),
+                    ID_TOGGLE_PEER => toggle_peer(ctx),
+                    ID_RENAME => rename(ctx),
+                    ID_CLOSE => {
                         unsafe { DestroyWindow(hwnd) };
                     }
+                    ID_REFRESH => reload(ctx),
                     _ => {}
                 }
                 0
             }
             WM_DESTROY => {
+                unsafe { KillTimer(hwnd, TIMER_REFRESH) };
                 unsafe { PostQuitMessage(0) };
                 0
             }
@@ -485,6 +625,9 @@ mod imp {
                 name_edit: std::ptr::null_mut(),
                 rows: Vec::new(),
                 peer_rows: Vec::new(),
+                last_sig: String::new(),
+                name_shown: String::new(),
+                shown_folder_id: String::new(),
             });
             let ptr = &mut *ctx as *mut Ctx;
             let title = wide("LanSync 共享文件夹与授权");
@@ -492,7 +635,7 @@ mod imp {
                 0,
                 class.as_ptr(),
                 title.as_ptr(),
-                WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX,
+                WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX & !WS_MINIMIZEBOX,
                 0,
                 0,
                 theme::px(860),
@@ -507,27 +650,32 @@ mod imp {
             }
             theme::fit_client_size(hwnd, CLIENT_W, CLIENT_H);
             theme::center_window(hwnd, parent);
-            ctx.folders = theme::create_listbox_id(hwnd, 2401);
+            ctx.folders = theme::create_listbox_id(hwnd, ID_FOLDERS);
             place(ctx.folders, 26, 106, 386, 300);
-            ctx.peers = theme::create_listbox_id(hwnd, 2407);
+            ctx.peers = theme::create_listbox_id(hwnd, ID_PEERS);
             place(ctx.peers, 430, 106, 404, 300);
             ctx.status = theme::create_label(hwnd, "");
             place(ctx.status, 24, 416, 812, 22);
             ctx.name_edit = theme::create_input(hwnd, "", false);
             theme::set_cue(ctx.name_edit, "输入新名称后点「重命名」或按 Enter");
             theme::set_max_len(ctx.name_edit, 32);
-            theme::bind_enter(ctx.name_edit, 2406);
-            SetWindowLongPtrW(ctx.name_edit, -12, 2408); // GWLP_ID
+            theme::bind_enter(ctx.name_edit, ID_RENAME);
+            SetWindowLongPtrW(ctx.name_edit, -12, ID_NAME_EDIT as isize); // GWLP_ID
             theme::place_input(ctx.name_edit, 24, 446, 280, FIELD_H);
-            theme::create_button(hwnd, "重命名", 312, 446, 88, FIELD_H, 2406, ButtonKind::Secondary);
-            theme::create_button(hwnd, "暂停/启用", 408, 504, 100, 32, 2402, ButtonKind::Secondary);
-            theme::create_button(hwnd, "移除", 516, 504, 84, 32, 2403, ButtonKind::Danger);
-            theme::create_button(hwnd, "授权/取消授权", 608, 504, 132, 32, 2404, ButtonKind::Primary);
-            theme::create_button(hwnd, "关闭", 748, 504, 88, 32, 2405, ButtonKind::Secondary);
+            theme::create_button(hwnd, "重命名", 312, 446, 88, FIELD_H, ID_RENAME, ButtonKind::Secondary);
+            theme::create_button(hwnd, "刷新", 24, 504, 88, 32, ID_REFRESH, ButtonKind::Secondary);
+            theme::create_button(hwnd, "暂停/启用", 408, 504, 100, 32, ID_TOGGLE_ENABLED, ButtonKind::Secondary);
+            theme::create_button(hwnd, "移除", 516, 504, 84, 32, ID_REMOVE, ButtonKind::Danger);
+            theme::create_button(hwnd, "授权/取消授权", 608, 504, 132, 32, ID_TOGGLE_PEER, ButtonKind::Primary);
+            theme::create_button(hwnd, "关闭", 748, 504, 88, 32, ID_CLOSE, ButtonKind::Secondary);
             reload(&mut ctx);
+            // 对端接受/拒绝/撤销共享不会通知本弹窗；定时对账，避免「待接受」
+            // 过期状态误导用户把刚接受的授权又取消掉。
+            SetTimer(hwnd, TIMER_REFRESH, REFRESH_MS, None);
             ShowWindow(hwnd, SW_SHOW);
             theme::focus_control(ctx.folders);
-            theme::run_modal_loop(hwnd, parent, 2404);
+            // 默认回车落在安全的「关闭」上：列表获得焦点时误按 Enter 不会悄悄改授权。
+            theme::run_modal_loop(hwnd, parent, ID_CLOSE);
             drop(ctx);
             true
         }

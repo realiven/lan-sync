@@ -42,7 +42,13 @@ pub fn run(base: &Path, duration: f64) -> Result<i32> {
     b.start(0.5)?;
 
     let started = Instant::now();
-    let total = Duration::from_secs_f64(duration.max(5.0));
+    // infinity/NaN/超大时长会让 Duration::from_secs_f64 直接 panic，这里限制在合理范围。
+    let secs = if duration.is_finite() {
+        duration.clamp(5.0, 86_400.0)
+    } else {
+        60.0
+    };
+    let total = Duration::from_secs_f64(secs);
     let mut converged = false;
     while started.elapsed() < total {
         std::thread::sleep(Duration::from_secs(1));

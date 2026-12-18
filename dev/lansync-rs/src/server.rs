@@ -4,7 +4,7 @@
 //! 然后交给 SyncSession 以响应方角色运行。
 
 use std::collections::HashMap;
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -19,6 +19,30 @@ use crate::protocol::{
 
 /// 同时处理的同步连接上限（正常局域网设备远小于该值，留足余量）。
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+/// 单个来源 IP 的连接上限：防止一台主机占满全部 32 个槽位。
+const MAX_CONNECTIONS_PER_IP: usize = 8;
+
+/// 连接槽位 RAII 守卫：无论线程正常结束、提前返回还是 panic 都会归还计数。
+struct ConnSlot {
+    active: Arc<AtomicUsize>,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: Option<IpAddr>,
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        if let Some(ip) = self.ip {
+            let mut map = self.per_ip.lock().unwrap();
+            if let Some(count) = map.get_mut(&ip) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&ip);
+                }
+            }
+        }
+    }
+}
 
 pub struct SyncServer {
     host: Arc<dyn SyncHost>,
@@ -82,39 +106,59 @@ impl SyncServer {
                 // 未认证连接的并发上限：防止局域网恶意/异常客户端通过大量连接耗尽线程和内存。
                 let active = Arc::new(AtomicUsize::new(0));
                 let rejected = Arc::new(AtomicUsize::new(0));
+                let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
+                // 每来源 IP 的握手失败日志节流时间戳：重复失败每分钟最多记一条 WARNING。
+                let recent_failures: Arc<Mutex<HashMap<IpAddr, std::time::Instant>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, addr)) => {
                             // Windows 上 accept 会继承监听 socket 的非阻塞模式，
                             // 不设回阻塞会让后续 read 立即返回 WSAEWOULDBLOCK。
                             let _ = stream.set_nonblocking(false);
-                            if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
-                                active.fetch_sub(1, Ordering::SeqCst);
+                            let ip = addr.ip();
+                            let mut admitted = false;
+                            if active.load(Ordering::SeqCst) < MAX_CONCURRENT_CONNECTIONS {
+                                let mut map = per_ip.lock().unwrap();
+                                let count = map.entry(ip).or_insert(0);
+                                if *count < MAX_CONNECTIONS_PER_IP {
+                                    *count += 1;
+                                    admitted = true;
+                                }
+                            }
+                            if !admitted {
                                 let n = rejected.fetch_add(1, Ordering::Relaxed) + 1;
                                 if n == 1 || n % 100 == 0 {
                                     host.log(
                                         "WARNING",
                                         &format!(
-                                            "并发同步连接已达上限 {MAX_CONCURRENT_CONNECTIONS}，暂时拒绝来自 {} 的连接（累计 {n} 次）",
-                                            addr.ip()
+                                            "同步连接已达上限（总 {MAX_CONCURRENT_CONNECTIONS} / 单 IP {MAX_CONNECTIONS_PER_IP}），暂时拒绝来自 {} 的连接（累计 {n} 次）",
+                                            ip
                                         ),
                                     );
                                 }
                                 drop(stream);
                                 continue;
                             }
+                            active.fetch_add(1, Ordering::SeqCst);
                             let host = Arc::clone(&host);
-                            let address = addr.ip().to_string();
-                            let active_conn = Arc::clone(&active);
+                            let address = ip.to_string();
+                            let slot = ConnSlot {
+                                active: Arc::clone(&active),
+                                per_ip: Arc::clone(&per_ip),
+                                ip: Some(ip),
+                            };
+                            let failures = Arc::clone(&recent_failures);
                             if std::thread::Builder::new()
                                 .name("lansync-conn".into())
                                 .spawn(move || {
-                                    handle_connection(host, stream, address);
-                                    active_conn.fetch_sub(1, Ordering::SeqCst);
+                                    let _slot = slot;
+                                    handle_connection(host, stream, address, failures);
                                 })
                                 .is_err()
                             {
-                                active.fetch_sub(1, Ordering::SeqCst);
+                                // spawn 失败时闭包（连同 slot）已被丢弃，计数自动归还。
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -127,8 +171,8 @@ impl SyncServer {
                     }
                 }
             })
-            .ok();
-        *self.handle.lock().unwrap() = handle;
+            .map_err(|err| anyhow!("启动同步服务线程失败：{err}"))?;
+        *self.handle.lock().unwrap() = Some(handle);
         Ok(port)
     }
 
@@ -140,7 +184,12 @@ impl SyncServer {
     }
 }
 
-fn handle_connection(host: Arc<dyn SyncHost>, stream: TcpStream, address: String) {
+fn handle_connection(
+    host: Arc<dyn SyncHost>,
+    stream: TcpStream,
+    address: String,
+    recent_failures: Arc<Mutex<HashMap<IpAddr, std::time::Instant>>>,
+) {
     // 登记连接：进程停机时通过注册表 shutdown，阻塞中的握手/会话立即退出。
     let _conn_guard = host.register_connection(&stream);
     let cfg = host.session_config();
@@ -171,6 +220,7 @@ fn handle_connection(host: Arc<dyn SyncHost>, stream: TcpStream, address: String
     let digests: HashMap<String, String> = cfg
         .folders
         .iter()
+        .filter(|folder| folder.enabled)
         .filter_map(|folder| {
             host.folder_digest(&folder.id)
                 .ok()
@@ -180,6 +230,7 @@ fn handle_connection(host: Arc<dyn SyncHost>, stream: TcpStream, address: String
     let bucket_digests: HashMap<String, HashMap<String, String>> = cfg
         .folders
         .iter()
+        .filter(|folder| folder.enabled)
         .filter_map(|folder| {
             host.bucket_digests(&folder.id)
                 .ok()
@@ -208,25 +259,47 @@ fn handle_connection(host: Arc<dyn SyncHost>, stream: TcpStream, address: String
                 ProtocolError::Auth(msg) | ProtocolError::Protocol(msg) => msg,
                 other => other.to_string(),
             };
-            host.log(
-                "WARNING",
-                &format!("拒绝来自 {} 的连接: {message}", if address.is_empty() { "?" } else { &address }),
-            );
+            // 未认证握手失败做每 IP 节流：扫描/暴力尝试不再每个连接刷一条 WARNING 日志。
+            let ip_key = address.parse::<IpAddr>().ok();
+            let should_log = {
+                let mut map = recent_failures.lock().unwrap();
+                match ip_key.and_then(|ip| map.get(&ip).copied()) {
+                    Some(last) if last.elapsed() < Duration::from_secs(60) => false,
+                    _ => {
+                        if let Some(ip) = ip_key {
+                            map.insert(ip, std::time::Instant::now());
+                        }
+                        if map.len() > 256 {
+                            map.retain(|_, at| at.elapsed() < Duration::from_secs(600));
+                        }
+                        true
+                    }
+                }
+            };
+            if should_log {
+                host.log(
+                    "WARNING",
+                    &format!("拒绝来自 {} 的连接: {message}", if address.is_empty() { "?" } else { &address }),
+                );
+            }
             return;
         }
     };
 
-    if let Err(message) = host.verify_peer_identity(&peer.device_id, &peer.device_pub) {
-        host.log("WARNING", &format!("拒绝对端设备身份：{message}"));
+    // 确定性方向：只有 device_id 较小的一侧担任 initiator。
+    // 先判方向再绑公钥：被丢弃的反向连接不应写入 peer_keys 绑定表。
+    // 同时记录对端地址，这样只有单边手动对端时，本机下一轮会主动回连。
+    if peer.device_id > cfg.device_id {
+        host.note_peer(&peer, Some(&address));
+        host.log(
+            "INFO",
+            &format!("对端 {} 发起了连接，按约定方向由本机回连", peer.device_name),
+        );
         return;
     }
 
-    // 确定性方向：只有 device_id 较小的一侧担任 initiator。
-    if peer.device_id > cfg.device_id {
-        host.log(
-            "INFO",
-            &format!("忽略对端 {} 发起的重复连接（应由本机发起）", peer.device_name),
-        );
+    if let Err(message) = host.verify_peer_identity(&peer.device_id, &peer.device_pub) {
+        host.log("WARNING", &format!("拒绝对端设备身份：{message}"));
         return;
     }
     if !host.accept_peer(&peer, &address) {
@@ -265,13 +338,57 @@ pub fn connect_with_timeout(
     timeout: Duration,
 ) -> std::io::Result<TcpStream> {
     use std::net::{SocketAddr, ToSocketAddrs};
-    let target = format!("{address}:{port}");
-    let mut addrs = target.to_socket_addrs()?;
-    let Some(addr) = addrs.next() else {
+    if !(1..=65535).contains(&port) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("端口无效: {port}"),
+        ));
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = address.parse::<std::net::IpAddr>() {
+        vec![SocketAddr::new(ip, port as u16)]
+    } else {
+        // 域名解析放到独立线程并按同一超时预算等待，避免 DNS 阻塞把整个拨号卡死。
+        let target = format!("{address}:{port}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("lansync-resolve".into())
+            .spawn(move || {
+                let result = target
+                    .to_socket_addrs()
+                    .map(|it| it.collect::<Vec<SocketAddr>>());
+                let _ = tx.send(result);
+            })?;
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(list)) => list,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("解析地址超时: {address}"),
+                ))
+            }
+        }
+    };
+    if addrs.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("无法解析地址: {target}"),
+            format!("无法解析地址: {address}:{port}"),
         ));
-    };
-    TcpStream::connect_timeout(&SocketAddr::from(addr), timeout)
+    }
+    // 依次尝试所有解析结果（例如 IPv6 + IPv4 双栈），每个都在剩余预算内连接。
+    let mut last_err = None;
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "连接超时")
+    }))
 }

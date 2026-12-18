@@ -289,6 +289,21 @@ impl Db {
 
     /// 用 SQLite 在线备份 API 复制整库（旧 base 表迁移前留一份可回滚副本）。
     pub fn backup_to(&self, dest: &Path) -> Result<()> {
+        let result = self.backup_to_inner(dest);
+        if result.is_err() {
+            // 失败时清掉创建了一半的目标库及 WAL/SHM 边车文件，避免留下空 .bak。
+            let _ = std::fs::remove_file(dest);
+            let mut sidecar = dest.as_os_str().to_os_string();
+            sidecar.push("-wal");
+            let _ = std::fs::remove_file(&sidecar);
+            let mut shm = dest.as_os_str().to_os_string();
+            shm.push("-shm");
+            let _ = std::fs::remove_file(&shm);
+        }
+        result
+    }
+
+    fn backup_to_inner(&self, dest: &Path) -> Result<()> {
         let api = api()?;
         let dest_db = Db::open(dest)?;
         let main = CString::new("main").expect("cstring");

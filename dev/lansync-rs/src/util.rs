@@ -167,7 +167,12 @@ pub fn safe_join(root: &Path, relpath: &str) -> Result<PathBuf, String> {
     }
     let anchor = anchor.unwrap_or_else(|| root_abs.clone());
     let anchor_canon = fs::canonicalize(&anchor).unwrap_or_else(|_| anchor.clone());
-    let root_canon = fs::canonicalize(&root_abs).unwrap_or_else(|_| root_abs.clone());
+    let root_canon = match fs::canonicalize(&root_abs) {
+        Ok(path) => path,
+        // 共享根目录尚不存在：内部不可能存在符号链接逃逸，交给调用方按需创建。
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(clean_path(&joined)),
+        Err(_) => root_abs.clone(),
+    };
     if !anchor_canon.starts_with(&root_canon) {
         return Err(format!("path escapes root: {relpath}"));
     }
@@ -375,7 +380,7 @@ pub fn prune_conflicts(
     let Ok(entries) = fs::read_dir(&parent) else {
         return Vec::new();
     };
-    let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(String, u32, SystemTime, String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
@@ -385,7 +390,20 @@ pub fn prune_conflicts(
             continue;
         }
         let fname = entry.file_name().to_string_lossy().into_owned();
-        if conflict_key(&fname) != Some((stem.to_string(), suffix.to_string())) {
+        let matches = match conflict_key(&fname) {
+            Some((kstem, ksuffix)) => {
+                (kstem == stem && ksuffix == suffix)
+                    // 超长文件名生成冲突副本时 stem 会被截短（预算是
+                    // 240 - 冲突标记 - 后缀，随设备名/扩展名变化，不能写死阈值），
+                    // 这时副本 stem 是原名 stem 的严格前缀。
+                    || (ksuffix == suffix
+                        && !kstem.is_empty()
+                        && stem.starts_with(&kstem)
+                        && stem.encode_utf16().count() > kstem.encode_utf16().count())
+            }
+            None => false,
+        };
+        if !matches {
             continue;
         }
         let Ok(rel) = path.strip_prefix(root) else {
@@ -395,20 +413,59 @@ pub fn prune_conflicts(
         if !registered.contains(&relpath) {
             continue;
         }
-        let stamp = meta.created().or_else(|_| meta.modified()).unwrap_or(UNIX_EPOCH);
-        candidates.push((stamp, relpath, path));
+        // 隔离改名会保留原文件的 CreationTime，不能按创建/修改时间排序；
+        // 优先按冲突名里自带的「时间戳 + 撞名序号」判断新旧。
+        let (ts, seq, fallback) = conflict_sort_key(&fname, &meta);
+        candidates.push((ts, seq, fallback, relpath, path));
     }
     if candidates.len() as i64 <= max_conflicts {
         return Vec::new();
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by(|a, b| {
+        (b.0.as_str(), b.1, b.2)
+            .cmp(&(a.0.as_str(), a.1, a.2))
+    });
     let mut removed = Vec::new();
-    for (_, relpath, path) in candidates.iter().skip(max_conflicts as usize) {
+    for (_, _, _, relpath, path) in candidates.iter().skip(max_conflicts as usize) {
         if fs::remove_file(path).is_ok() {
             removed.push(relpath.clone());
         }
     }
     removed
+}
+
+/// 从冲突副本文件名解析（时间戳, 撞名序号, 文件时间回退键）。
+fn conflict_sort_key(fname: &str, meta: &fs::Metadata) -> (String, u32, SystemTime) {
+    let mut ts = String::new();
+    let mut seq = 1u32;
+    if let Some(start) = fname.find(" (冲突副本 ") {
+        let rest = &fname[start + " (冲突副本 ".len()..];
+        if let Some(end) = rest.find(')') {
+            let inner = &rest[..end];
+            // 冲突名里的 `设备 年-月-日 时:分:秒`：取最后两段（日期+时间）拼成
+            // 定宽 `YYYYMMDDHHMMSS`，跨天排序才不会只比较 HHMMSS。
+            let mut tokens = inner.rsplit(' ');
+            let time = tokens.next().unwrap_or("");
+            let date = tokens.next().unwrap_or("");
+            if !date.is_empty() && !time.is_empty() {
+                ts = format!("{}{}", date.replace('-', ""), time);
+            } else {
+                ts = time.to_string();
+            }
+            let tail = &rest[end + 1..];
+            if let Some(after_dash) = tail.strip_prefix('-') {
+                let digits: String = after_dash
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(value) = digits.parse::<u32>() {
+                    seq = value;
+                }
+            }
+        }
+    }
+    let fallback = meta.created().or_else(|_| meta.modified()).unwrap_or(UNIX_EPOCH);
+    (ts, seq, fallback)
 }
 
 /// `os.replace` 在 Windows 上会被占用中的目标文件拒绝，按指数退避重试。
@@ -562,11 +619,21 @@ pub fn is_user_writable_path(path: &Path) -> bool {
 pub struct InstanceLock {
     file: Option<fs::File>,
     path: PathBuf,
+    last_error: Option<String>,
 }
 
 impl InstanceLock {
     pub fn new(path: PathBuf) -> Self {
-        Self { file: None, path }
+        Self {
+            file: None,
+            path,
+            last_error: None,
+        }
+    }
+
+    /// 最近一次加锁失败的原因；None 表示锁文件正常、失败是因为已有实例持锁。
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
     /// 尝试加锁；wait_seconds > 0 时在失败后重试（更新重启的交接窗口）。
@@ -585,7 +652,10 @@ impl InstanceLock {
 
     fn try_acquire(&mut self) -> bool {
         if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
+            if let Err(err) = fs::create_dir_all(parent) {
+                self.last_error = Some(format!("创建数据目录失败：{err}"));
+                return false;
+            }
         }
         let file = match fs::OpenOptions::new()
             .read(true)
@@ -595,8 +665,14 @@ impl InstanceLock {
             .open(&self.path)
         {
             Ok(f) => f,
-            Err(_) => return false,
+            Err(err) => {
+                // 锁文件打不开（权限不足/路径无效）不是“已有实例在运行”，
+                // 必须把真实原因带回给用户，而不是静默退出码 0。
+                self.last_error = Some(format!("打开锁文件失败：{err}"));
+                return false;
+            }
         };
+        self.last_error = None;
         let mut file = file;
         // 文件为空时先写 1 字节，锁定第一个字节。
         if file.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
@@ -606,6 +682,8 @@ impl InstanceLock {
         }
         let _ = file.seek(SeekFrom::Start(0));
         if !lock_file(&file) {
+            // 文件能打开但加锁失败：另一个实例正持有锁。
+            self.last_error = None;
             return false;
         }
         self.file = Some(file);
@@ -737,6 +815,68 @@ mod tests {
             Some(("a".to_string(), ".txt".to_string()))
         );
         assert_eq!(conflict_key("a.txt"), None);
+    }
+
+    #[test]
+    fn conflict_sort_key_keeps_date_and_seq() {
+        let dir = crate::testutil::test_dir("conflict-sort-key");
+        let a = dir.join("a (冲突副本 PC 2026-01-01 235959).txt");
+        let b = dir.join("a (冲突副本 PC 2026-01-02 000001)-2.txt");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+        let (ts_a, seq_a, _) = conflict_sort_key(&a.to_string_lossy(), &fs::metadata(&a).unwrap());
+        let (ts_b, seq_b, _) = conflict_sort_key(&b.to_string_lossy(), &fs::metadata(&b).unwrap());
+        assert_eq!(ts_a, "20260101235959");
+        assert_eq!(seq_a, 1);
+        assert_eq!(ts_b, "20260102000001");
+        assert_eq!(seq_b, 2);
+        assert!(ts_b > ts_a, "跨天应比较完整日期时间，而不是只比 HHMMSS");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_conflicts_keeps_newest_across_days() {
+        let dir = crate::testutil::test_dir("conflict-prune-days");
+        let mut registered = std::collections::HashSet::new();
+        for name in [
+            "a (冲突副本 PC 2026-01-01 235959).txt",
+            "a (冲突副本 PC 2026-01-02 000001).txt",
+            "a (冲突副本 PC 2026-01-02 000002).txt",
+            "a (冲突副本 PC 2026-01-02 000003).txt",
+        ] {
+            fs::write(dir.join(name), b"copy").unwrap();
+            registered.insert(name.to_string());
+        }
+        let removed = prune_conflicts(&dir, "a.txt", 3, &registered);
+        assert_eq!(
+            removed,
+            vec!["a (冲突副本 PC 2026-01-01 235959).txt".to_string()]
+        );
+        assert!(!dir.join("a (冲突副本 PC 2026-01-01 235959).txt").exists());
+        assert!(dir.join("a (冲突副本 PC 2026-01-02 000003).txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_conflicts_matches_truncated_stem_without_fixed_threshold() {
+        let dir = crate::testutil::test_dir("conflict-prune-truncated");
+        // 210 个 UTF-16 单元的 stem 经 conflict_relpath 会被截短（预算随设备名/后缀变化），
+        // 旧实现写死 `> 210` 会把这类已登记副本漏掉，导致冲突上限被绕过。
+        let stem = "a".repeat(210);
+        let original = format!("{stem}.txt");
+        let mut registered = std::collections::HashSet::new();
+        for ts in [1_767_000_000.0_f64, 1_767_000_100.0] {
+            let rel = conflict_relpath(&original, "PC", Some(ts));
+            let key = conflict_key(&rel).unwrap().0;
+            assert!(key.encode_utf16().count() < stem.encode_utf16().count());
+            let fname = rel.rsplit('/').next().unwrap().to_string();
+            fs::write(dir.join(&fname), b"copy").unwrap();
+            registered.insert(fname);
+        }
+        let removed = prune_conflicts(&dir, &original, 1, &registered);
+        assert_eq!(removed.len(), 1, "截短 stem 的冲突副本应计入上限并被清理");
+        assert_eq!(registered.len() - removed.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
