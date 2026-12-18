@@ -2,8 +2,8 @@
 
 ## 项目记忆（DSH · 迁移自 Claude Code）
 
-> 2026-12-18 把 Claude Code 的 LanSync 项目记忆迁入本项目：**完整细节在 `.dsh/memory/`（25 份，逐字原样复制）**，索引 `.dsh/memory/MEMORY.md`，需要细节时用 read 工具查看对应文件（正文里的 `[[名称]]` 即同目录 `<名称>.md`）。`.dsh/` 被 `.gitignore` 的 `.*/` 忽略，不入库；原始 Claude 记忆保持不动。原记忆写作时间早于本会话，个别版本表述（1.0.4/1.0.5）与当前仓库 1.0.2 不一致，以当前代码和本文件为准。
-> **接手进行中任务先读交接文档**：`.runtime/runs/20261218-0833-ui-theme-audit/HANDOFF.md`（UI/主题/100 问题审计，34 个源码文件未提交）。
+> 2026-12-18 把 Claude Code 的 LanSync 项目记忆迁入本项目：**完整细节在 `.dsh/memory/`（25 份，逐字原样复制）**，索引 `.dsh/memory/MEMORY.md`，需要细节时用 read 工具查看对应文件（正文里的 `[[名称]]` 即同目录 `<名称>.md`）。`.dsh/` 被 `.gitignore` 的 `.*/` 忽略，不入库；原始 Claude 记忆保持不动。原记忆写作时间早于本会话，个别版本表述（1.0.4/1.0.5）与当前仓库 1.0.3 不一致，以当前代码和本文件为准。
+> **接手进行中任务先读交接文档**：最新一轮的 `.runtime/runs/<最新>/HANDOFF.md`（若存在）；2026-12-18 的 UI/主题/100 问题审计已收尾并发布 v1.0.3，报告在 `.runtime/runs/20261218-0833-ui-theme-audit/report.md`。
 
 ### 项目记忆索引
 
@@ -73,7 +73,7 @@
 | 启动方式 | 复制 `dist/lan-sync.exe` → `.runtime/cache/<副本>/lan-sync-test.exe`，带 `--data-dir <测试目录> --no-tray --no-discovery`（只测同步/接口时再加 `--no-browser`；它会关闭原生窗口），测试端口 `18787/18788/18789`（备用 `18797/18798/18799`），绝不直接启动 `dist/` 原件 |
 | 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
 | 重点用例 | P0-01…P0-27（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
-| 项目基线 | 版本 `1.0.3`（2026-12-18，UI/主题 + 遗留问题收尾；未提交未发布）：单测 195 通过 / 2 ignored（lib 195 通过 / 2 ignored + bin 2）、clippy 0 error；上一发布基线 v1.0.2：单测 185 通过 / 2 ignored（lib 183 通过 / 2 ignored + bin 2）、真实进程更新脚本端到端 2/2（正常更新 + 旧进程未退出取消且不改文件）、更新结果提示端到端 22/22（无界面 3 场景 + 隐藏桌面失败提示框）、selftest 61/61、隐藏桌面界面回归 12/12、极小工作区弹窗滚动 81/81（debug + release）、弹窗打开时退出复现 settings/update 均 12 秒内退出码 0、托盘真实图标 7/7、TaskbarCreated 恢复 4/4、发布件冒烟 19/19（第二实例 0.03 秒退出）、clippy 0 error、门禁 17/17、发布件 `lan-sync.exe` 3,278,848 字节 SHA256 `13a6623984ba8ff6b72f80cc7602aad8f0a9fa7293890c9ec544e5598c3f96f2`；报告 `.runtime/runs/20261217-2300-update-fix/`；历史报告：`.runtime/runs/20261216-1326-non-ui-audit/`、`20261216-2025-hardening/`、`20261216-2115-leftovers/`、`20261216-2145-quality/`、`20261216-2323-unsafe-cleanup/`、`20261217-0210-ui-compact/`、`20261217-1430-dialog-scroll/` |
+| 项目基线 | 版本 `1.0.3`（2026-12-18，UI/主题 + 遗留问题收尾；已发布 Release v1.0.3，commit `a5963f6`，裸 exe 3,377,152 字节 SHA256 `03268d644b26ad479d83677634b88f5cb4b421be74cb2acdeb00b73ebc616970`，便携 zip 1,566,970 字节 SHA256 `3f6127330ead8609171bc35039eddcf165e4ea4a393e6cfbbb7f48cc920754d9`）：单测 195 通过 / 2 ignored（lib 195 通过 / 2 ignored + bin 2）、clippy 0 error；上一发布基线 v1.0.2：单测 185 通过 / 2 ignored（lib 183 通过 / 2 ignored + bin 2）、真实进程更新脚本端到端 2/2（正常更新 + 旧进程未退出取消且不改文件）、更新结果提示端到端 22/22（无界面 3 场景 + 隐藏桌面失败提示框）、selftest 61/61、隐藏桌面界面回归 12/12、极小工作区弹窗滚动 81/81（debug + release）、弹窗打开时退出复现 settings/update 均 12 秒内退出码 0、托盘真实图标 7/7、TaskbarCreated 恢复 4/4、发布件冒烟 19/19（第二实例 0.03 秒退出）、clippy 0 error、门禁 17/17、发布件 `lan-sync.exe` 3,278,848 字节 SHA256 `13a6623984ba8ff6b72f80cc7602aad8f0a9fa7293890c9ec544e5598c3f96f2`；报告 `.runtime/runs/20261217-2300-update-fix/`；历史报告：`.runtime/runs/20261216-1326-non-ui-audit/`、`20261216-2025-hardening/`、`20261216-2115-leftovers/`、`20261216-2145-quality/`、`20261216-2323-unsafe-cleanup/`、`20261217-0210-ui-compact/`、`20261217-1430-dialog-scroll/` |
 
 ### 项目事实
 
@@ -168,7 +168,7 @@ P2-01 托盘（需桌面会话）· P2-02 桌面图标只建一次 · P2-03 配�
 
 > 无桌面会话或涉及系统级注册时标「未覆盖」，不能算通过。
 
-### 已知缺陷与限制（1.0.2）
+### 已知缺陷与限制（1.0.3）
 
 - 目录删除/重命名通过协议 v2 的目录清单传播；非空目录仍不会被删（文件先同步、空目录后清）。
 - 多设备并发按文件夹会话串行（协议 v3+），所有现行对端均支持；同步会话占用文件夹期间后台扫描会跳过后在会话结束时补扫。

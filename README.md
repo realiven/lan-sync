@@ -5,6 +5,7 @@ Rust 实现的局域网双向文件夹同步工具。**原生 Win32 界面**（�
 - 仓库：`realiven/lan-sync`
 - 版本：`1.0.3`
 - 平台：Windows 10/11 x64（无需安装 .NET/VC++/WebView2 运行时）
+- 下载：https://github.com/realiven/lan-sync/releases/tag/v1.0.3
 
 ## 5 分钟上手
 
