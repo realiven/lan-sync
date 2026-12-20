@@ -1,0 +1,67 @@
+﻿# 本地构建脚本（Windows PowerShell）
+#
+# 本机是 x86_64-pc-windows-gnu 工具链。Rust 自带 rust-mingw 的 binutils
+# 就够用；脚本仍把它临时加进 PATH，避免链接阶段找不到 dlltool。
+#
+# 用法（在 dev/lansync-rs 目录）：
+#   powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+#
+# 产物输出到项目根 dist/：
+#   lan-sync.exe / SHA256SUMS.txt / lan-sync-portable-<版本>.zip
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$projectRoot = Split-Path -Parent (Split-Path -Parent $root)
+$distDir = Join-Path $projectRoot 'dist'
+
+$toolchain = Join-Path $env:USERPROFILE '.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained'
+if (Test-Path $toolchain) {
+  $env:PATH = "$toolchain;$env:PATH"
+  Write-Host "已加入自带 binutils：$toolchain"
+} else {
+  Write-Host "未找到 GNU 自带的 binutils（可能用的是 MSVC 工具链），直接构建。"
+}
+
+Push-Location $root
+try {
+  Write-Host "正在构建（release）…"
+  cargo build --release
+  if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（退出码 $LASTEXITCODE）" }
+
+  $exe = Join-Path $root 'target\release\lan-sync.exe'
+  if (-not (Test-Path $exe)) { throw "未找到构建产物：$exe" }
+  $loader = Join-Path $root 'target\release\WebView2Loader.dll'
+  if (-not (Test-Path $loader)) { throw "未找到 WebView2Loader.dll：$loader" }
+
+  if (-not (Test-Path $distDir)) { New-Item -ItemType Directory -Path $distDir | Out-Null }
+  Copy-Item $exe (Join-Path $distDir 'lan-sync.exe') -Force
+  Copy-Item $loader (Join-Path $distDir 'WebView2Loader.dll') -Force
+
+  # 校验文件：只覆盖本次产物，避免 dist 里的历史文件混进来。
+  # 格式：小写 SHA256 + 两个空格 + 文件名，LF 换行。
+  $hashes = @('lan-sync.exe', 'WebView2Loader.dll') | ForEach-Object {
+    $path = Join-Path $distDir $_
+    $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLower()
+    "$h  $_"
+  }
+  $sumFile = Join-Path $distDir 'SHA256SUMS.txt'
+  [System.IO.File]::WriteAllText($sumFile, (($hashes -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
+
+  # 便携包：解压即用（exe + WebView2Loader.dll + 校验文件）。
+  $versionLine = Select-String -LiteralPath (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+  $version = $versionLine.Matches[0].Groups[1].Value
+  $zip = Join-Path $distDir "lan-sync-portable-$version.zip"
+  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+  Compress-Archive -Path @(
+    (Join-Path $distDir 'lan-sync.exe'),
+    (Join-Path $distDir 'WebView2Loader.dll'),
+    (Join-Path $distDir 'SHA256SUMS.txt')
+  ) -DestinationPath $zip -CompressionLevel Optimal -Force
+
+  Write-Host "构建完成：$distDir"
+  Get-ChildItem -LiteralPath $distDir -File | ForEach-Object {
+    Write-Host ("  " + $_.Name)
+  }
+} finally {
+  Pop-Location
+}

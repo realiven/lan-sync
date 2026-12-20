@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="light dark">
+<script>
+/* 主题在 CSS 之前确定，避免先白后黑的闪烁。默认跟随系统，用户可在设置里强制深/浅。 */
+(function () {
+  var root = document.documentElement;
+  var media = window.matchMedia('(prefers-color-scheme: light)');
+  // 测试/演示钩子：URL 带 ?theme=dark|light 时覆盖本地主题设置（正式使用不会带此参数）。
+  var urlTheme = (location.search.match(/[?&]theme=(dark|light)/) || [])[1];
+  function stored() { try { return urlTheme || localStorage.getItem('lansync.theme') || 'auto'; } catch (_) { return urlTheme || 'auto'; } }
+  function apply() {
+    var mode = stored();
+    var dark = mode === 'dark' || (mode !== 'light' && !media.matches);
+    root.setAttribute('data-theme', dark ? 'dark' : 'light');
+  }
+  apply();
+  media.addEventListener && media.addEventListener('change', function () { if (stored() === 'auto') apply(); });
+})();
+</script>
+<title>LanSync</title>
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="boot-mask" id="bootMask"><div class="boot-spinner"></div><div class="boot-text">正在连接 LanSync…</div></div>
+
+<div class="app" id="appRoot" hidden>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark"><img src="/logo.png" alt="LanSync"></div>
+      <div class="brand-text">
+        <div class="brand-title">LanSync</div>
+        <div class="brand-sub">局域网文件夹同步</div>
+      </div>
+    </div>
+    <nav class="nav" id="nav">
+      <button class="nav-item active" data-page="home"><span class="nav-ico" data-icon="home"></span><span>总览</span></button>
+      <button class="nav-item" data-page="folders"><span class="nav-ico" data-icon="folder"></span><span>共享文件夹</span></button>
+      <button class="nav-item" data-page="devices"><span class="nav-ico" data-icon="devices"></span><span>设备与共享</span></button>
+      <button class="nav-item" data-page="trash"><span class="nav-ico" data-icon="trash"></span><span>回收区</span></button>
+      <button class="nav-item" data-page="conflicts"><span class="nav-ico" data-icon="alert"></span><span>冲突副本</span><span class="nav-badge" id="badgeConflicts" hidden>0</span></button>
+      <button class="nav-item" data-page="settings"><span class="nav-ico" data-icon="settings"></span><span>设置</span></button>
+      <button class="nav-item" data-page="update"><span class="nav-ico" data-icon="update"></span><span>检查更新</span><span class="nav-dot" id="dotUpdate" hidden></span></button>
+    </nav>
+    <div class="sidebar-foot">
+      <button class="sync-bar" id="syncBar" type="button" title="点击查看同步进度">
+        <span class="sync-dot" id="syncDot"></span>
+        <span class="sync-bar-text" id="syncBarText">同步就绪</span>
+        <span class="sync-bar-speed" id="syncSpeed"></span>
+      </button>
+      <div class="device-line"><span id="devName">本机</span><span class="ver" id="versionText">v…</span></div>
+      <div class="local-note" title="按 Ctrl 并滚动鼠标滚轮可缩放界面，Ctrl+0 恢复 100%">本机运行 · 数据在本机</div>
+    </div>
+  </aside>
+
+  <main class="main" id="main">
+    <header class="topbar">
+      <h1 class="page-title" id="pageTitle">总览</h1>
+      <div class="topbar-actions">
+        <button class="btn btn-ghost" id="btnTheme" type="button" title="切换主题">◐ 主题</button>
+        <button class="btn btn-primary" id="btnSyncNow" type="button">⟳ 立即同步</button>
+      </div>
+    </header>
+    <div class="page-body" id="pageBody"><div class="loading">加载中…</div></div>
+  </main>
+</div>
+
+<div id="toast" class="toast-wrap" aria-live="polite"></div>
+<div id="modalMask" class="modal-mask hidden"><div class="modal" id="modalBox"></div></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
