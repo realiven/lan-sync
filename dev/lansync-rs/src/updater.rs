@@ -29,6 +29,7 @@ pub type CheckNotifier = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 const CACHE_TTL: f64 = 120.0;
 /// 只探测本机常见 **HTTP/混合** 代理端口。SOCKS 专用端口（1080/10808/7891 等）
 /// 不是 HTTP 代理，TCP 能连上不代表能当 HTTP 代理用，放进来会被 curl 误用而失败。
+/// 这只是常见端口候选清单，且必须 TCP 探测真的连上才会使用，不绑定任何特定电脑。
 const LOCAL_PROXY_PORTS: &[u16] = &[7877, 7890, 10809, 8080, 8888];
 
 /// 公共 GitHub 加速镜像。镜像可能被第三方投毒，因此只有拿到官方 SHA256
@@ -332,6 +333,16 @@ fn proxy_candidates() -> Vec<Option<String>> {
 /// 内置 ureq 在部分 Windows 网络环境（跨境丢包、HTTP/2、系统代理）会
 /// 一直超时；同一台机器上的 curl 却能正常下载（ITM 更新器已验证），所以
 /// 更新链路统一走 curl：系统证书、系统代理、重定向和 HTTP/2 都由它处理。
+fn push_proxy_args(args: &mut Vec<String>, proxy: Option<&str>) {
+    if let Some(proxy) = proxy {
+        args.push("--proxy".into());
+        args.push(proxy.to_string());
+    } else {
+        args.push("--noproxy".into());
+        args.push("*".into());
+    }
+}
+
 /// 只负责拼 curl 参数，便于纯函数单测「直连不被环境变量代理劫持」。
 fn curl_args(url: &str, proxy: Option<&str>, max_secs: u64) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -356,17 +367,7 @@ fn curl_args(url: &str, proxy: Option<&str>, max_secs: u64) -> Vec<String> {
         "-w".into(),
         "\n__LANSYNC_URL__%{url_effective}".into(),
     ];
-    if let Some(proxy) = proxy {
-        args.push("--proxy".into());
-        args.push(proxy.to_string());
-    } else {
-        // 「直连」必须真的是直连：curl 默认会读 HTTPS_PROXY/HTTP_PROXY 环境变量，
-        // 本机曾残留 http://127.0.0.1:7877（代理没开），导致直连候选全打到
-        // 一个不存在的代理上，最后错误文案还甩给用户「代理未开启」。
-        // --noproxy '*' 显式忽略环境变量；需要代理的候选会显式带 --proxy。
-        args.push("--noproxy".into());
-        args.push("*".into());
-    }
+    push_proxy_args(&mut args, proxy);
     args.push(url.to_string());
     args
 }
@@ -1012,10 +1013,9 @@ fn probe_source_once(src: &DownloadSource, http1: bool) -> Option<f64> {
     if http1 {
         args.push("--http1.1".into());
     }
-    if let Some(proxy) = &src.proxy {
-        args.push("--proxy".into());
-        args.push(proxy.clone());
-    }
+    // 「直连」和「镜像」的 proxy 为 None，必须显式 --noproxy '*' 绕开残留环境变量，
+    // 否则 curl 会把它们偷偷送到未开的本地代理端口，导致所有下载通道一起失败。
+    push_proxy_args(&mut args, src.proxy.as_deref());
     args.push(src.url.clone());
     let mut cmd = std::process::Command::new(crate::util::system_tool("curl.exe", "curl"));
     cmd.args(&args);
@@ -1122,10 +1122,8 @@ fn download_from_source(
             "-o".into(),
             part.to_string_lossy().into_owned(),
         ];
-        if let Some(proxy) = &src.proxy {
-            args.push("--proxy".into());
-            args.push(proxy.clone());
-        }
+        // 同上：直连/镜像通道显式 --noproxy '*'，只让带代理的候选走 --proxy。
+        push_proxy_args(&mut args, src.proxy.as_deref());
         args.push(src.url.clone());
         let mut cmd = std::process::Command::new(crate::util::system_tool("curl.exe", "curl"));
         cmd.args(&args)
@@ -1348,18 +1346,38 @@ mod tests {
         assert!(!direct.iter().any(|a| a == "--proxy"));
         let via_proxy = curl_args(
             "https://api.github.com/repos/x/y",
-            Some("http://127.0.0.1:7877"),
+            Some("http://127.0.0.1:12345"),
             10,
         );
         assert!(via_proxy.iter().any(|a| a == "--proxy"));
-        assert!(via_proxy.iter().any(|a| a == "http://127.0.0.1:7877"));
+        assert!(via_proxy.iter().any(|a| a == "http://127.0.0.1:12345"));
         assert!(!via_proxy.iter().any(|a| a == "--noproxy"));
+    }
+
+    #[test]
+    fn all_download_paths_ignore_environment_proxy_when_direct() {
+        // 回归：检查更新、并行测速、整包下载三处共用 push_proxy_args，
+        // 直连/镜像通道（proxy=None）必须显式 --noproxy '*' 绕开残留环境变量，
+        // 否则 curl 继承任意失效的 HTTPS_PROXY 时全部通道一起失败。
+        let mut direct = Vec::new();
+        push_proxy_args(&mut direct, None);
+        assert_eq!(
+            direct.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["--noproxy", "*"]
+        );
+
+        let mut via_proxy = Vec::new();
+        push_proxy_args(&mut via_proxy, Some("http://127.0.0.1:12345"));
+        assert_eq!(
+            via_proxy.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["--proxy", "http://127.0.0.1:12345"]
+        );
     }
 
     #[test]
     fn friendly_error_does_not_blame_proxy() {
         for err in [
-            "curl: (7) Failed to connect to 127.0.0.1 port 7877",
+            "curl: (7) Failed to connect to 127.0.0.1 port 12345",
             "请求失败（curl 退出码 6）：Could not resolve host",
             "unexpected failure",
         ] {
@@ -1404,8 +1422,8 @@ mod tests {
     #[test]
     fn proxy_server_normalization() {
         assert_eq!(
-            normalize_proxy_server("127.0.0.1:7877").as_deref(),
-            Some("http://127.0.0.1:7877")
+            normalize_proxy_server("127.0.0.1:12345").as_deref(),
+            Some("http://127.0.0.1:12345")
         );
         assert_eq!(
             normalize_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891").as_deref(),
@@ -1438,7 +1456,7 @@ mod tests {
 
     #[test]
     fn download_sources_need_official_digest_for_mirrors() {
-        let proxies = vec![None, Some("http://127.0.0.1:7877".to_string())];
+        let proxies = vec![None, Some("http://127.0.0.1:12345".to_string())];
         let url = "https://github.com/realiven/lan-sync/releases/download/v1.0.1/lan-sync.exe";
         let no_digest = download_sources(url, "", &proxies);
         assert_eq!(no_digest.len(), 2);
