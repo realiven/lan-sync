@@ -6,6 +6,7 @@
   // ---------- 全局状态 ----------
   var state = null;
   var tasks = []; // 通用耗时任务进度（扫描/清空/导出/导入/检查更新），由 SSE task 事件实时更新
+  var updateTask = null; // 自动更新进度（来自 update_job 事件，独立保存以免被 state.tasks 覆盖）
   var page = 'home';
   var events = null;
   var themeTouched = false; // 本会话用户是否手动切过主题（避免 SSE 刷新覆盖）
@@ -93,6 +94,21 @@
     if (tasks.length > 6) tasks.splice(0, tasks.length - 6);
     renderTaskOverlay();
   }
+  function setUpdateTask(job) {
+    if (!job) return;
+    updateTask = {
+      id: 'update-job',
+      name: '下载并安装更新',
+      phase: job.phase || '',
+      percent: Number(job.percent) || 0,
+      detail: job.detail || '',
+      details: job.details || [],
+      state: job.running ? 'running' : (job.error ? 'failed' : 'done'),
+      error: job.error || '',
+      finished_at: job.running ? 0 : (Date.now() / 1000)
+    };
+    renderTaskOverlay();
+  }
   function renderTaskOverlay() {
     var box = $('#taskOverlay');
     if (!box) return;
@@ -103,6 +119,12 @@
       var end = Number(t.finished_at) || 0;
       return end > 0 && now - end < 30;
     });
+    if (updateTask) {
+      var ut = updateTask;
+      if (ut.state === 'running' || (Number(ut.finished_at) > 0 && now - Number(ut.finished_at) < 30)) {
+        visible.push(ut);
+      }
+    }
     if (!visible.length) { box.innerHTML = ''; return; }
     box.innerHTML = visible.map(function (t) {
       var stateCls = t.state === 'failed' ? 'failed' : (t.state === 'done' ? 'done' : '');
@@ -635,6 +657,7 @@
   // ---------- 更新 ----------
   function renderUpdate() {
     var u = state.update || {}, job = state.update_job || {};
+    var jobRunning = !!(job.running || (job.percent != null && job.percent < 100 && !job.ok));
     var html = '<div class="card"><div class="card-title">检查更新</div>' +
       '<div class="row-meta">当前版本 v' + esc((state.device || {}).version || '') + '</div>' +
       '<div class="form-actions"><button class="btn btn-primary" id="btnCheckUpdate">检查更新</button>' +
@@ -644,7 +667,7 @@
 
     // 后端 update_job 字段是 running/phase/detail/details/percent/ok/error，
     // 早期版本误读 state/step 导致条件恒假、进度条从未显示。按真实字段判断与渲染。
-    if (job && (job.running || (job.percent != null && job.percent < 100 && !job.ok))) {
+    if (jobRunning) {
       html += jobHtml(job);
     }
     $('#pageBody').innerHTML = html;
@@ -654,7 +677,29 @@
     checkBtn.disabled = updateUi.checking;
     checkBtn.textContent = updateUi.checking ? '检查中…' : '检查更新';
     $('#updateResult').innerHTML = updateUi.resultHtml;
-    $('#btnApplyUpdate').hidden = updateUi.applyHidden;
+    var applyBtn = $('#btnApplyUpdate');
+    applyBtn.hidden = updateUi.applyHidden;
+    applyBtn.disabled = jobRunning;
+    applyBtn.textContent = jobRunning ? '正在安装…' : '下载并安装';
+
+    // 关键：每次重建页面都重新绑定两个按钮的点击事件。
+    // 后台 SSE 事件会触发 loadState→render 重建 DOM；如果只在检查更新回调里
+    // 绑一次，按钮一重建 onclick 就丢了，用户点「下载并安装」会毫无反应。
+    applyBtn.onclick = run(function () {
+      var btn = this;
+      btn.disabled = true; btn.textContent = '正在启动…';
+      return api('/api/update/apply', {}).then(function (jj) {
+        // 立刻把后端返回的初始 job 写进 state 并重绘，进度条马上出现，
+        // 不用等 SSE 再兜一圈；后续 SSE update_job 事件会持续刷新百分比与明细。
+        if (jj.job && state) state.update_job = jj.job;
+        setUpdateTask(jj.job);
+        showToast('已开始下载更新', 'ok');
+        renderUpdate();
+      }).catch(function (e) {
+        btn.disabled = false; btn.textContent = '下载并安装';
+        throw e;
+      });
+    });
 
     checkBtn.onclick = function () {
       var btn = this;
@@ -662,33 +707,20 @@
       btn.disabled = true; btn.textContent = '检查中…';
       api('/api/update/check', {}).then(function (j) {
         updateUi.checking = false;
-        btn.disabled = false; btn.textContent = '检查更新';
         var up = j.update || {};
-        var applyBtn = $('#btnApplyUpdate');
         if (up.available) {
           updateUi.resultHtml = '<div class="pill info">发现新版本 v' + esc(up.version || '') + '</div>' +
             '<div class="hint" style="margin-top:8px">' + esc(up.notes || '') + '</div>';
           updateUi.applyHidden = false;
-          $('#updateResult').innerHTML = updateUi.resultHtml;
-          applyBtn.hidden = false;
-          applyBtn.onclick = run(function () {
-            return api('/api/update/apply', {}).then(function (jj) {
-              showToast('已开始下载更新', 'ok');
-              modalCtx.jobId = jj.job && jj.job.id;
-              renderUpdate();
-            });
-          });
         } else {
           updateUi.resultHtml = '<div class="pill ok">已是最新版本</div>';
           updateUi.applyHidden = true;
-          $('#updateResult').innerHTML = updateUi.resultHtml;
-          applyBtn.hidden = true;
         }
+        renderUpdate();
       }).catch(function (e) {
         updateUi.checking = false;
-        btn.disabled = false; btn.textContent = '检查更新';
         updateUi.resultHtml = '<div class="pill err">检查失败：' + esc(e.message) + '</div>';
-        $('#updateResult').innerHTML = updateUi.resultHtml;
+        renderUpdate();
       });
     };
   }
@@ -775,6 +807,10 @@
           var t = JSON.parse(e.data).task;
           if (t) upsertTask(t);
         } catch (_) {}
+      });
+      // 更新进度也进浮层：即使点完「下载并安装」切到别的页面，照样看得见下载/校验进度。
+      events.addEventListener('update_job', function (e) {
+        try { setUpdateTask(JSON.parse(e.data).job); } catch (_) {}
       });
     } catch (_) {}
   }
