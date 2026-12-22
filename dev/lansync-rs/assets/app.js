@@ -12,7 +12,7 @@
   var events = null;
   var themeTouched = false; // 本会话用户是否手动切过主题（避免 SSE 刷新覆盖）
   // 更新页的临时 UI 状态：SSE 刷新会重建页面，需保留用户操作结果（否则点检查更新后结果被冲掉）。
-  var updateUi = { checking: false, resultHtml: '', applyHidden: true };
+  var updateUi = { checking: false, resultHtml: '', applyHidden: true, checkTask: null };
   var modalCtx = {};
   var authWarned = false; // 401 只提示一次，避免 SSE 刷新刷屏
   var trashSeq = 0, conflictsSeq = 0; // 异步页面请求序号，避免 SSE 刷新竞态
@@ -98,6 +98,12 @@
   }
   function upsertTask(task) {
     if (!task || !task.id || dismissedTasks[task.id]) return;
+    // 检查更新的进度直接显示在「检查更新」页内，不再弹右下角浮层（浮层关不掉、会挡住界面）。
+    if (task.name === '检查更新') {
+      updateUi.checkTask = task;
+      if (page === 'update') renderUpdate();
+      return;
+    }
     var idx = -1;
     for (var i = 0; i < tasks.length; i++) { if (tasks[i].id === task.id) { idx = i; break; } }
     if (idx >= 0) tasks[idx] = task; else tasks.push(task);
@@ -236,6 +242,7 @@
       updateUi.checking = false;
       updateUi.resultHtml = '';
       updateUi.applyHidden = true;
+      updateUi.checkTask = null;
     }
     page = p;
     $$('.nav-item').forEach(function (b) { b.classList.toggle('active', b.dataset.page === p); });
@@ -700,6 +707,7 @@
       '<div class="form-actions"><button class="btn btn-primary" id="btnCheckUpdate">检查更新</button>' +
       '<button class="btn" id="btnApplyUpdate" hidden>下载并安装</button></div>' +
       '<div id="updateResult" style="margin-top:16px"></div>' +
+      '<div id="updateCheckProgress"></div>' +
       '<div id="updateJob" style="margin-top:8px"></div></div>';
 
     // 后端 update_job 字段是 running/phase/detail/details/percent/ok/error，
@@ -714,6 +722,7 @@
     checkBtn.disabled = updateUi.checking;
     checkBtn.textContent = updateUi.checking ? '检查中…' : '检查更新';
     $('#updateResult').innerHTML = updateUi.resultHtml;
+    $('#updateCheckProgress').innerHTML = updateUi.checkTask ? checkProgressHtml(updateUi.checkTask) : '';
     var applyBtn = $('#btnApplyUpdate');
     applyBtn.hidden = updateUi.applyHidden;
     applyBtn.disabled = jobRunning;
@@ -742,6 +751,8 @@
     checkBtn.onclick = function () {
       var btn = this;
       updateUi.checking = true;
+      updateUi.checkTask = null;
+      updateUi.resultHtml = '';
       btn.disabled = true; btn.textContent = '检查中…';
       api('/api/update/check', {}).then(function (j) {
         updateUi.checking = false;
@@ -761,6 +772,17 @@
         renderUpdate();
       });
     };
+  }
+  // 检查更新的进度直接内嵌在「检查更新」页里，不再走右下角浮层（浮层关不掉、会挡住界面）。
+  function checkProgressHtml(t) {
+    var pct = Math.max(0, Math.min(100, Number(t.percent) || 0));
+    var stateTxt = t.state === 'failed' ? '失败' : (t.state === 'done' ? '完成' : '进行中');
+    var logs = (t.details || []).slice(-6).map(function (d) { return '<div>· ' + esc(d) + '</div>'; }).join('');
+    return '<div class="card" style="margin-top:16px"><div class="card-title">检查进度 <span class="card-sub">' + esc(stateTxt) + '</span></div>' +
+      '<div class="progress"><i style="width:' + pct + '%"></i></div>' +
+      '<div class="hint" style="margin-top:8px">' + esc(t.phase || t.detail || '') + ' · ' + Math.round(pct) + '%' +
+      (t.error ? ' · <span style="color:var(--danger)">' + esc(t.error) + '</span>' : '') + '</div>' +
+      (logs ? '<div class="task-log" style="margin-top:8px">' + logs + '</div>' : '') + '</div>';
   }
   function jobHtml(job) {
     var pct = Number(job.percent) || 0;
@@ -813,6 +835,8 @@
       // 不用滞后的快照覆盖本地已收到的新进度（否则进度条会往回跳）。
       if (state.tasks) {
         state.tasks.forEach(function (st) {
+          // 检查更新的进度内嵌在「检查更新」页里，不进右下角浮层。
+          if (st.name === '检查更新') return;
           if (!dismissedTasks[st.id] && !tasks.some(function (t) { return t.id === st.id; })) tasks.push(st);
         });
         if (tasks.length > 6) tasks.splice(0, tasks.length - 6);
