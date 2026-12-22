@@ -46,6 +46,8 @@ pub struct PairRequest {
     pub address: String,
     /// 发起方的同步端口，方便确认方回传签名确认帧。
     pub sync_port: i64,
+    /// 发起方设备公钥（已通过请求签名校验），配对成功后写入身份绑定表。
+    pub device_pub: String,
 }
 
 fn derive_pair_key(raw_secret: &[u8], request_id: &str, a_id: &str, b_id: &str) -> [u8; 32] {
@@ -234,6 +236,7 @@ pub fn parse_request(
         created_at: ts,
         address: address.to_string(),
         sync_port: frame.get("sync_port").and_then(|v| v.as_i64()).unwrap_or(0),
+        device_pub: verify_pub.to_string(),
     })
 }
 
@@ -346,6 +349,7 @@ mod tests {
         assert_eq!(parsed.secret, secret);
         assert_eq!(parsed.device_id, a.device_id);
         assert_eq!(parsed.device_name, "A 电脑");
+        assert_eq!(parsed.device_pub, _a_pub, "配对请求应带出已验签的发起方公钥");
         // 换一台设备无法解密
         let (c, _c_pub) = cfg("device-c", "C 电脑");
         assert!(parse_request(&frame, &c, &_a_pub, "192.168.1.10").is_err());
@@ -366,6 +370,7 @@ mod tests {
         // 发现广播丢失时，用帧内自带公钥兜底验签；公钥不一致则拒绝。
         let parsed_fallback = parse_request(&frame, &b, "", "192.168.1.10").expect("帧内公钥兜底");
         assert_eq!(parsed_fallback.secret, secret);
+        assert_eq!(parsed_fallback.device_pub, _a_pub, "兜底验签时也应记录帧内公钥");
         assert!(parse_request(&frame, &b, &_c_pub, "192.168.1.10").is_err());
         let (_, _) = parse_accept(&accept, &parsed.request_id, "").expect("确认帧公钥兜底");
     }

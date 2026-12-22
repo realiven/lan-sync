@@ -240,6 +240,8 @@ pub trait SyncHost: Send + Sync {
     fn on_pair_request(&self, frame: &Value, address: &str) -> bool;
     /// 收到配对确认帧：验签后把协商出的配对码写入配置。
     fn on_pair_accept(&self, frame: &Value, address: &str) -> bool;
+    /// 收到对方「忽略」配对请求的回执：清理等待中的请求并通知界面。
+    fn on_pair_reject(&self, frame: &Value);
 }
 
 pub fn choose_winner(local: &EntryView, remote: &EntryView, now_ns: i64) -> &'static str {
@@ -3171,6 +3173,12 @@ impl SyncSession {
                             .contains(&folder_id);
                         if !already_held {
                             if !self.host.begin_folder_session(&folder_id) {
+                                // 文件夹被另一台设备占用而跳过：记为失败，收尾时不能把
+                                // 它误记为「已同步」。
+                                self.failed_folders
+                                    .lock()
+                                    .unwrap()
+                                    .insert(folder_id.clone());
                                 let _ = self.send_json(
                                     &json!({"type": "folder_busy", "folder_id": folder_id}),
                                     false,

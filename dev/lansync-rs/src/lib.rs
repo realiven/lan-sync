@@ -22,9 +22,10 @@ pub mod identity;
 pub mod ignore;
 pub mod logging;
 pub mod memguard;
-// 原生 Win32 自绘界面（native_ui/dialogs/add/folders/share/conflicts/update）已于
-// 2026-12-20 整体换成 WebView2 前端：源文件保留作历史参考，但不再编译进程序。
-// 只留 native_theme（设置系统标题栏深浅色）与 window（HWND 桥，供托盘唤回）。
+// 原生 Win32 自绘界面（native_ui/dialogs/add/folders/share/conflicts/update）
+// 已于 2026-12-20 整体换成 WebView2 前端，遗留源文件于 2026-12-23 清理
+// （历史见 git 与归档 D:\Backup\lan-sync-archive-20261221）。
+// 只留 native_theme（DPI 感知等）与 window（HWND 桥，供托盘唤回）。
 pub mod native_theme;
 pub mod orchestrator;
 pub mod pairing;

@@ -1,6 +1,6 @@
 //! 原生窗口句柄桥接：托盘唤回窗口、退出时投递 WM_CLOSE。
 //!
-//! 1.0.0 起主界面是原生 Win32 窗口（`native_ui`），这里只保存句柄，
+//! 1.0.0 起主界面为 WebView2 窗口（`webui`），这里只保存句柄，
 //! 供托盘菜单、单实例唤回和 /api/window/show 使用。
 
 use std::sync::atomic::{AtomicIsize, Ordering};

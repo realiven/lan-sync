@@ -108,6 +108,9 @@ body {
 button, input, select, textarea { font-family: inherit; font-size: inherit; }
 button { cursor: pointer; }
 .hidden { display: none !important; }
+/* 作者样式里的 display（.btn 的 inline-flex、.app 的 grid）会覆盖浏览器默认的
+   [hidden] { display: none }，导致 hidden 属性失效（如「下载并安装」按钮常驻）。 */
+[hidden] { display: none !important; }
 
 /* ---------- 启动遮罩 ---------- */
 .boot-mask {
@@ -370,7 +373,7 @@ button { cursor: pointer; }
 /* ---------- 响应式 ---------- */
 @media (max-width: 900px) {
   .app { grid-template-columns: 68px 1fr; }
-  .brand-text, .nav-item span:not(.nav-ico), .sync-bar-text, .sync-bar-speed, .device-line, .local-note { display: none; }
+  .brand-text, .nav-item span:not(.nav-ico):not(.nav-badge):not(.nav-dot), .sync-bar-text, .sync-bar-speed, .device-line, .local-note { display: none; }
   .nav-item { justify-content: center; }
   .sync-status-card { padding: 12px 4px; }
   .grid-4, .grid-3, .grid-2 { grid-template-columns: repeat(2, 1fr); }

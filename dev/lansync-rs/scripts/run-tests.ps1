@@ -1,8 +1,13 @@
 # LanSync 最小回归：单元测试 + 端到端自检
 # 由项目根 run-tests.bat 双击调用；也可手动：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File dev\lansync-rs\scripts\run-tests.ps1
-# 结果写到 <项目根>\.runtime\runs\<时间戳>-local-test\（RESULT.txt + 各日志），Claude 可直接读取。
+# 结果写到 <项目根>\.runtime\runs\<时间戳>-local-test\（RESULT.txt + 各日志），AI 可直接读取。
 $ErrorActionPreference = "Continue"
+
+# dlltool/as 在 GNU 工具链的 self-contained 目录里，不在默认 PATH；
+# 清理过 target 后首次编译依赖需要它（否则报 dlltool.exe: program not found）。
+$toolchain = Join-Path $env:USERPROFILE '.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained'
+if (Test-Path $toolchain) { $env:PATH = "$toolchain;$env:PATH" }
 
 $scriptDir = $PSScriptRoot
 $crateDir  = Split-Path $scriptDir -Parent
@@ -66,6 +71,6 @@ $summary | Set-Content -Path (Join-Path $runDir "RESULT.txt") -Encoding UTF8
 
 Write-Host "`n================ 结果 ================" -ForegroundColor Green
 Write-Host $summary
-Write-Host "`n不用复制粘贴，直接跟 Claude 说“跑完了”即可。" -ForegroundColor Yellow
+Write-Host "`n不用复制粘贴，直接跟 AI 说“跑完了”即可。" -ForegroundColor Yellow
 try { Stop-Transcript | Out-Null } catch {}
 Read-Host "按回车关闭窗口"

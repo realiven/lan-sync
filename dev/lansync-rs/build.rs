@@ -18,10 +18,27 @@ fn main() {
         println!("cargo:rerun-if-changed={asset}");
     }
 
-    // OUT_DIR 形如 target/<profile>/build/lansync-<hash>/out，
-    // 上溯三级即 target/<profile>/，与最终 exe 同目录。
+    // OUT_DIR 形如 target/<profile>/build/lansync-<hash>/out，也可能是
+    // target/<profile>/build/lansync/<hash>/out（cargo 的 build-dir 布局随版本变化）。
+    // 不能按固定层数上溯：从 OUT_DIR 向上找到名为 `build` 的目录，其父目录即
+    // target/<profile>/，与最终 exe 同目录。
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR 未设置"));
-    let Some(profile_dir) = out.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) else {
+    let profile_dir = {
+        let mut dir = out.as_path();
+        let mut found = None;
+        loop {
+            if dir.file_name().and_then(|name| name.to_str()) == Some("build") {
+                found = dir.parent().map(|p| p.to_path_buf());
+                break;
+            }
+            match dir.parent() {
+                Some(parent) => dir = parent,
+                None => break,
+            }
+        }
+        found
+    };
+    let Some(profile_dir) = profile_dir else {
         return;
     };
     let src = PathBuf::from("assets/WebView2Loader.dll");

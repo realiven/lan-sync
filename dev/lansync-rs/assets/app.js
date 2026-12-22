@@ -15,7 +15,8 @@
   var modalCtx = {};
   var authWarned = false; // 401 只提示一次，避免 SSE 刷新刷屏
   var trashSeq = 0, conflictsSeq = 0; // 异步页面请求序号，避免 SSE 刷新竞态
-  var histState = { dir: 'all', folder: '', q: '', records: [], lastLoad: 0, seq: 0 }; // 同步记录筛选与缓存
+  var settingsShown = false; // 设置页渲染后 SSE 刷新不再重建，避免清空正在编辑的输入
+  var histState = { dir: 'all', folder: '', q: '', records: [], lastLoad: 0, seq: 0, total: 0, limit: 500, shown: 100 }; // 同步记录筛选与缓存
 
   // ---------- 工具 ----------
   function $(sel) { return document.querySelector(sel); }
@@ -41,7 +42,7 @@
   function fmtDur(sec) {
     sec = Number(sec) || 0;
     if (sec < 60) return Math.round(sec) + ' 秒';
-    if (sec < 3600) return Math.round(sec / 60) + ' 分钟';
+    if (sec < 3600) return Math.floor(sec / 60) + ' 分钟';
     return (sec / 3600).toFixed(1) + ' 小时';
   }
 
@@ -58,12 +59,13 @@
     if (r.status === 401) {
       if (!authWarned) {
         authWarned = true;
-        showToast('会话已失效，请重新打开启动器中的地址', 'err');
+        showToast('会话已失效，请重新打开 LanSync 窗口', 'err');
       }
       throw new Error('unauthorized');
     }
     var j = await r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; });
-    if (!j.ok && j.error) throw new Error(j.error);
+    // 后端失败时可能只返回 {ok:false, resolved:0} 而没有 error 字段：不能当成功。
+    if (!r.ok || j.ok === false) throw new Error(j.error || ('HTTP ' + r.status));
     return j;
   }
   function run(fn) {
@@ -193,16 +195,21 @@
 
   // ---------- 主题 ----------
   function applyTheme(t) {
-    var dark = t === 'dark' || (t !== 'light' && !window.matchMedia('(prefers-color-scheme: light)').matches);
+    var mode = t === 'auto' ? 'system' : (t || 'system');
+    var dark = mode === 'dark' || (mode !== 'light' && !window.matchMedia('(prefers-color-scheme: light)').matches);
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
   }
   function cycleTheme() {
-    var cur = localStorage.getItem('lansync.theme') || 'auto';
-    var next = cur === 'auto' ? 'dark' : (cur === 'dark' ? 'light' : 'auto');
+    var cur = localStorage.getItem('lansync.theme') || 'system';
+    if (cur === 'auto') cur = 'system';
+    var next = cur === 'system' ? 'dark' : (cur === 'dark' ? 'light' : 'system');
     themeTouched = true;
     localStorage.setItem('lansync.theme', next);
     applyTheme(next);
-    showToast('主题：' + ({ auto: '跟随系统', dark: '深色', light: '浅色' }[next]), 'ok');
+    if (state && state.config) state.config.theme = next;
+    // 顶栏切换同步写入后端配置，关窗/重启后仍然生效（只提交 theme，不动其他设置）。
+    api('/api/settings', { theme: next }).catch(function () {});
+    showToast('主题：' + ({ system: '跟随系统', dark: '深色', light: '浅色' }[next]), 'ok');
   }
 
   // ---------- 导航 ----------
@@ -223,6 +230,7 @@
       updateUi.applyHidden = true;
       updateUi.checkTask = null;
     }
+    if (p === 'settings' && page !== 'settings') settingsShown = false;
     page = p;
     $$('.nav-item').forEach(function (b) { b.classList.toggle('active', b.dataset.page === p); });
     $('#pageTitle').textContent = pageTitles[p] || p;
@@ -256,13 +264,14 @@
     var d = state.device || {}, st = state.stats || {}, peers = state.peers || [], folders = state.folders || [];
     var online = peers.filter(function (p) { return p.online; }).length;
     var counts = st.counts || {};
+    var conflictN = state.conflict_total != null ? state.conflict_total : (state.conflicts || []).length;
     var active = st.active || 0;
     var pct = st.percent || 0;
     var html = '<div class="grid grid-4">' +
       statCard('设备', esc(d.device_name || '本机'), 'v' + esc(d.version || ''), '') +
       statCard('在线设备', online, '/ ' + peers.length + ' 台', online > 0 ? 'ok' : '') +
       statCard('共享文件夹', folders.length, '个', '') +
-      statCard('冲突 / 失败', (counts.conflict || 0) + ' / ' + (counts.failed || 0), '', (counts.conflict || counts.failed) ? 'err' : 'ok') +
+      statCard('冲突 / 失败', conflictN + ' / ' + (counts.failed || 0), '', (conflictN || counts.failed) ? 'err' : 'ok') +
       '</div>';
 
     if (active > 0) {
@@ -304,7 +313,10 @@
   }
 
   function rowFolder(f, withActions) {
-    var peers = (f.matched_peers || []).map(function (p) { return esc(p.name || p.device_id); }).join('、') || '暂无授权设备';
+    // 已授权设备全量（含离线）显示在这里；没有授权任何设备时明确写“未授权设备”，
+    // 不能把“已授权但离线”误写成“暂无授权设备”。
+    var auth = f.authorized_peers || (f.matched_peers || []);
+    var names = auth.map(function (p) { return p.name || p.device_id; }).filter(Boolean).join('、') || '未授权设备';
     var err = f.error ? '<div class="row-meta" style="color:var(--danger)">' + esc(f.error) + '</div>' : '';
     var actions = '';
     if (withActions) {
@@ -317,14 +329,15 @@
     }
     return '<div class="row"><div class="row-main"><div class="row-title">' + esc(f.name || f.path) + '</div>' +
       '<div class="row-meta">' + esc(f.path) + ' · ' + (f.files || 0) + ' 文件 · ' + fmtSize(f.bytes) + '</div>' +
-      '<div class="row-meta">' + esc(peers) + ' · 最近同步 ' + fmtTime(f.last_sync) + '</div>' + err + '</div>' +
+      '<div class="row-meta">' + esc(names) + ' · 最近同步 ' + fmtTime(f.last_sync) + '</div>' + err + '</div>' +
       folderStatusPill(f.status) + '</div>' + actions;
   }
 
   // ---------- 共享文件夹 ----------
   function renderFolders() {
     var folders = state.folders || [];
-    var peers = state.peers || [];
+    // 手动地址兜底行的 device_id 为空，不能渲染成复选框（勾选无效）。
+    var peers = (state.peers || []).filter(function (p) { return p.device_id; });
     var html = '<div class="card"><div class="card-title">共享文件夹 <span class="card-sub">勾选授权的设备才会同步；新勾选需对方接受邀请</span></div>';
     if (!folders.length) html += empty('还没有共享文件夹', '点击下方按钮添加');
     else html += '<div class="list">' + folders.map(function (f) {
@@ -337,7 +350,7 @@
           '<input type="checkbox" data-fpeer="' + esc(f.id) + '" value="' + esc(p.device_id) + '"' + (on || pend ? ' checked' : '') + '> ' +
           esc(p.name || p.device_id) + (pend ? '（待接受）' : '') + '</label>';
       }).join(' ');
-      return row + (peers.length ? '<div class="row-meta" style="padding:0 4px 10px">授权设备：' + checks + '</div>' : '');
+      return row + (peers.length ? '<div class="row-meta" style="padding:0 4px 10px;white-space:normal;display:flex;flex-wrap:wrap;gap:6px;align-items:center">授权设备：' + checks + '</div>' : '');
     }).join('') + '</div>';
     html += '<div class="form-actions"><button class="btn btn-primary" id="btnAddFolder">+ 添加文件夹</button></div></div>';
     $('#pageBody').innerHTML = html;
@@ -397,13 +410,17 @@
     container.innerHTML = '<div class="hint">正在读取目录…</div>';
     api('/api/browse' + (path ? '?path=' + encodeURIComponent(path) : '')).then(function (j) {
       var l = j.listing || {};
+      if (l.error) {
+        container.innerHTML = '<div class="hint" style="color:var(--danger)">读取失败：' + esc(l.error) + '</div>';
+        return;
+      }
       var html = '<div class="row-meta" style="margin-bottom:8px">当前：' + esc(l.path || '此电脑') + '</div>' +
-        '<div class="row-meta" style="margin-bottom:8px"><button class="btn btn-sm" data-browse="${parent}">↑ 上级</button></div>' +
+        '<div class="row-meta" style="margin-bottom:8px"><button class="btn btn-sm" data-browse="' + esc(l.parent || '') + '">↑ 上级</button></div>' +
         '<div class="list">';
       (l.drives || []).forEach(function (d) { html += '<div class="row"><div class="row-main"><button class="btn btn-sm" data-browse="' + esc(d.path || d) + '">' + esc(d.name || d) + '</button></div></div>'; });
       (l.dirs || []).forEach(function (dd) { html += '<div class="row"><div class="row-main"><button class="btn btn-sm" data-browse="' + esc(dd.path) + '">' + esc(dd.name) + '</button></div></div>'; });
+      if (!(l.drives || []).length && !(l.dirs || []).length) html += '<div class="hint">这个目录下没有子文件夹</div>';
       html += '</div>';
-      html = html.replace('${parent}', esc(l.parent || ''));
       container.innerHTML = html;
       $$('[data-browse]', container).forEach(function (b) {
         b.onclick = function () {
@@ -459,10 +476,14 @@
         // 只做精确匹配，不用子串匹配，避免 10.26.0.5 误伤 10.26.0.50。
         var manualEntry = null;
         manual.forEach(function (m) { if (!manualEntry && (m === base || m === addr)) manualEntry = m; });
-        var waiting = sent.some(function (s) { return s.device_id === p.device_id; });
+        var waiting = sent.some(function (s) {
+          return (s.device_id && s.device_id === p.device_id) || (s.address && (s.address === base || s.address === addr));
+        });
         var action = '';
         if (p.manual && !p.device_id) {
-          action = '<button class="btn btn-sm btn-primary" data-pair-addr="' + esc(addr) + '">一键配对</button>';
+          action = waiting
+            ? '<span class="pill warn">等待对方确定</span>'
+            : '<button class="btn btn-sm btn-primary" data-pair-addr="' + esc(addr) + '">一键配对</button>';
         } else if (p.device_id && !p.paired) {
           action = waiting
             ? '<span class="pill warn">等待对方确定</span>'
@@ -488,7 +509,11 @@
           (shortId ? ' <span class="rec-meta">#' + esc(shortId) + '</span>' : '') + '</div>' +
           lines + err + '</div>' +
           action +
-          (manualEntry !== null ? '<button class="btn btn-sm btn-danger" data-delpeer="' + esc(manualEntry) + '">移除</button>' : '') + '</div>';
+          (manualEntry !== null
+            ? '<button class="btn btn-sm btn-danger" data-delpeer="' + esc(manualEntry) + '">移除</button>'
+            : (p.device_id
+              ? '<button class="btn btn-sm btn-danger" data-deldev="' + esc(p.device_id) + '" title="解除绑定并移除这台设备">移除</button>'
+              : '')) + '</div>';
       });
       // 手动添加但还没握手的对端也列出来，允许移除
       manual.forEach(function (m) {
@@ -497,9 +522,12 @@
           var a = b.indexOf(':') >= 0 ? b : (b + ':' + (p.port || ''));
           return b === m || a === m;
         })) return;
+        var mWait = sent.some(function (s) { return s.address === m || s.device_name === m; });
         html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(m) + ' <span class="pill info">远程</span></div>' +
           '<div class="row-meta">手动添加 · 等待握手</div></div>' +
-          '<button class="btn btn-sm btn-primary" data-pair-addr="' + esc(m) + '">一键配对</button>' +
+          (mWait
+            ? '<span class="pill warn">等待对方确定</span>'
+            : '<button class="btn btn-sm btn-primary" data-pair-addr="' + esc(m) + '">一键配对</button>') +
           '<button class="btn btn-sm btn-danger" data-delpeer="' + esc(m) + '">移除</button></div>';
       });
       html += '</div>';
@@ -519,19 +547,22 @@
     $('#pageBody').innerHTML = html;
 
     $$('[data-pair]').forEach(function (b) { b.onclick = run(function () {
+      var btn = this; btn.disabled = true; btn.textContent = '发送中…';
       return api('/api/pair/request', { device_id: b.dataset.pair }).then(function () {
         showToast('已发送配对请求，请对方在「设备与共享」点确定', 'ok'); loadState();
-      });
+      }).finally(function () { btn.disabled = false; btn.textContent = '配对'; });
     }); });
     $$('[data-pair-addr]').forEach(function (b) { b.onclick = run(function () {
+      var btn = this; btn.disabled = true; btn.textContent = '连接中…';
       return api('/api/pair/request', { address: b.dataset.pairAddr }).then(function () {
         showToast('已发送配对请求，请对方在「设备与共享」点确定', 'ok'); loadState();
-      });
+      }).finally(function () { btn.disabled = false; btn.textContent = '一键配对'; });
     }); });
     $$('[data-accept-pair]').forEach(function (b) { b.onclick = run(function () {
+      var btn = this; btn.disabled = true; btn.textContent = '确认中…';
       return api('/api/pair/accept', { request_id: b.dataset.acceptPair }).then(function () {
         showToast('配对成功，可在「共享文件夹」勾选设备授权同步', 'ok'); loadState();
-      });
+      }).finally(function () { btn.disabled = false; btn.textContent = '确定'; });
     }); });
     $$('[data-reject-pair]').forEach(function (b) { b.onclick = run(function () {
       return api('/api/pair/reject', { request_id: b.dataset.rejectPair }).then(function () {
@@ -541,7 +572,7 @@
     $('#btnAddPeer').onclick = function () {
       modal('手动添加对端',
         '<div class="field"><label>对端 IP 地址</label><input class="input" id="peerAddr" placeholder="如 10.26.0.5 或 192.168.1.20"></div>' +
-        '<div class="hint">只填 IP，端口自动用 8788；添加后点「一键配对」，对方点「确定」即可。</div>',
+        '<div class="hint">只填 IP，端口默认用 8788；添加后点「一键配对」，对方点「确定」即可。</div>',
         '<button class="btn" data-act="cancel">取消</button><button class="btn btn-primary" data-act="add">添加</button>');
       $('#modalBox [data-act="cancel"]').onclick = closeModal;
       $('#modalBox [data-act="add"]').onclick = run(function () {
@@ -554,10 +585,38 @@
       return api('/api/peers?entry=' + encodeURIComponent(b.dataset.delpeer), undefined, 'DELETE')
         .then(function () { showToast('已移除对端', 'ok'); loadState(); });
     }); });
-    $$('[data-accept]').forEach(function (b) { b.onclick = run(function () {
+    $$('[data-deldev]').forEach(function (b) { b.onclick = function () {
+      confirmDanger('移除设备', '确定移除这台设备吗？将解除身份绑定与共享授权；如果是对方重装了软件，移除后让对方重新配对即可。', run(function () {
+        return api('/api/peers?device_id=' + encodeURIComponent(b.dataset.deldev), undefined, 'DELETE')
+          .then(function () { showToast('已移除设备', 'ok'); loadState(); });
+      }));
+    }; });
+    $$('[data-accept]').forEach(function (b) { b.onclick = function () {
       var parts = b.dataset.accept.split('|');
-      return api('/api/shares/accept', { folder_id: decodeURIComponent(parts[0]), peer_id: decodeURIComponent(parts[1]) }).then(function () { showToast('已接受邀请', 'ok'); loadState(); });
-    }); });
+      var fid = decodeURIComponent(parts[0]), pid = decodeURIComponent(parts[1]);
+      var hasFolder = (state.folders || []).some(function (f) { return f.id === fid; });
+      if (hasFolder) {
+        run(function () {
+          return api('/api/shares/accept', { folder_id: fid, peer_id: pid }).then(function () { showToast('已接受邀请', 'ok'); loadState(); });
+        })();
+        return;
+      }
+      var offer = (state.share_offers || []).filter(function (o) { return o.folder_id === fid && o.peer_id === pid; })[0] || {};
+      modal('接受共享邀请',
+        '<div class="field"><label>文件夹名称</label><input class="input" id="asName" value="' + esc(offer.name || '') + '"></div>' +
+        '<div class="field"><label>保存位置（留空自动保存到数据目录旁的 shared 文件夹）</label><input class="input" id="asPath" placeholder="留空自动选择"></div>' +
+        '<div class="hint">对方文件夹里的文件会下载到这里。</div>',
+        '<button class="btn" data-act="cancel">取消</button><button class="btn btn-primary" data-act="ok">接受并保存</button>');
+      $('#modalBox [data-act="cancel"]').onclick = closeModal;
+      $('#modalBox [data-act="ok"]').onclick = run(function () {
+        var path = $('#asPath').value.trim();
+        var name = $('#asName').value.trim();
+        var body = { folder_id: fid, peer_id: pid };
+        if (path) body.path = path;
+        if (name) body.name = name;
+        return api('/api/shares/accept', body).then(function () { closeModal(); showToast('已接受邀请', 'ok'); loadState(); });
+      });
+    }; });
     $$('[data-reject]').forEach(function (b) { b.onclick = run(function () {
       var parts = b.dataset.reject.split('|');
       return api('/api/shares/reject', { folder_id: decodeURIComponent(parts[0]), peer_id: decodeURIComponent(parts[1]) }).then(function () { showToast('已拒绝邀请', 'ok'); loadState(); });
@@ -566,15 +625,20 @@
 
   // ---------- 回收区 ----------
   function renderTrash() {
-    $('#pageBody').innerHTML = '<div class="card"><div class="card-title">回收区 <span class="card-sub">被删除的文件可在这里恢复，保留一段时间</span></div>' +
-      '<div id="trashList">' + empty('正在加载回收区…') + '</div>' +
-      '<div class="form-actions"><button class="btn btn-danger" id="btnClearTrash">清空回收区</button></div></div>';
+    // SSE 刷新会反复触发本函数：已有列表时不要重建骨架，避免每 10 秒闪一下“正在加载”。
+    if (!$('#trashList')) {
+      $('#pageBody').innerHTML = '<div class="card"><div class="card-title">回收区 <span class="card-sub">被删除的文件可在这里恢复，保留一段时间</span></div>' +
+        '<div id="trashList">' + empty('正在加载回收区…') + '</div>' +
+        '<div class="form-actions"><button class="btn btn-danger" id="btnClearTrash">清空回收区</button></div></div>';
+    }
     var seq = ++trashSeq;
     api('/api/trash').then(function (j) {
-      if (seq !== trashSeq) return; // 忽略过期响应，避免 SSE 刷新竞态覆盖新 DOM
+      if (seq !== trashSeq || page !== 'trash') return; // 忽略过期响应/切页后的回调
+      var listEl = $('#trashList');
+      if (!listEl) return;
       var rows = j.entries || [];
-      if (!rows.length) { $('#trashList').innerHTML = empty('回收区是空的', '被删除的文件会在这里保留一段时间，可恢复'); return; }
-      $('#trashList').innerHTML = '<div class="list">' + rows.map(function (t) {
+      if (!rows.length) { listEl.innerHTML = empty('回收区是空的', '被删除的文件会在这里保留一段时间，可恢复'); return; }
+      listEl.innerHTML = '<div class="list">' + rows.map(function (t) {
         var key = encodeURIComponent(t.folder_id) + '|' + encodeURIComponent(String(t.stamp)) + '|' + encodeURIComponent(t.relpath);
         return '<div class="row"><div class="row-main"><div class="row-title">' + esc(t.relpath) + '</div>' +
           '<div class="row-meta">' + esc(t.folder_name || '') + ' · ' + fmtSize(t.size) + ' · 删除于 ' + fmtTime(t.deleted_at) + '</div></div>' +
@@ -584,7 +648,7 @@
       $$('[data-restore]').forEach(function (b) { b.onclick = run(function () {
         var p = b.dataset.restore.split('|');
         return api('/api/trash/restore', { folder_id: decodeURIComponent(p[0]), stamp: decodeURIComponent(p[1]), relpath: decodeURIComponent(p[2]) })
-          .then(function () { showToast('已恢复', 'ok'); renderTrash(); });
+          .then(function () { showToast('已恢复', 'ok'); renderTrash(); loadState(); });
       }); });
       $$('[data-deltrash]').forEach(function (b) { b.onclick = function () {
         confirmDanger('永久删除', '确定永久删除这条回收区记录吗？此操作不可撤销。', run(function () {
@@ -593,8 +657,13 @@
             .then(function () { showToast('已删除', 'ok'); renderTrash(); });
         }));
       }; });
-    }).catch(function (e) { $('#trashList').innerHTML = empty('加载失败：' + e.message); });
-    $('#btnClearTrash').onclick = function () {
+    }).catch(function (e) {
+      if (seq !== trashSeq || page !== 'trash') return;
+      var listEl = $('#trashList');
+      if (listEl) listEl.innerHTML = empty('加载失败：' + e.message);
+    });
+    var clearBtn = $('#btnClearTrash');
+    if (clearBtn) clearBtn.onclick = function () {
       confirmDanger('清空回收区', '确定清空整个回收区吗？所有文件将无法恢复，此操作不可撤销。', run(function () {
         return api('/api/trash/clear', {}).then(function (j) { showToast('已清空 ' + (j.removed || 0) + ' 条', 'ok'); renderTrash(); });
       }));
@@ -605,23 +674,32 @@
   function renderConflicts() {
     var seq = ++conflictsSeq;
     api('/api/conflicts').then(function (j) {
-      if (seq !== conflictsSeq) return; // 忽略过期响应
+      if (seq !== conflictsSeq || page !== 'conflicts') return; // 忽略过期响应/切页后的回调
       var conflicts = j.conflicts || [];
       var html = '<div class="card"><div class="card-title">冲突副本 <span class="card-sub">双方同时修改同一文件时保留的副本，内容不会丢</span></div>';
       if (!conflicts.length) html += empty('没有冲突副本', '两端同时改同一文件时才会产生');
       else {
         html += '<div class="list">' + conflicts.map(function (c) {
+          var meta = [];
+          if (c.conflict_path) meta.push('副本：' + c.conflict_path);
+          if (c.created_at) meta.push('时间：' + fmtTime(c.created_at));
+          if (c.peer_device) meta.push('来源：' + c.peer_device);
           return '<div class="row"><div class="row-main"><div class="row-title">' + esc(c.relpath || c.path || c.name) + '</div>' +
-            '<div class="row-meta">' + esc(c.folder_name || '') + ' · ' + fmtSize(c.size) + ' · id ' + esc(c.id) + '</div></div>' +
+            '<div class="row-meta addr-line">' + esc(folderName(c.folder_id)) + (meta.length ? ' · ' + esc(meta.join(' · ')) : '') + '</div></div>' +
             '<button class="btn btn-sm" data-resolve="' + esc(c.id) + '">标记已处理</button></div>';
         }).join('') + '</div>';
       }
       html += '</div>';
       $('#pageBody').innerHTML = html;
       $$('[data-resolve]').forEach(function (b) { b.onclick = run(function () {
-        return api('/api/conflicts/resolve', { id: parseInt(b.dataset.resolve, 10) }).then(function () { showToast('已标记处理', 'ok'); renderConflicts(); });
+        return api('/api/conflicts/resolve', { id: parseInt(b.dataset.resolve, 10) }).then(function () {
+          showToast('已标记处理', 'ok'); renderConflicts(); loadState();
+        });
       }); });
-    }).catch(function (e) { $('#pageBody').innerHTML = empty('加载失败：' + e.message); });
+    }).catch(function (e) {
+      if (seq !== conflictsSeq || page !== 'conflicts') return;
+      $('#pageBody').innerHTML = empty('加载失败：' + e.message);
+    });
   }
 
   // ---------- 同步记录 ----------
@@ -653,18 +731,21 @@
           '<td class="rec-meta">' + esc(r.detail || '—') + esc(extra) + '</td></tr>';
       }).join('') + '</tbody></table></div>';
   }
-  async function loadHistory(force) {
+  async function loadHistory(force, silent) {
     var now = Date.now();
     if (!force && now - histState.lastLoad < 2000) return;
     histState.lastLoad = now;
     var seq = ++histState.seq;
     try {
-      var j = await api('/api/history?limit=500');
+      var j = await api('/api/history?limit=' + histState.limit);
       if (seq !== histState.seq) return;
       histState.records = j.records || [];
+      histState.total = j.total != null ? Number(j.total) : histState.records.length;
     } catch (_) { return; }
-    if (page === 'history') renderHistory();
-    else if (page === 'home') renderHome();
+    if (!silent) {
+      if (page === 'history') renderHistory();
+      else if (page === 'home') renderHome();
+    }
   }
   function historyFiltered() {
     var q = histState.q.trim().toLowerCase();
@@ -676,6 +757,44 @@
       return true;
     });
   }
+  function histTableHtml() {
+    var rows = historyFiltered();
+    var shown = Math.min(rows.length, histState.shown);
+    var canMoreShown = rows.length > shown;
+    var canLoadMore = histState.records.length < histState.total && histState.limit < 5000;
+    var html = '<div class="rec-meta" style="margin-bottom:8px">共 ' + rows.length + ' 条' +
+      (rows.length > shown ? '，显示最近 ' + shown + ' 条' : '') +
+      (histState.total > histState.records.length ? '（已加载最近 ' + histState.records.length + ' 条 / 共 ' + histState.total + ' 条）' : '') +
+      '</div>';
+    if (!rows.length) {
+      html += histState.records.length
+        ? empty('没有匹配的记录', '换个筛选条件或关键字试试')
+        : empty('还没有同步记录', '同步、删除或恢复文件后，这里会逐条显示');
+    } else {
+      html += historyRows(rows.slice(0, shown), true);
+    }
+    if (canMoreShown || canLoadMore) {
+      html += '<div class="form-actions"><button class="btn btn-sm" id="btnHistMore">' +
+        (canMoreShown ? '再显示 100 条' : '加载更多记录') + '</button></div>';
+    }
+    return html;
+  }
+  function bindHistMore() {
+    var more = $('#btnHistMore');
+    if (!more) return;
+    more.onclick = run(function () {
+      var rows = historyFiltered();
+      if (rows.length > histState.shown) {
+        histState.shown += 100;
+        $('#histTableWrap').innerHTML = histTableHtml();
+        bindHistMore();
+        return;
+      }
+      histState.limit = Math.min(5000, histState.limit + 500);
+      histState.shown += 100;
+      return loadHistory(true).then(function () { if (page === 'history') renderHistory(); });
+    });
+  }
   function renderHistory() {
     var all = histState.records;
     var count = function (d) {
@@ -683,10 +802,12 @@
     };
     var chips = [['all', '全部'], ['up', '↑ 上传'], ['down', '↓ 下载'], ['delete', '✕ 删除'], ['restore', '↺ 恢复']];
     var folders = state.folders || [];
-    var searchFocused = document.activeElement && document.activeElement.id === 'histSearch';
-    var caret = searchFocused ? document.activeElement.selectionStart : null;
+    // 文件夹被删除后清掉失效筛选，避免列表卡在旧 folder_id 永远 0 条。
+    if (histState.folder && !folders.some(function (f) { return f.id === histState.folder; })) {
+      histState.folder = '';
+    }
     var html = '<div class="grid grid-4">' +
-      statCard('记录总数', all.length, '条', '') +
+      statCard('记录总数', histState.total, '条', '') +
       statCard('上传', count('up'), '次', '') +
       statCard('下载', count('down'), '次', '') +
       statCard('删除 / 恢复', count('delete') + ' / ' + count('restore'), '', '') +
@@ -701,11 +822,8 @@
       '<select class="select" id="histFolder"><option value="">全部文件夹</option>' +
       folders.map(function (f) { return option(f.id, f.name || f.path, histState.folder); }).join('') + '</select>' +
       '<button class="btn btn-sm" id="btnHistRefresh">刷新</button>' +
-      '<button class="btn btn-sm" id="btnHistCsv">导出 CSV</button></div>';
-    var rows = historyFiltered();
-    html += '<div class="rec-meta" style="margin-bottom:8px">共 ' + rows.length + ' 条' +
-      (rows.length > 100 ? '，显示最近 100 条' : '') + '</div>' +
-      historyRows(rows.slice(0, 100), true) + '</div>';
+      '<button class="btn btn-sm" id="btnHistCsv">导出 CSV</button></div>' +
+      '<div id="histTableWrap">' + histTableHtml() + '</div></div>';
     var logs = (state.logs || []).slice(-80).reverse();
     html += '<div class="card" style="margin-top:16px"><div class="card-title">运行日志 <span class="card-sub">最近 80 条，已自动脱敏</span>' +
       '<button class="btn btn-sm" id="btnExportLog2" style="margin-left:auto">导出全部日志</button></div>' +
@@ -721,20 +839,26 @@
       return api('/api/logs/export', {}).then(function (j) { showToast('日志已导出：' + (j.path || ''), 'ok'); });
     });
 
-    $$('[data-hdir]').forEach(function (b) { b.onclick = function () { histState.dir = b.dataset.hdir; renderHistory(); }; });
-    $('#histFolder').onchange = function () { histState.folder = this.value; renderHistory(); };
+    $$('[data-hdir]').forEach(function (b) { b.onclick = function () {
+      histState.dir = b.dataset.hdir;
+      $$('[data-hdir]').forEach(function (x) { x.classList.toggle('active', x.dataset.hdir === histState.dir); });
+      $('#histTableWrap').innerHTML = histTableHtml();
+      bindHistMore();
+    }; });
+    $('#histFolder').onchange = function () {
+      histState.folder = this.value;
+      $('#histTableWrap').innerHTML = histTableHtml();
+      bindHistMore();
+    };
+    // 搜索只更新表格区域，不重建输入框：否则中文输入法组词会被打断。
     $('#histSearch').oninput = function () {
       histState.q = this.value;
-      var pos = this.selectionStart;
-      renderHistory();
-      var el = $('#histSearch');
-      if (el) {
-        el.focus();
-        try { el.setSelectionRange(pos, pos); } catch (_) {}
-      }
+      $('#histTableWrap').innerHTML = histTableHtml();
+      bindHistMore();
     };
     $('#btnHistRefresh').onclick = run(function () { return loadHistory(true); });
     $('#btnHistCsv').onclick = function () {
+      var rows = historyFiltered();
       var csv = '﻿时间,类型,文件/目录,共享文件夹,大小,说明\n';
       rows.forEach(function (r) {
         var cells = [fmtTime(r.ts), DIR_INFO[r.direction] ? DIR_INFO[r.direction][1] : r.direction,
@@ -754,23 +878,18 @@
       setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
       showToast('已导出 ' + rows.length + ' 条记录', 'ok');
     };
-    if (searchFocused && caret != null) {
-      var el = $('#histSearch');
-      if (el) {
-        el.focus();
-        try { el.setSelectionRange(caret, caret); } catch (_) {}
-      }
-    }
+    bindHistMore();
   }
 
   // ---------- 设置 ----------
   function renderSettings() {
     var c = state.config || {}, d = state.device || {};
+    var themeVal = c.theme === 'auto' ? 'system' : (c.theme || 'system');
     var html = '<div class="grid grid-2">' +
       '<div class="card"><div class="card-title">设备</div>' +
       '<div class="field"><label>设备名称</label><input class="input" id="setDevName" value="' + esc(c.device_name || '') + '"></div>' +
       '<div class="field"><label>主题</label><select class="select" id="setTheme">' +
-        option('auto', '跟随系统', c.theme) + option('light', '浅色', c.theme) + option('dark', '深色', c.theme) + '</select></div>' +
+        option('system', '跟随系统', themeVal) + option('light', '浅色', themeVal) + option('dark', '深色', themeVal) + '</select></div>' +
       '<div class="field"><label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="setLightweight"' + (c.lightweight_mode !== false ? ' checked' : '') + '> 轻量模式</label>' +
         '<div class="hint">关窗时彻底关闭界面内核、释放约 400MB 内存，同步在后台照常进行；点托盘图标再打开。切换后需重启生效。</div></div>' +
       '</div>' +
@@ -812,13 +931,17 @@
         ignore_patterns: $('#setIgnore').value.split('\n').map(function (s) { return s.trim(); }).filter(Boolean)
       };
       return api('/api/settings', body).then(function () {
-        showToast('设置已保存', 'ok');
+        var lwBefore = c.lightweight_mode !== false;
+        var lwChanged = lwBefore !== body.lightweight_mode;
+        showToast(lwChanged ? '设置已保存（轻量模式重启后生效）' : '设置已保存', 'ok');
         localStorage.setItem('lansync.theme', body.theme); applyTheme(body.theme);
+        themeTouched = true;
+        settingsShown = false; // 保存后重建设置页，显示后端规范化后的值
         loadState();
       });
     });
     $('#btnQuit').onclick = function () {
-      confirmDanger('退出 LanSync', '确定退出吗？退出后同步会停止，托盘驻留时可在托盘重新打开。', run(function () {
+      confirmDanger('退出 LanSync', '确定退出吗？退出后同步会停止，需要时可重新打开 LanSync。', run(function () {
         return api('/api/quit', {}).then(function () { showToast('正在退出…', 'ok'); document.body.innerHTML = '<div style="padding:60px;text-align:center;color:#888">LanSync 已退出，可关闭此窗口。</div>'; });
       }));
     };
@@ -831,9 +954,31 @@
   }
 
   // ---------- 更新 ----------
+  function updateResultHtml(up) {
+    if (!up) return '';
+    if (up.available) {
+      return '<div class="pill info">发现新版本 v' + esc(up.latest || up.version || '') + '</div>' +
+        '<div class="hint" style="margin-top:8px;white-space:pre-wrap">' + esc(up.notes || '') + '</div>';
+    }
+    if (up.error) {
+      return '<div class="pill err">检查失败：' + esc(up.error) + '</div>';
+    }
+    if (up.configured === false) {
+      return '<div class="pill err">检查失败：未配置有效的更新仓库</div>';
+    }
+    if (up.reachable === false) {
+      return '<div class="pill err">检查失败：无法连接更新源，请检查网络后重试</div>';
+    }
+    if (up.checked_at) {
+      return '<div class="pill ok">已是最新版本</div>';
+    }
+    return '';
+  }
   function renderUpdate() {
-    var u = state.update || {}, job = state.update_job || {};
-    var jobRunning = !!(job.running || (job.percent != null && job.percent < 100 && !job.ok));
+    var job = state.update_job || {};
+    // 失败终态（running=false, ok=false, error 非空）也要显示进度卡片与失败原因，
+    // 不能只在 running 时渲染导致失败瞬间消失。
+    var jobVisible = !!(job && (job.running || job.ok === true || job.error || job.percent != null));
     var html = '<div class="card"><div class="card-title">检查更新</div>' +
       '<div class="row-meta">当前版本 v' + esc((state.device || {}).version || '') + '</div>' +
       '<div class="form-actions"><button class="btn btn-primary" id="btnCheckUpdate">检查更新</button>' +
@@ -841,13 +986,16 @@
       '<div id="updateResult" style="margin-top:16px"></div>' +
       '<div id="updateCheckProgress"></div>' +
       '<div id="updateJob" style="margin-top:8px"></div></div>';
-
-    // 后端 update_job 字段是 running/phase/detail/details/percent/ok/error，
-    // 早期版本误读 state/step 导致条件恒假、进度条从未显示。按真实字段判断与渲染。
-    if (jobRunning) {
+    if (jobVisible) {
       html += jobHtml(job);
     }
     $('#pageBody').innerHTML = html;
+
+    // 后台自动检查已发现新版本时，进入页面直接展示结果（不用再点一次检查）。
+    if (!updateUi.resultHtml && state.update && (state.update.available || state.update.error || state.update.checked_at)) {
+      updateUi.resultHtml = updateResultHtml(state.update);
+      updateUi.applyHidden = !state.update.available;
+    }
 
     // 恢复 SSE 刷新前的临时状态（检查结果/检查中/安装按钮），避免被重建冲掉。
     var checkBtn = $('#btnCheckUpdate');
@@ -857,8 +1005,8 @@
     $('#updateCheckProgress').innerHTML = updateUi.checkTask ? checkProgressHtml(updateUi.checkTask) : '';
     var applyBtn = $('#btnApplyUpdate');
     applyBtn.hidden = updateUi.applyHidden;
-    applyBtn.disabled = jobRunning;
-    applyBtn.textContent = jobRunning ? '正在安装…' : '下载并安装';
+    applyBtn.disabled = jobVisible && job.running === true;
+    applyBtn.textContent = (jobVisible && job.running) ? '正在安装…' : '下载并安装';
 
     // 关键：每次重建页面都重新绑定两个按钮的点击事件。
     // 后台 SSE 事件会触发 loadState→render 重建 DOM；如果只在检查更新回调里
@@ -871,7 +1019,7 @@
         // 不用等 SSE 再兜一圈；后续 SSE update_job 事件会持续刷新百分比与明细。
         if (jj.job && state) state.update_job = jj.job;
         showToast('已开始下载更新', 'ok');
-        renderUpdate();
+        if (page === 'update') renderUpdate();
       }).catch(function (e) {
         btn.disabled = false; btn.textContent = '下载并安装';
         throw e;
@@ -887,19 +1035,14 @@
       api('/api/update/check', {}).then(function (j) {
         updateUi.checking = false;
         var up = j.update || {};
-        if (up.available) {
-          updateUi.resultHtml = '<div class="pill info">发现新版本 v' + esc(up.version || '') + '</div>' +
-            '<div class="hint" style="margin-top:8px">' + esc(up.notes || '') + '</div>';
-          updateUi.applyHidden = false;
-        } else {
-          updateUi.resultHtml = '<div class="pill ok">已是最新版本</div>';
-          updateUi.applyHidden = true;
-        }
-        renderUpdate();
+        updateUi.resultHtml = updateResultHtml(up);
+        updateUi.applyHidden = !up.available;
+        if (page === 'update') renderUpdate();
       }).catch(function (e) {
         updateUi.checking = false;
         updateUi.resultHtml = '<div class="pill err">检查失败：' + esc(e.message) + '</div>';
-        renderUpdate();
+        updateUi.applyHidden = true;
+        if (page === 'update') renderUpdate();
       });
     };
   }
@@ -932,15 +1075,29 @@
   // ---------- 渲染分发 ----------
   function render() {
     if (!state) return;
+    if (page === 'settings' && settingsShown) {
+      // 设置页渲染后 SSE 刷新不再重建 DOM，避免清空正在编辑的输入框。
+      updateBadges();
+      return;
+    }
+    if (page === 'settings') settingsShown = true;
     ({
       home: renderHome, folders: renderFolders, devices: renderDevices, history: renderHistory,
       trash: renderTrash, conflicts: renderConflicts, settings: renderSettings, update: renderUpdate
     })[page]();
-    var cc = (state.conflicts || []).length;
+    updateBadges();
+  }
+  function updateBadges() {
+    var cc = state.conflict_total != null ? state.conflict_total : (state.conflicts || []).length;
     var badge = $('#badgeConflicts');
     if (cc > 0) { badge.hidden = false; badge.textContent = cc; } else badge.hidden = true;
     var upd = state.update || {};
     $('#dotUpdate').hidden = !(upd.available);
+    var pending = (state.pair_requests || []).length + (state.share_offers || []).length;
+    var bd = $('#badgeDevices');
+    if (bd) {
+      if (pending > 0) { bd.hidden = false; bd.textContent = pending; } else bd.hidden = true;
+    }
   }
 
   // ---------- 顶栏/侧栏刷新 ----------
@@ -975,14 +1132,14 @@
       // 后端 config.theme 是持久化的主题设置：启动时以它为准（仅当用户本会话
       // 没手动切过主题），修复「后端存深色但界面显示系统浅色」的不一致。
       if (!themeTouched && state.config && state.config.theme) {
-        var bt = state.config.theme;
+        var bt = state.config.theme === 'auto' ? 'system' : state.config.theme;
         if (localStorage.getItem('lansync.theme') !== bt) localStorage.setItem('lansync.theme', bt);
         applyTheme(bt);
       }
       $('#bootMask').classList.add('hidden');
       $('#appRoot').hidden = false;
       refreshChrome();
-      if (page === 'history' || page === 'home') await loadHistory(false);
+      if (page === 'history' || page === 'home') await loadHistory(false, true);
       render();
     } catch (e) {
       if ($('#appRoot').hidden) $('#bootMask').innerHTML = '<div class="boot-text">无法连接 LanSync：' + esc(e.message) + '</div>';
@@ -1004,6 +1161,25 @@
         try {
           var t = JSON.parse(e.data).task;
           if (t) upsertTask(t);
+        } catch (_) {}
+      });
+      // 配对/共享邀请到达时给出明显提醒（导航也有角标），失败/拒绝也提示原因。
+      events.addEventListener('pair_request', function () {
+        showToast('收到新的配对请求，请到「设备与共享」确认', 'info');
+      });
+      events.addEventListener('share_offer', function () {
+        showToast('收到共享文件夹邀请，请到「设备与共享」查看', 'info');
+      });
+      events.addEventListener('pair_rejected', function (e) {
+        try {
+          var d = JSON.parse(e.data || '{}');
+          showToast((d.device_name || '对方') + ' 未同意配对', 'warn');
+        } catch (_) { showToast('对方未同意配对', 'warn'); }
+      });
+      events.addEventListener('paired', function (e) {
+        try {
+          var d = JSON.parse(e.data || '{}');
+          if (d.device_name) showToast('已与 ' + d.device_name + ' 配对成功', 'ok');
         } catch (_) {}
       });
       // update_job 进度已在上面的 forEach 里触发 scheduleRefresh、内嵌到「检查更新」页刷新，

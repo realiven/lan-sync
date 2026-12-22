@@ -1281,12 +1281,17 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
     }
 
     pub fn recent_history(&self, limit: i64) -> Result<Vec<HistoryRecord>> {
+        self.recent_history_page(limit, 0)
+    }
+
+    /// 分页读取同步记录（offset 从最新一条开始跳过），供界面「加载更多」使用。
+    pub fn recent_history_page(&self, limit: i64, offset: i64) -> Result<Vec<HistoryRecord>> {
         let db = self.lock();
         let mut stmt = db.prepare(
             "SELECT id, ts, folder_id, relpath, direction, status, size, detail
-             FROM history ORDER BY id DESC LIMIT ?",
+             FROM history ORDER BY id DESC LIMIT ? OFFSET ?",
         )?;
-        stmt.bind_all(&[Value::Integer(limit)])?;
+        stmt.bind_all(&[Value::Integer(limit), Value::Integer(offset.max(0))])?;
         let mut out = Vec::new();
         while stmt.step()? {
             out.push(HistoryRecord {
@@ -1301,6 +1306,36 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
             });
         }
         Ok(out)
+    }
+
+    pub fn count_history(&self) -> Result<i64> {
+        let db = self.lock();
+        let mut stmt = db.prepare("SELECT COUNT(*) FROM history")?;
+        if stmt.step()? {
+            Ok(stmt.column_i64(0))
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// 删除对端持久化记录（用户主动移除/解绑设备时使用）。
+    pub fn remove_peer(&self, device_id: &str) -> Result<bool> {
+        let db = self.lock();
+        let mut stmt = db.prepare("DELETE FROM peers WHERE device_id=?")?;
+        stmt.bind_all(&[Value::Text(device_id.to_string())])?;
+        stmt.step()?;
+        Ok(db.changes() > 0)
+    }
+
+    /// 全部文件夹的冲突副本总数（不按文件夹筛选）。
+    pub fn count_all_conflicts(&self) -> Result<i64> {
+        let db = self.lock();
+        let mut stmt = db.prepare("SELECT COUNT(*) FROM conflicts")?;
+        if stmt.step()? {
+            Ok(stmt.column_i64(0))
+        } else {
+            Ok(0)
+        }
     }
 
     pub fn trim_history(&self, keep: i64) -> Result<()> {

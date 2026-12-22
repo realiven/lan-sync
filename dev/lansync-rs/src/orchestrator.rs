@@ -306,6 +306,8 @@ struct SentPair {
     /// 对端同步地址与端口：手动地址配对时本机尚未缓存该对端，需用这里的地址写入配置。
     address: String,
     port: i64,
+    /// 对端设备公钥（来自发现或手动探测），配对成功后写入身份绑定表。
+    device_pub: String,
 }
 
 /// 对端是否在线：最近握手/会话活动在 90 秒窗口内，**或**当前正与该对端
@@ -1242,6 +1244,22 @@ impl Orchestrator {
                         && folder.allows(&rt.device_id)
                 })
                 .collect();
+            // 已授权设备全量（含离线），界面据此显示“已授权给谁”，避免已授权但离线时
+            // 误显示“暂无授权设备”。
+            let authorized_peers: Vec<Value> = folder
+                .peers
+                .iter()
+                .map(|id| {
+                    let rt = peers.iter().find(|rt| &rt.device_id == id);
+                    json!({
+                        "device_id": id,
+                        "name": rt.map(|r| r.name.clone()).unwrap_or_default(),
+                        "online": rt
+                            .map(|r| r.online() || sessions.contains(&r.device_id))
+                            .unwrap_or(false),
+                    })
+                })
+                .collect();
             let last_sync = self.store.get_last_sync(&folder.id).unwrap_or(0.0);
             let conflicts = self.store.count_conflicts(&folder.id).unwrap_or(0);
             let status = if !folder.enabled {
@@ -1256,6 +1274,9 @@ impl Orchestrator {
                 // 反复在「扫描中 / 待同步」之间闪。只有首次建立索引时才
                 // 展示扫描态，之后扫描静默进行，状态保持稳定。
                 "scanning"
+            } else if folder.peers.is_empty() {
+                // 还没授权任何设备：显示“空闲”而不是“离线”（离线意味着有设备但连不上）。
+                "idle"
             } else if matched.is_empty() {
                 "offline"
             } else if scan.changed_at > last_sync + 0.0005 {
@@ -1282,6 +1303,7 @@ impl Orchestrator {
                 "pending": act.0,
                 "error": scan.last_error,
                 "conflicts": conflicts,
+                "authorized_peers": authorized_peers,
                 "matched_peers": matched
                     .iter()
                     .map(|rt| json!({"device_id": rt.device_id, "name": rt.name}))
@@ -1309,7 +1331,15 @@ impl Orchestrator {
             let replace = match best.get(&key) {
                 None => true,
                 Some(cur) => {
-                    let rank = |p: &PeerRuntime| (p.handshake_at > 0.0, p.last_seen);
+                    // 同一地址优先保留在线、最近活跃的设备：重装/换 ID 后新设备即使
+                    // 还没握手，也会顶掉长期离线的旧影子，避免旧设备把新设备整行隐藏。
+                    let rank = |p: &PeerRuntime| {
+                        (
+                            p.online() || sessions.contains(&p.device_id),
+                            p.last_seen,
+                            p.handshake_at > 0.0,
+                        )
+                    };
                     rank(&rt) > rank(cur)
                 }
             };
@@ -1436,6 +1466,7 @@ impl Orchestrator {
                     "request_id": r.request_id,
                     "device_id": r.device_id,
                     "device_name": r.device_name,
+                    "address": r.address,
                     "created_at": r.created_at,
                 })
             })
@@ -1469,6 +1500,7 @@ impl Orchestrator {
             .list_conflicts(None, 20)
             .map(|rows| serde_json::to_value(rows).unwrap_or(Value::Array(Vec::new())))
             .unwrap_or(Value::Array(Vec::new()));
+        let conflict_total = self.store.count_all_conflicts().unwrap_or(0);
         let logs: Vec<Value> = self.logs.lock().unwrap().iter().cloned().collect();
         json!({
             "device": {
@@ -1493,6 +1525,7 @@ impl Orchestrator {
             "tasks": self.tasks.snapshot(),
             "logs": logs,
             "conflicts": conflicts,
+            "conflict_total": conflict_total,
             "update": self.update_info.lock().unwrap().clone().unwrap_or(json!({})),
             "update_job": self.update_job.lock().unwrap().clone().unwrap_or(json!({})),
             "auto_update_supported": self.auto_update_supported(),
@@ -1802,11 +1835,45 @@ impl Orchestrator {
             let mut cfg = self.cfg.write().unwrap();
             let backup = cfg.clone();
             if cfg.folder(folder_id).is_none() {
-                let path = path
+                let path = match path
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
-                    .ok_or_else(|| anyhow!("本机还没有这个文件夹，请选择保存位置"))?;
-                cfg.add_folder(path, Some(&display_name), Some(folder_id))?;
+                {
+                    Some(value) => value.to_string(),
+                    None => {
+                        // 未指定保存位置时用数据目录同级的 shared\<文件夹名>（不能放数据目录内，
+                        // 配置校验禁止共享目录与数据目录互相包含），自动建好目录开箱即用。
+                        let safe: String = display_name
+                            .chars()
+                            .map(|c| {
+                                if "<>:\"/\\|?*".contains(c) || c.is_control() {
+                                    '_'
+                                } else {
+                                    c
+                                }
+                            })
+                            .collect();
+                        let leaf = if safe.trim().is_empty() {
+                            folder_id.to_string()
+                        } else {
+                            safe.trim().to_string()
+                        };
+                        let base = cfg
+                            .data_dir
+                            .parent()
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_else(|| cfg.data_dir.clone());
+                        let dir = base.join("shared").join(leaf);
+                        if let Err(err) = std::fs::create_dir_all(&dir) {
+                            return Err(anyhow!(
+                                "无法创建保存目录 {}：{err}",
+                                dir.display()
+                            ));
+                        }
+                        dir.to_string_lossy().into_owned()
+                    }
+                };
+                cfg.add_folder(&path, Some(&display_name), Some(folder_id))?;
             }
             let folder = cfg
                 .folder_mut(folder_id)
@@ -2280,10 +2347,99 @@ impl Orchestrator {
     }
 
     pub fn remove_manual_peer(&self, entry: &str) -> Result<Vec<String>> {
-        let mut cfg = self.cfg.write().unwrap();
-        cfg.manual_peers.retain(|item| item != entry);
-        cfg.save()?;
-        Ok(cfg.manual_peers.clone())
+        let default_port = self.cfg.read().unwrap().sync_port;
+        let parsed = parse_peer_address(entry, default_port);
+        let device_ids: Vec<String> = {
+            let state = self.state.lock().unwrap();
+            state
+                .peers
+                .values()
+                .filter(|rt| {
+                    rt.address_source == AddrSource::Manual
+                        && parsed
+                            .as_ref()
+                            .map(|(addr, port)| rt.address == *addr && (rt.port <= 0 || rt.port == *port))
+                            .unwrap_or(false)
+                })
+                .map(|rt| rt.device_id.clone())
+                .collect()
+        };
+        {
+            let mut cfg = self.cfg.write().unwrap();
+            cfg.manual_peers.retain(|item| item != entry);
+            cfg.save()?;
+        }
+        // 同时移除该地址对应的手动对端运行时/绑定/授权，否则设备行仍在且继续自动连接。
+        for id in device_ids {
+            let _ = self.remove_peer_inner(&id, true);
+        }
+        let peers = self.cfg.read().unwrap().manual_peers.clone();
+        Ok(peers)
+    }
+
+    /// 移除一台已发现/已绑定设备：清运行时、持久化记录、公钥绑定与文件夹授权。
+    /// 用于重装软件后旧公钥冲突（无法再握手）或用户想彻底忘掉某台设备。
+    pub fn remove_peer(&self, device_id: &str) -> Result<()> {
+        self.remove_peer_inner(device_id, false)
+    }
+
+    fn remove_peer_inner(&self, device_id: &str, only_manual_source: bool) -> Result<()> {
+        if device_id.trim().is_empty() {
+            return Err(anyhow!("缺少设备标识"));
+        }
+        let default_port = self.cfg.read().unwrap().sync_port;
+        let mut manual_entry: Option<String> = None;
+        {
+            let mut state = self.state.lock().unwrap();
+            let rt = state.peers.get(device_id).cloned();
+            if let Some(rt) = rt {
+                if only_manual_source && rt.address_source != AddrSource::Manual {
+                    return Ok(());
+                }
+                let key = format!(
+                    "{}:{}",
+                    rt.address,
+                    if rt.port > 0 { rt.port } else { default_port }
+                );
+                state.peer_errors.remove(&key);
+                state.peers.remove(device_id);
+                if rt.address_source == AddrSource::Manual && !rt.address.is_empty() {
+                    let port = if rt.port > 0 { rt.port } else { default_port };
+                    manual_entry = Some(format_peer_address(&rt.address, port));
+                }
+            }
+            state.pair_requests.retain(|r| r.device_id != device_id);
+            state.sent_pair_requests.retain(|r| r.device_id != device_id);
+        }
+        let _ = self.store.remove_peer(device_id);
+        {
+            let mut cfg = self.cfg.write().unwrap();
+            let mut changed = false;
+            if cfg.peer_keys.remove(device_id).is_some() {
+                changed = true;
+            }
+            if let Some(entry) = &manual_entry {
+                let before = cfg.manual_peers.len();
+                cfg.manual_peers.retain(|item| item != entry);
+                if cfg.manual_peers.len() != before {
+                    changed = true;
+                }
+            }
+            for folder in &mut cfg.folders {
+                let before = folder.peers.len() + folder.pending.len();
+                folder.peers.retain(|p| p != device_id);
+                folder.pending.retain(|p| p != device_id);
+                if folder.peers.len() + folder.pending.len() != before {
+                    changed = true;
+                }
+            }
+            if changed {
+                cfg.save()?;
+            }
+        }
+        self.publish_peers(true);
+        self.publish_folders(true);
+        Ok(())
     }
 
     /// 向指定对端同步端口发一帧配对消息并读取回执。
@@ -2299,7 +2455,7 @@ impl Orchestrator {
         Ok(reader.read_json()?)
     }
 
-    /// 配对成功后切换本机配对码、把对端地址记进身份表并立刻重启发现服务。
+    /// 配对成功后切换本机配对码、把对端地址与公钥记进身份表/内存运行时并立刻重启发现服务。
     /// 这里绝不写 manual_peers：那份列表专放用户手动添加的远程地址，
     /// 把局域网配对地址塞进去会让局域网设备重启后被误标成「远程」。
     fn apply_pair_secret(
@@ -2309,14 +2465,71 @@ impl Orchestrator {
         address: &str,
         port: i64,
         peer_name: &str,
+        device_pub: &str,
     ) -> Result<()> {
         {
             let mut cfg = self.cfg.write().unwrap();
+            let old_secret = cfg.cluster_secret.clone();
             cfg.cluster_secret = secret.to_string();
-            cfg.save()?;
+            if let Err(err) = cfg.save() {
+                cfg.cluster_secret = old_secret;
+                return Err(err);
+            }
         }
-        if !address.is_empty() && port > 0 && !peer_id.is_empty() {
-            let _ = self.store.upsert_peer(peer_id, peer_name, address, port, None);
+        let now = now_secs();
+        let pubkey = device_pub.trim().to_lowercase();
+        if !peer_id.is_empty() && !pubkey.is_empty() {
+            let mut cfg = self.cfg.write().unwrap();
+            let old = cfg.peer_keys.insert(peer_id.to_string(), pubkey.clone());
+            if let Err(err) = cfg.save() {
+                match old {
+                    Some(prev) => {
+                        cfg.peer_keys.insert(peer_id.to_string(), prev);
+                    }
+                    None => {
+                        cfg.peer_keys.remove(peer_id);
+                    }
+                }
+                return Err(err);
+            }
+        }
+        let default_port = self.cfg.read().unwrap().sync_port;
+        let actual_port = if port > 0 { port } else { default_port };
+        if !address.is_empty() && !peer_id.is_empty() {
+            let _ = self.store.upsert_peer(peer_id, peer_name, address, actual_port, None);
+            // 配对成功后立刻把对端写入内存运行时并标记已握手：否则 dial_candidates
+            // 会因 handshake_at<=0 跳过它，纯局域网一键配对后双方永远不连接。
+            let mut state = self.state.lock().unwrap();
+            let rt = state.peers.entry(peer_id.to_string()).or_insert_with(|| PeerRuntime {
+                device_id: peer_id.to_string(),
+                name: peer_name.to_string(),
+                device_pub: String::new(),
+                address: String::new(),
+                port: actual_port,
+                address_source: AddrSource::Discovery,
+                alt_address: String::new(),
+                alt_port: 0,
+                alt_source: AddrSource::Discovery,
+                folders: Vec::new(),
+                last_seen: 0.0,
+                connected_at: 0.0,
+                handshake_at: 0.0,
+                protocol: crate::protocol::PROTOCOL_VERSION,
+            });
+            if rt.name.is_empty() {
+                rt.name = peer_name.to_string();
+            }
+            if rt.address.is_empty() {
+                rt.address = address.to_string();
+            }
+            if rt.port <= 0 {
+                rt.port = actual_port;
+            }
+            if !pubkey.is_empty() {
+                rt.device_pub = pubkey.clone();
+            }
+            rt.handshake_at = now;
+            rt.last_seen = now;
         }
         if self.enable_discovery.load(Ordering::SeqCst) {
             if let Some(discovery) = self.discovery.lock().unwrap().take() {
@@ -2334,9 +2547,9 @@ impl Orchestrator {
         }
         self.wake.notify();
         self.publish_peers(true);
+        self.publish_folders(true);
         self.log("INFO", &format!("配对成功：{peer_name}"));
         self.bus.publish(json!({"type": "paired", "device_name": peer_name}));
-        let _ = peer_id;
         Ok(())
     }
 
@@ -2439,6 +2652,7 @@ impl Orchestrator {
                 created_at: now,
                 address: address.clone(),
                 port,
+                device_pub: device_pub.clone(),
             });
         }
         let this = Arc::clone(self);
@@ -2475,7 +2689,8 @@ impl Orchestrator {
         Ok(json!({"ok": true, "request_id": request_id, "device_name": name}))
     }
 
-    /// B 点「确定」：写入解密出的配对码并回签确认帧给 A。
+    /// B 点「确定」：先回签确认帧给 A 并等 A 确认收到（pair_ack），成功后再切换本机
+    /// 配对码并写入对端身份；回传失败时不改本机配置，避免一边成功一边仍是旧码。
     pub fn accept_pair(self: &Arc<Self>, request_id: &str) -> Result<Value> {
         let req = {
             let mut state = self.state.lock().unwrap();
@@ -2488,30 +2703,44 @@ impl Orchestrator {
                 .iter()
                 .position(|r| r.request_id == request_id)
                 .ok_or_else(|| anyhow!("配对请求不存在或已过期"))?;
-            state.pair_requests.remove(pos)
+            state.pair_requests[pos].clone()
         };
+        let frame = pairing::build_accept(&self.session_config(), &req.request_id)
+            .map_err(|err| anyhow!(err))?;
+        if req.sync_port > 0 && !req.address.is_empty() {
+            let reply = self
+                .send_pair_frame(&req.address, req.sync_port, &frame)
+                .map_err(|err| {
+                    anyhow!(
+                        "无法回传配对确认给 {}（{}）：{err}；未修改本机配对码，请稍后重试",
+                        req.device_name,
+                        req.address
+                    )
+                })?;
+            if get_str(&reply, "type") != "pair_ack" {
+                let msg = get_str(&reply, "message");
+                return Err(anyhow!(
+                    "对方未接受配对确认{}",
+                    if msg.is_empty() {
+                        String::new()
+                    } else {
+                        format!("：{msg}")
+                    }
+                ));
+            }
+        }
         self.apply_pair_secret(
             &req.secret,
             &req.device_id,
             &req.address,
             req.sync_port,
             &req.device_name,
+            &req.device_pub,
         )?;
-        let frame = pairing::build_accept(&self.session_config(), &req.request_id)
-            .map_err(|err| anyhow!(err))?;
-        let this = Arc::clone(self);
-        let address = req.address.clone();
-        let port = req.sync_port;
-        std::thread::Builder::new()
-            .name("lansync-pair-accept".into())
-            .spawn(move || {
-                if let Err(err) = this.send_pair_frame(&address, port, &frame) {
-                    this.log(
-                        "WARNING",
-                        &format!("回传配对确认失败（本机配对码已生效，可稍后自动连接）：{err}"),
-                    );
-                }
-            })?;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.pair_requests.retain(|r| r.request_id != req.request_id);
+        }
         Ok(json!({"ok": true, "device_name": req.device_name}))
     }
 
@@ -4017,7 +4246,11 @@ impl SyncHost for Orchestrator {
 
     fn on_pair_request(&self, frame: &Value, address: &str) -> bool {
         let peer_id = get_str(frame, "device_id");
-        let pub_hex = {
+        let pinned = self.cfg.read().unwrap().peer_keys.get(&peer_id).cloned();
+        let pub_hex = if let Some(pubkey) = pinned {
+            // 已绑定过公钥的设备必须用绑定公钥验签，不允许请求帧自带公钥兜底。
+            pubkey
+        } else {
             let state = self.state.lock().unwrap();
             state
                 .peers
@@ -4026,7 +4259,7 @@ impl SyncHost for Orchestrator {
                 .unwrap_or_default()
         };
         if pub_hex.is_empty() {
-            // 发现广播可能丢失/迟到：允许请求自带公钥验签，仍须本端人工点「确定」。
+            // 发现广播可能丢失/迟到：首次配对允许请求自带公钥验签，仍须本端人工点「确定」。
             self.log("INFO", &format!("收到配对请求（{}），暂未缓存对方公钥，改用请求自带公钥验签", address));
         }
         let req = match pairing::parse_request(frame, &self.session_config(), &pub_hex, address) {
@@ -4103,7 +4336,19 @@ impl SyncHost for Orchestrator {
                         .map(|r| r.port)
                         .unwrap_or(0);
                 }
-                if let Err(err) = self.apply_pair_secret(&sent.secret, &id, &peer_address, port, &name) {
+                let device_pub = if !sent.device_pub.is_empty() {
+                    sent.device_pub.clone()
+                } else {
+                    get_str(frame, "pub")
+                };
+                if let Err(err) = self.apply_pair_secret(
+                    &sent.secret,
+                    &id,
+                    &peer_address,
+                    port,
+                    &name,
+                    &device_pub,
+                ) {
                     self.log("WARNING", &format!("应用配对结果失败：{err}"));
                     return false;
                 }
@@ -4114,6 +4359,29 @@ impl SyncHost for Orchestrator {
                 self.log("WARNING", &format!("拒绝无效配对确认：{err}"));
                 false
             }
+        }
+    }
+
+    /// 对端点「忽略」：清理本机等待中的配对请求并通知界面，不再干等 5 分钟。
+    fn on_pair_reject(&self, frame: &Value) {
+        let request_id = get_str(frame, "request_id");
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            state
+                .sent_pair_requests
+                .iter()
+                .position(|r| r.request_id == request_id)
+                .map(|pos| state.sent_pair_requests.remove(pos))
+        };
+        if let Some(sent) = removed {
+            let name = if sent.device_name.is_empty() {
+                sent.device_id.clone()
+            } else {
+                sent.device_name.clone()
+            };
+            self.log("WARNING", &format!("对方未同意配对：{name}"));
+            self.bus
+                .publish(json!({"type": "pair_rejected", "device_name": name}));
         }
     }
 }
@@ -4733,7 +5001,7 @@ mod tests {
         assert_eq!(manual["remote"], true, "手动添加的远程对端必须标远程");
         assert_eq!(manual["source"], "manual");
 
-        host.apply_pair_secret("new-secret", "peer-b", "192.168.1.20", 8788, "B")
+        host.apply_pair_secret("new-secret", "peer-b", "192.168.1.20", 8788, "B", "AABBCC")
             .unwrap();
         assert_eq!(
             host.cfg.read().unwrap().manual_peers,
@@ -4744,6 +5012,20 @@ mod tests {
             host.store.get_peer("peer-b").unwrap().unwrap().address,
             "192.168.1.20"
         );
+        assert_eq!(
+            host.cfg.read().unwrap().peer_keys.get("peer-b").map(String::as_str),
+            Some("aabbcc"),
+            "配对成功后应写入设备公钥绑定"
+        );
+        // 配对后立即成为可拨号的已握手对端，否则纯局域网配对后双方永远不连接。
+        let view = host.peers_view();
+        let peer = view.iter().find(|x| x["device_id"] == "peer-b").unwrap();
+        assert_eq!(peer["paired"], true, "配对后界面应显示已配对");
+        let state = host.state.lock().unwrap();
+        let rt = state.peers.get("peer-b").expect("配对后应写入内存运行时");
+        assert!(rt.handshake_at > 0.0, "配对后 handshake_at 必须大于 0 才会被拨号器选中");
+        assert_eq!(rt.device_pub, "aabbcc");
+        drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

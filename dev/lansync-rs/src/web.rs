@@ -640,7 +640,13 @@ fn handle_request(
         match host.store.list_conflicts(folder.as_deref(), 100) {
             Ok(rows) => {
                 let rows = serde_json::to_value(rows).unwrap_or(Value::Array(Vec::new()));
-                respond_json(request, 200, &json!({"ok": true, "conflicts": rows}), cookie.as_deref());
+                let total = host.store.count_all_conflicts().unwrap_or(0);
+                respond_json(
+                    request,
+                    200,
+                    &json!({"ok": true, "conflicts": rows, "total": total}),
+                    cookie.as_deref(),
+                );
             }
             Err(err) => respond_json(
                 request,
@@ -659,10 +665,22 @@ fn handle_request(
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(300)
             .clamp(1, 5000);
-        match host.store.recent_history(limit) {
+        let offset = query
+            .get("offset")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        match host.store.recent_history_page(limit, offset) {
             Ok(rows) => {
                 let rows = serde_json::to_value(rows).unwrap_or(Value::Array(Vec::new()));
-                respond_json(request, 200, &json!({"ok": true, "records": rows}), cookie.as_deref());
+                let total = host.store.count_history().unwrap_or(0);
+                respond_json(
+                    request,
+                    200,
+                    &json!({"ok": true, "records": rows, "total": total}),
+                    cookie.as_deref(),
+                );
             }
             Err(err) => respond_json(
                 request,
@@ -1057,7 +1075,11 @@ fn handle_request(
         respond_json(
             request,
             if resolved > 0 { 200 } else { 400 },
-            &json!({"ok": resolved > 0, "resolved": resolved}),
+            &json!({
+                "ok": resolved > 0,
+                "resolved": resolved,
+                "error": if resolved > 0 { "" } else { "冲突已不存在或已处理" }
+            }),
             cookie.as_deref(),
         );
         return;
@@ -1146,6 +1168,29 @@ fn handle_request(
         return;
     }
     if method == Method::Delete && path == "/api/peers" {
+        let device_id = query
+            .get("device_id")
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_default();
+        if !device_id.trim().is_empty() {
+            // 移除已发现/已绑定设备（重装后旧公钥冲突时解绑，或彻底忘掉某台设备）。
+            match host.remove_peer(&device_id) {
+                Ok(()) => respond_json(
+                    request,
+                    200,
+                    &json!({"ok": true, "removed": device_id}),
+                    cookie.as_deref(),
+                ),
+                Err(err) => respond_json(
+                    request,
+                    400,
+                    &json!({"ok": false, "error": err.to_string()}),
+                    cookie.as_deref(),
+                ),
+            }
+            return;
+        }
         let entry = query.get("entry").and_then(|v| v.first()).cloned().unwrap_or_default();
         if entry.trim().is_empty() {
             respond_json(request, 400, &json!({"ok": false, "error": "缺少 entry 参数"}), cookie.as_deref());

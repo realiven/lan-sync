@@ -261,6 +261,63 @@ fn parse_data_dir_arg(command: &str) -> Option<PathBuf> {
     None
 }
 
+/// 从服务命令行解析程序所在目录（第一个参数是 exe 路径，支持带引号含空格）。
+fn parse_exe_dir_from_bin_path(command: &str) -> Option<PathBuf> {
+    let trimmed = command.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        &rest[..rest.find('"')?]
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    let exe = exe.trim();
+    if exe.is_empty() {
+        return None;
+    }
+    Path::new(exe)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+}
+
+/// 卸载时要恢复 ACL 的目录：服务 binPath 指向的真实安装目录与数据目录优先，
+/// 再并上当前 exe 目录与回退数据目录（去重）。从其他位置执行卸载或服务已被
+/// 手动删除时，仍能恢复安装前收紧过的目录权限。
+fn collect_restore_targets(
+    bin_path: Option<&str>,
+    current_exe: Option<&Path>,
+    fallback_data_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |dir: &Path| {
+        let key = dir
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            out.push(dir.to_path_buf());
+        }
+    };
+    if let Some(command) = bin_path {
+        if let Some(dir) = parse_exe_dir_from_bin_path(command) {
+            push(&dir);
+        }
+        if let Some(data) = parse_data_dir_arg(command) {
+            push(&data);
+        }
+    }
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            push(dir);
+        }
+    }
+    push(fallback_data_dir);
+    out
+}
+
 pub fn stop_service() -> Result<String> {
     let service = open_service(SERVICE_STOP | SERVICE_QUERY_STATUS)?;
     unsafe {
@@ -654,15 +711,15 @@ pub fn uninstall() -> Result<()> {
     }
     // 卸载后恢复安装前的目录权限：安装时把用户目录收紧成“普通用户只读”，
     // 卸载不移交权限会让用户自己无法再写入配置/日志。
-    let data_dir = service_data_dir();
-    let mut restore_targets: Vec<PathBuf> = vec![data_dir.clone()];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir != data_dir.as_path() {
-                restore_targets.push(dir.to_path_buf());
-            }
-        }
-    }
+    // 必须在删除服务之前读取服务配置：恢复目标按服务实际安装目录与数据目录收集，
+    // 而不是只看当前 exe 所在目录（从其他路径执行卸载时也要恢复到位）。
+    let bin_path = service_bin_path();
+    let current_exe = std::env::current_exe().ok();
+    let restore_targets = collect_restore_targets(
+        bin_path.as_deref(),
+        current_exe.as_deref(),
+        &service_data_dir(),
+    );
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
@@ -678,8 +735,11 @@ pub fn uninstall() -> Result<()> {
             let code = GetLastError();
             CloseServiceHandle(scm);
             if code == ERROR_SERVICE_DOES_NOT_EXIST {
+                // 服务已被手动删除：仍清理快捷方式/自启并恢复安装时收紧的目录 ACL，
+                // 不能直接返回导致目录永远停在“普通用户只读”。
                 let _ = crate::shortcut::remove();
                 remove_user_autostart();
+                restore_install_acls(&restore_targets);
                 return Ok(());
             }
             return Err(anyhow!("打开服务失败（错误码 {code}）"));
@@ -1218,6 +1278,73 @@ mod tests {
             parse_data_dir_arg(r#"D:\apps\lan-sync.exe run --data-dirx D:\x"#),
             None
         );
+    }
+
+    #[test]
+    fn bin_path_exe_dir_and_restore_targets_are_parsed() {
+        let command =
+            r#""C:\Program Files\LanSync\lan-sync.exe" service --data-dir "C:\ProgramData\LanSync""#;
+        assert_eq!(
+            parse_exe_dir_from_bin_path(command).as_deref(),
+            Some(Path::new(r"C:\Program Files\LanSync"))
+        );
+        let bare = r#"C:\apps\lan-sync.exe service --data-dir C:\LanSyncData"#;
+        assert_eq!(
+            parse_exe_dir_from_bin_path(bare).as_deref(),
+            Some(Path::new(r"C:\apps"))
+        );
+        assert_eq!(parse_exe_dir_from_bin_path(""), None);
+        assert_eq!(parse_exe_dir_from_bin_path("lan-sync.exe"), None);
+
+        // 服务 binPath 的安装目录与数据目录必须优先进入恢复列表；即使从其他
+        // 副本目录执行卸载（current_exe 不同），真实安装目录也能被恢复。
+        let targets = collect_restore_targets(
+            Some(command),
+            Some(Path::new(r"D:\other-copy\lan-sync.exe")),
+            Path::new(r"C:\ProgramData\LanSync"),
+        );
+        let text: Vec<String> = targets
+            .iter()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .collect();
+        assert_eq!(text[0], r"c:\program files\lansync");
+        assert_eq!(text[1], r"c:\programdata\lansync");
+        assert!(text.contains(&r"d:\other-copy".to_string()));
+        assert_eq!(
+            text.iter().filter(|t| *t == r"c:\programdata\lansync").count(),
+            1,
+            "重复目录只保留一次"
+        );
+        // 服务配置不可读时回退当前 exe 目录与数据目录。
+        let fallback = collect_restore_targets(
+            None,
+            Some(Path::new(r"D:\other-copy\lan-sync.exe")),
+            Path::new(r"D:\other-copy\data"),
+        );
+        assert_eq!(fallback.len(), 2);
+    }
+
+    #[test]
+    fn restore_install_acls_restores_and_consumes_backup_on_temp_dir() {
+        let dir = crate::testutil::test_dir("acl-restore");
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = read_dacl_sddl(&dir).expect("读取初始 DACL");
+        backup_directory_acl(&dir);
+        tighten_directory_acl(&dir).expect("收紧目录 ACL");
+        let tightened = read_dacl_sddl(&dir).expect("读取收紧后 DACL");
+        assert!(tightened.starts_with("D:PA"), "收紧后应为受保护 DACL：{tightened}");
+        restore_install_acls(&[dir.clone()]);
+        assert!(
+            !dir.join("service-acl-backup.json").exists(),
+            "恢复后应删除权限备份文件"
+        );
+        let restored = read_dacl_sddl(&dir).expect("读取恢复后 DACL");
+        assert_ne!(restored, tightened, "恢复后不应停留在收紧的 ACL");
+        // 恢复出来的应与初始 DACL 等价（owner 不落盘，比较 DACL 文本）。
+        assert_eq!(restored, before, "恢复后 DACL 应与安装前一致");
+        apply_dacl_sddl(&dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)")
+            .expect("恢复测试目录权限");
+        std::fs::remove_dir_all(&dir).expect("清理测试目录");
     }
 
     #[test]

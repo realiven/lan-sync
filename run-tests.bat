@@ -18,6 +18,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%"
 echo.
 echo ============================================
 echo   窗口结束。结果已存到项目 .runtime\runs\ 下，
-echo   Claude 可以直接读取，你只需回一句“跑完了”。
+echo   AI 可以直接读取，你只需回一句“跑完了”。
 echo ============================================
 pause

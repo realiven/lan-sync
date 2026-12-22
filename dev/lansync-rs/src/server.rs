@@ -288,6 +288,12 @@ fn handle_connection(
         let _ = writer.write_json(&reply, false);
         return;
     }
+    if first_type == PAIR_REJECT {
+        // 对方点了「忽略」：清理本机等待中的配对请求并通知界面，不再干等 TTL。
+        host.on_pair_reject(&first_frame);
+        let _ = writer.write_json(&serde_json::json!({"type": "pair_reject_ack"}), false);
+        return;
+    }
     let digests: HashMap<String, String> = cfg
         .folders
         .iter()

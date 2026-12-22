@@ -75,14 +75,14 @@
 | 轻量模式 | 默认开启：关窗 drop WebView2（6 子进程退出、释放约 390MB），点托盘经 `EventLoopProxy` 重建；设置页 `lightweight_mode=false` 可关掉退回「关窗仅隐藏」。实测开窗 435MB→关窗 48MB→唤回 456MB（`.runtime/runs/20261220-webview2-ui/evidence/`）。离屏验证脚本 `verify-lightweight.py`（debug 钩子 `LANSYNC_TEST_KEEP_TRAY=1` 模拟托盘驻留，因隐藏桌面无 explorer 托盘会创建失败） |
 | 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
 | 重点用例 | P0-01…P0-27（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
-| 项目基线 | 版本 `1.0.11`（2026-12-23，同步状态与局域网/远程地址标签修正：同步完成时刷新扫描摘要消除永久待同步、轻量发现包不清空共享列表、方向裁决握手两侧在线对称、配对不污染手动远程列表、备用地址独立来源标签、局域网优先拨号、移除按钮精确匹配、精简 3 处啰嗦文案；已发布 Release v1.0.11，裸 exe 3,920,384 字节 SHA256 `ae7ddd3ae250d234e11850f7397a0f754f71371db3ab89bb6133c139f5d246b0`，DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`，便携 zip 1,906,864 字节 SHA256 `2389d3f7bb7eae9708a244102ddd3de41677b34779dcca17c50a4fef88ca3bd6`）：本轮实测 单测 219 + 2 通过 / 3 ignored、selftest 61/61、clippy release 0 error（仅既有风格 warning）、双节点离屏实测 13 条断言全 PASS；本轮报告 `.runtime/runs/20261223-status-address-fix/`；上一版报告 `.runtime/runs/20261222-ui-clarity/`、`.runtime/runs/20261222-full-audit/`；历史报告：`.runtime/runs/20261222-auto-pair/`、`.runtime/runs/20261220-code-review/`、`.runtime/runs/20261220-webview2-ui/`、`.runtime/runs/20261220-test-find-fix/`；旧版原生界面归档 `D:\Backup\lan-sync-archive-20261221\` |
+| 项目基线 | 版本 `1.0.12`（2026-12-23，全项目通查修复：一键配对后自动连接/回传失败不单边生效/忽略清等待/移除设备解绑/旧影子不压新设备/手动移除生效/共享邀请自动默认目录/文件夹未授权空闲/响应方 busy 不误记已同步/历史分页 total；更新页版本号与失败提示/hidden 按钮/失败卡片、设置页输入不被 SSE 清空、历史页总数与加载更多/输入法、回收区不闪、冲突页字段、主题持久化、授权显示、配对提醒、api 失败判定；已发布 Release v1.0.12，裸 exe 3,948,544 字节 SHA256 `b3580a77e8f077f3f4e1db316464acef23320c07997d24cd872bfe60e1c342cb`，DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`，便携 zip 1,918,820 字节 SHA256 `31b6a2d159e97a9581404f32b0e15135ade9499e83c9c0d5cb8b8bd81602c21a`）：本轮实测 单测 219 + 2 通过 / 3 ignored、selftest 61/61、clippy release 0 error（仅既有风格 warning）、双节点离屏实测 16 条断言全 PASS、真实数据快照 8 页走查无 JS 错误；本轮报告 `.runtime/runs/20261223-full-audit2/`、`.runtime/runs/20261223-v1012-release/`；上一版报告 `.runtime/runs/20261223-status-address-fix/`、`.runtime/runs/20261223-real-load/`、`.runtime/runs/20261223-lightweight-latency/`；历史报告：`.runtime/runs/20261222-ui-clarity/`、`.runtime/runs/20261222-full-audit/`、`.runtime/runs/20261222-auto-pair/`、`.runtime/runs/20261220-code-review/`、`.runtime/runs/20261220-webview2-ui/`、`.runtime/runs/20261220-test-find-fix/`；旧版原生界面归档 `D:\Backup\lan-sync-archive-20261221\` |
 
 ### 项目事实
 
 | 项 | 值 |
 |---|---|
 | 源码 | `dev/lansync-rs/src/`（Rust 2021，crate `lansync`）；界面为 WebView2：`webui.rs`（窗口壳 + 轻量模式：关窗 drop WebView2、托盘经 EventLoopProxy 重建）、`assets/index.html|style.css|app.js`（前端，内嵌进 exe）、`web.rs` 静态路由 + 31 个 API、`memguard.rs`（内存守护）；后端同步内核/协议/更新器原样保留 |
-| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 216 项通过 + 3 ignored：lib 216 通过 / 3 ignored + bin 2） |
+| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 219 项通过 + 3 ignored：lib 219 通过 / 3 ignored + bin 2） |
 | 构建 | `dev/lansync-rs/scripts/build.ps1` → `dist/lan-sync.exe`、`dist/WebView2Loader.dll`、`dist/SHA256SUMS.txt`（两行）、`dist/lan-sync-portable-<版本>.zip`（含 exe+DLL+校验）；`build.rs` 自动把 `assets/WebView2Loader.dll` 复制到 exe 同目录；**binutils 依赖 mingw 运行库**：`as.exe`/`dlltool.exe` 需要 `libintl-8.dll`、`libzstd.dll`、`libiconv-2.dll`，缺了在链接阶段报 `0xC0000135`，可从 `C:\Program Files\Git\ucrt64\bin` 复制进 `~/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/` |
 | 工具链 | 仅 `x86_64-pc-windows-gnu`；无 MSVC、无 NSIS；SQLite 动态加载 `winsqlite3.dll`，不需要 C 编译器；WebView2 用 `wry 0.37 + tao 0.26`（本机缓存已验证可离线编译，导入库预生成无需 dlltool 动态生成） |
 | 端口 | 产品 `127.0.0.1:8787`、同步 `8788`、发现 `8789`；测试用 `18787/18788/18789` |
@@ -108,8 +108,11 @@ cd /d/Backup/Documents/agent-workspace/lan-sync-dev
 git check-ignore -v .runtime/          # 应命中 .gitignore
 mkdir -p .runtime/{runs,cache,tmp}
 netstat -ano | grep -E ":(18787|18788|18789)\b" || echo "ports free"
+export PATH="$HOME/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained:$PATH"
 cd dev/lansync-rs && cargo test && cargo build
 ```
+
+> 清理过 `target/` 后首次 `cargo test`/`cargo build` 需要上面的 self-contained PATH（提供 `dlltool.exe`/`as.exe` 及 mingw 运行库），否则报 `dlltool.exe: program not found`；`scripts/build.ps1` 与 `scripts/run-tests.ps1` 已自动加入。
 
 端口配置（ASCII，无 BOM）：`{"sync_port":18788,"ui_port":18787,"multicast_port":18789,"discovery_enabled":false}`。
 
