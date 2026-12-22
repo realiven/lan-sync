@@ -6,7 +6,6 @@
   // ---------- 全局状态 ----------
   var state = null;
   var tasks = []; // 通用耗时任务进度（扫描/清空/导出/导入/检查更新），由 SSE task 事件实时更新
-  var updateTask = null; // 自动更新进度（来自 update_job 事件，独立保存以免被 state.tasks 覆盖）
   var dismissedTasks = {}; // 用户手动点掉的卡片 id：后续进度/定时重绘不再让它出现
   var page = 'home';
   var events = null;
@@ -92,7 +91,6 @@
     var keys = Object.keys(dismissedTasks);
     if (keys.length > 20) delete dismissedTasks[keys[0]];
     tasks = tasks.filter(function (t) { return t.id !== id; });
-    if (id === 'update-job') updateTask = null;
     var card = $('#taskOverlay .task-card[data-tid="' + id + '"]');
     if (card) card.remove();
   }
@@ -110,23 +108,10 @@
     if (tasks.length > 6) tasks.splice(0, tasks.length - 6);
     renderTaskOverlay();
   }
-  function setUpdateTask(job) {
-    if (!job || dismissedTasks['update-job']) return;
-    updateTask = {
-      id: 'update-job',
-      name: '下载并安装更新',
-      phase: job.phase || '',
-      percent: Number(job.percent) || 0,
-      detail: job.detail || '',
-      details: job.details || [],
-      state: job.running ? 'running' : (job.error ? 'failed' : 'done'),
-      error: job.error || '',
-      finished_at: job.running ? 0 : (Date.now() / 1000)
-    };
-    renderTaskOverlay();
-  }
   // 增量更新：卡片按 id 复用，收到进度事件只改文字与进度条宽度；
   // 整块 innerHTML 重建会让每张卡片重播滑入动画，表现为「一直闪」。
+  // 下载/安装更新的进度不进这里：它内嵌在「检查更新」页里（jobHtml），由
+  // update_job SSE 事件触发页面刷新，不再弹右下角浮层重复提示。
   function renderTaskOverlay() {
     var box = $('#taskOverlay');
     if (!box) return;
@@ -137,12 +122,6 @@
       var end = Number(t.finished_at) || 0;
       return end > 0 && now - end < 30;
     });
-    if (updateTask && !dismissedTasks['update-job']) {
-      var ut = updateTask;
-      if (ut.state === 'running' || (Number(ut.finished_at) > 0 && now - Number(ut.finished_at) < 30)) {
-        visible.push(ut);
-      }
-    }
     var existing = {};
     $$('.task-card', box).forEach(function (el) { if (el.dataset.tid) existing[el.dataset.tid] = el; });
     var keep = {};
@@ -734,12 +713,10 @@
     applyBtn.onclick = run(function () {
       var btn = this;
       btn.disabled = true; btn.textContent = '正在启动…';
-      delete dismissedTasks['update-job']; // 新一轮更新允许重新显示进度卡片
       return api('/api/update/apply', {}).then(function (jj) {
-        // 立刻把后端返回的初始 job 写进 state 并重绘，进度条马上出现，
+        // 立刻把后端返回的初始 job 写进 state 并重绘，进度条马上出现在「检查更新」页里，
         // 不用等 SSE 再兜一圈；后续 SSE update_job 事件会持续刷新百分比与明细。
         if (jj.job && state) state.update_job = jj.job;
-        setUpdateTask(jj.job);
         showToast('已开始下载更新', 'ok');
         renderUpdate();
       }).catch(function (e) {
@@ -874,10 +851,8 @@
           if (t) upsertTask(t);
         } catch (_) {}
       });
-      // 更新进度也进浮层：即使点完「下载并安装」切到别的页面，照样看得见下载/校验进度。
-      events.addEventListener('update_job', function (e) {
-        try { setUpdateTask(JSON.parse(e.data).job); } catch (_) {}
-      });
+      // update_job 进度已在上面的 forEach 里触发 scheduleRefresh、内嵌到「检查更新」页刷新，
+      // 不再弹右下角浮层（进度做到页面里了，浮层是重复提示，会挡住界面）。
     } catch (_) {}
   }
   var refreshScheduled = false;
