@@ -405,6 +405,9 @@ fn parse_announce(
         bucket_digests: HashMap::new(),
         // 发现报文只是“线索”，真正版本以 TCP 握手协商为准。
         protocol: crate::protocol::PROTOCOL_VERSION,
+        from_discovery: true,
+        // LS2 加密包带文件夹列表；LS3 免密轻量包不带，不能拿空列表覆盖已知共享。
+        folders_known: data.starts_with(WIRE_MAGIC),
     };
     Some((device_id, peer))
 }

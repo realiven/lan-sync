@@ -368,7 +368,7 @@
             var p = (state.peers || []).filter(function (x) { return x.device_id === id; })[0];
             return p ? (p.name || id) : id;
           }).join('、');
-          showToast('已取消对 ' + names + ' 的授权；对方下次连接会收到撤销，重启后也不会自动恢复同步', 'ok');
+          showToast('已取消对 ' + names + ' 的授权', 'ok');
         } else {
           showToast('授权已更新', 'ok');
         }
@@ -447,7 +447,7 @@
 
     html += '<div class="card"' + (incoming.length ? ' style="margin-top:16px"' : '') + '><div class="card-title">已发现设备 <span class="card-sub">同一局域网内的 LanSync 会自动出现</span></div>';
     var manual = cfg.manual_peers || [];
-    if (!peers.length && !manual.length) html += empty('还没有发现设备', '请确认两台电脑在同一个局域网；若路由器隔离了设备，可用下方「手动添加对端」');
+    if (!peers.length && !manual.length) html += empty('还没有发现设备', '同一局域网会自动出现；找不到就用下方「手动添加对端」');
     else {
       html += '<div class="list">';
       peers.forEach(function (p) {
@@ -456,8 +456,9 @@
         var base = p.address || '';
         var addr = base.indexOf(':') >= 0 ? base : (base + ':' + (p.port || ''));
         // 手动对端的 entry 必须是 manual_peers 里的原始字符串（后端按它定位删除）。
+        // 只做精确匹配，不用子串匹配，避免 10.26.0.5 误伤 10.26.0.50。
         var manualEntry = null;
-        manual.forEach(function (m) { if (!manualEntry && (m === base || m === addr || base.indexOf(m) >= 0)) manualEntry = m; });
+        manual.forEach(function (m) { if (!manualEntry && (m === base || m === addr)) manualEntry = m; });
         var waiting = sent.some(function (s) { return s.device_id === p.device_id; });
         var action = '';
         if (p.manual && !p.device_id) {
@@ -472,12 +473,14 @@
           action = '<span class="pill off"><span class="dot"></span>离线</span>';
         }
         var shortId = String(p.device_id || '').slice(0, 8);
-        // 两个地址放在同一行，各自标注局域网/远程；实际同步用局域网那条。
+        // 两个地址放在同一行，各自按后端给出的来源标注局域网/远程；实际同步用局域网那条。
+        // alt_remote 由后端随备用地址一起下发，不能靠主地址取反（同类来源换地址时主备可能同属局域网）。
+        var altRemote = p.alt_remote !== undefined ? !!p.alt_remote : !!p.remote;
         var lines = '<div class="row-meta addr-line"><span class="pill ' + (p.remote ? 'info' : 'ok') + '">' +
           (p.remote ? '远程' : '局域网') + '</span> ' + esc(addr) +
           (p.alt_address
-            ? ' &nbsp; <span class="pill ' + (p.remote ? 'ok' : 'info') + '">' +
-              (p.remote ? '局域网' : '远程') + '</span> ' + esc(p.alt_address) +
+            ? ' &nbsp; <span class="pill ' + (altRemote ? 'info' : 'ok') + '">' +
+              (altRemote ? '远程' : '局域网') + '</span> ' + esc(p.alt_address) +
               (p.alt_port ? ':' + p.alt_port : '')
             : '') + '</div>';
         lines += '<div class="row-meta">' + fmtTime(p.last_seen) + '</div>';
@@ -492,7 +495,7 @@
         if (peers.some(function (p) {
           var b = p.address || '';
           var a = b.indexOf(':') >= 0 ? b : (b + ':' + (p.port || ''));
-          return b === m || a === m || b.indexOf(m) >= 0;
+          return b === m || a === m;
         })) return;
         html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(m) + ' <span class="pill info">远程</span></div>' +
           '<div class="row-meta">手动添加 · 等待握手</div></div>' +
@@ -538,7 +541,7 @@
     $('#btnAddPeer').onclick = function () {
       modal('手动添加对端',
         '<div class="field"><label>对端 IP 地址</label><input class="input" id="peerAddr" placeholder="如 10.26.0.5 或 192.168.1.20"></div>' +
-        '<div class="hint">只填 IP 就行，端口自动用 8788，不用手写。蒲公英等远程虚拟局域网不通组播时，用这个方式添加，再点「一键配对」，对方点「确定」即可，无需填写授权码。</div>',
+        '<div class="hint">只填 IP，端口自动用 8788；添加后点「一键配对」，对方点「确定」即可。</div>',
         '<button class="btn" data-act="cancel">取消</button><button class="btn btn-primary" data-act="add">添加</button>');
       $('#modalBox [data-act="cancel"]').onclick = closeModal;
       $('#modalBox [data-act="add"]').onclick = run(function () {
@@ -993,7 +996,7 @@
       events = new EventSource('/api/events');
       // 'log' 不触发全页刷新：日志变化频繁，重建整页会打断用户输入/操作。
       ['folders', 'peers', 'stats', 'items', 'items_remove', 'shares', 'share_offer', 'update', 'update_job', 'overflow',
-       'pair_request', 'pair_request_sent', 'pair_rejected', 'paired'].forEach(function (name) {
+       'pair_request', 'pair_request_sent', 'pair_rejected', 'paired', 'folder_synced'].forEach(function (name) {
         events.addEventListener(name, scheduleRefresh);
       });
       // task 事件只更新右下角进度浮层，不重建页面（避免打断正在填写的表单/弹窗）。

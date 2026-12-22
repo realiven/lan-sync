@@ -141,6 +141,7 @@ impl AddrSource {
         }
     }
 
+    #[cfg(test)]
     fn parse(text: &str) -> Self {
         if text == "manual" {
             Self::Manual
@@ -151,13 +152,13 @@ impl AddrSource {
 }
 
 /// 合并同一台设备新旧地址：局域网优先做主地址，远程地址保留为备用。
-/// 返回 (主地址, 主端口, 主来源, 备用地址, 备用端口)。
+/// 返回 (主地址, 主端口, 主来源, 备用地址, 备用端口, 备用来源)。
 fn merge_peer_address(
     current: Option<(&str, i64, AddrSource)>,
-    current_alt: (&str, i64),
+    current_alt: (&str, i64, AddrSource),
     candidate: (&str, i64),
     candidate_source: AddrSource,
-) -> (String, i64, AddrSource, String, i64) {
+) -> (String, i64, AddrSource, String, i64, AddrSource) {
     if candidate.0.is_empty() {
         if let Some((addr, port, source)) = current {
             return (
@@ -166,12 +167,27 @@ fn merge_peer_address(
                 source,
                 current_alt.0.to_string(),
                 current_alt.1,
+                current_alt.2,
             );
         }
-        return (String::new(), 0, candidate_source, String::new(), 0);
+        return (
+            String::new(),
+            0,
+            candidate_source,
+            String::new(),
+            0,
+            candidate_source,
+        );
     }
     let Some((addr, port, source)) = current else {
-        return (candidate.0.to_string(), candidate.1, candidate_source, String::new(), 0);
+        return (
+            candidate.0.to_string(),
+            candidate.1,
+            candidate_source,
+            String::new(),
+            0,
+            candidate_source,
+        );
     };
     if addr == candidate.0 {
         return (
@@ -180,6 +196,7 @@ fn merge_peer_address(
             source,
             current_alt.0.to_string(),
             current_alt.1,
+            current_alt.2,
         );
     }
     match (source, candidate_source) {
@@ -190,6 +207,7 @@ fn merge_peer_address(
             source,
             candidate.0.to_string(),
             candidate.1,
+            AddrSource::Manual,
         ),
         // 原先只有远程地址，现在局域网出现了：局域网上位，远程退为备用。
         (AddrSource::Manual, AddrSource::Discovery) => (
@@ -198,11 +216,12 @@ fn merge_peer_address(
             AddrSource::Discovery,
             addr.to_string(),
             port,
+            source,
         ),
         // 同类来源换了地址：主地址换成新的，旧地址留作备用。
         _ => {
             let alt = if current_alt.0.is_empty() || current_alt.0 == addr {
-                (addr, port)
+                (addr, port, source)
             } else {
                 current_alt
             };
@@ -212,6 +231,7 @@ fn merge_peer_address(
                 source,
                 alt.0.to_string(),
                 alt.1,
+                alt.2,
             )
         }
     }
@@ -230,6 +250,8 @@ struct PeerRuntime {
     /// 备用地址：主地址走局域网时保留的远程地址（或反之），用于主路不通时补连。
     alt_address: String,
     alt_port: i64,
+    /// 备用地址来源：与 alt_address 一一对应，不能靠主地址取反推断。
+    alt_source: AddrSource,
     folders: Vec<String>,
     /// 最近一次发现/握手看到对端的时间（含未配对的发现线索）。
     last_seen: f64,
@@ -257,6 +279,12 @@ impl PeerRuntime {
             "remote": self.address_source == AddrSource::Manual,
             "alt_address": self.alt_address,
             "alt_port": self.alt_port,
+            "alt_source": if self.alt_address.is_empty() {
+                self.address_source.as_str()
+            } else {
+                self.alt_source.as_str()
+            },
+            "alt_remote": !self.alt_address.is_empty() && self.alt_source == AddrSource::Manual,
             "folders": self.folders,
             "online": online,
             "paired": self.handshake_at > 0.0,
@@ -393,9 +421,11 @@ impl Orchestrator {
         let discovery_enabled = enable_discovery.unwrap_or(cfg.discovery_enabled);
         let state_sync_port = cfg.sync_port;
         let manual_peers = cfg.manual_peers.clone();
+        let paired_peers = cfg.peer_keys.clone();
         let store = Store::open(&cfg.db_path())?;
         let mut peers = HashMap::new();
         for peer in store.list_peers()? {
+            let paired = paired_peers.contains_key(&peer.device_id);
             let short: String = peer.device_id.chars().take(8).collect();
             let display_name = if peer.name.is_empty() {
                 short
@@ -428,10 +458,17 @@ impl Orchestrator {
                     address_source: source,
                     alt_address: String::new(),
                     alt_port: 0,
+                    alt_source: AddrSource::Discovery,
                     folders: Vec::new(),
                     last_seen: peer.last_seen,
                     connected_at: 0.0,
-                    handshake_at: 0.0,
+                    // 已配对设备（公钥已绑定）重启后仍要主动回连；
+                    // 仅发现过的陌生设备保持 0，等组播或人工配对。
+                    handshake_at: if paired {
+                        peer.last_seen.max(1.0)
+                    } else {
+                        0.0
+                    },
                     // 磁盘只记录对端身份，不知道版本；等首次握手后刷新。
                     protocol: crate::protocol::PROTOCOL_VERSION,
                 },
@@ -1295,10 +1332,11 @@ impl Orchestrator {
             .map(|rt| rt.public(rt.online() || sessions.contains(&rt.device_id)))
             .collect();
         for peer in &mut out {
+            let port = peer.get("port").and_then(|v| v.as_i64()).unwrap_or(0);
             let key = format!(
                 "{}:{}",
                 peer.get("address").and_then(|v| v.as_str()).unwrap_or(""),
-                peer.get("port").and_then(|v| v.as_i64()).unwrap_or(0)
+                if port > 0 { port } else { default_port }
             );
             if let Value::Object(map) = peer {
                 map.insert(
@@ -1348,8 +1386,16 @@ impl Orchestrator {
                 "name": "手动设备",
                 "address": entry,
                 "port": port,
+                "source": "manual",
+                "remote": true,
+                "alt_address": "",
+                "alt_port": 0,
+                "alt_source": "manual",
+                "alt_remote": false,
                 "folders": [],
                 "online": false,
+                "paired": false,
+                "discovered": false,
                 "last_seen": 0.0,
                 "manual": true,
                 "last_error": errors.get(&entry).cloned().unwrap_or_default(),
@@ -2253,7 +2299,9 @@ impl Orchestrator {
         Ok(reader.read_json()?)
     }
 
-    /// 配对成功后切换本机配对码、记录对端地址并立刻重启发现服务。
+    /// 配对成功后切换本机配对码、把对端地址记进身份表并立刻重启发现服务。
+    /// 这里绝不写 manual_peers：那份列表专放用户手动添加的远程地址，
+    /// 把局域网配对地址塞进去会让局域网设备重启后被误标成「远程」。
     fn apply_pair_secret(
         &self,
         secret: &str,
@@ -2265,13 +2313,10 @@ impl Orchestrator {
         {
             let mut cfg = self.cfg.write().unwrap();
             cfg.cluster_secret = secret.to_string();
-            if !address.is_empty() && port > 0 {
-                let entry = format_peer_address(address, port);
-                if !cfg.manual_peers.contains(&entry) {
-                    cfg.manual_peers.push(entry);
-                }
-            }
             cfg.save()?;
+        }
+        if !address.is_empty() && port > 0 && !peer_id.is_empty() {
+            let _ = self.store.upsert_peer(peer_id, peer_name, address, port, None);
         }
         if self.enable_discovery.load(Ordering::SeqCst) {
             if let Some(discovery) = self.discovery.lock().unwrap().take() {
@@ -3218,6 +3263,53 @@ impl SyncHost for Orchestrator {
         Orchestrator::ensure_manifest(self, folder)
     }
 
+    fn mark_folder_synced(&self, folder_id: &str) -> Result<()> {
+        // 先比较「上一次同步时间」：只有本机扫描变化晚于它，才说明有一轮同步写盘
+        // 没被扫描摘要吸收（否则会话结束后的补扫会把同步写盘误判成「待同步」）。
+        let prev_sync = self.store.get_last_sync(folder_id).unwrap_or(0.0);
+        let need_refresh = self
+            .state
+            .lock()
+            .unwrap()
+            .scan_state
+            .get(folder_id)
+            .map(|scan| scan.changed_at > prev_sync)
+            .unwrap_or(false);
+        self.store.set_last_sync(folder_id, None)?;
+        if need_refresh {
+            let folder = self
+                .cfg
+                .read()
+                .unwrap()
+                .folders
+                .iter()
+                .find(|f| f.id == folder_id)
+                .cloned();
+            if let Some(folder) = folder {
+                if let Ok(scan) = Orchestrator::ensure_manifest(self, &folder) {
+                    let mut state = self.state.lock().unwrap();
+                    let entry = state.scan_state.entry(folder_id.to_string()).or_default();
+                    entry.digest = scan.digest;
+                    entry.changed_at = 0.0;
+                }
+            }
+        }
+        self.publish_folders(true);
+        Ok(())
+    }
+
+    fn note_peer_connected(&self, device_id: &str) {
+        let now = now_secs();
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(runtime) = state.peers.get_mut(device_id) {
+                runtime.connected_at = now;
+                runtime.handshake_at = now;
+            }
+        }
+        self.publish_peers(true);
+    }
+
     fn folder_digest(&self, folder_id: &str) -> Result<String> {
         // 握手在未认证前就会调用它；重复连接不应每次都做全表扫描。
         if let Some(cached) = self
@@ -3659,8 +3751,12 @@ impl SyncHost for Orchestrator {
             Some((a, p)) => (a, if peer.sync_port > 0 { peer.sync_port } else { p }),
             None => (raw.to_string(), peer.sync_port),
         };
-        // 手动添加的地址视为远程/组网地址；组播发现的视为局域网地址。
-        let candidate_source = if manual_peers.iter().any(|m| {
+        // 组播/广播发现只可能来自局域网；TCP 连接才按 manual_peers 判断是否为
+        // 手动添加的远程地址。不能仅凭「IP 是否出现在 manual_peers」反推来源：
+        // 旧版本配对曾把局域网地址写进 manual_peers，那样会永久误标「远程」。
+        let candidate_source = if peer.from_discovery {
+            AddrSource::Discovery
+        } else if manual_peers.iter().any(|m| {
             parse_peer_address(m, default_port)
                 .map(|(a, p)| a == candidate && (p == candidate_port || peer.sync_port <= 0))
                 .unwrap_or(false)
@@ -3681,6 +3777,7 @@ impl SyncHost for Orchestrator {
                 address_source: AddrSource::Discovery,
                 alt_address: String::new(),
                 alt_port: 0,
+                alt_source: AddrSource::Discovery,
                 folders: Vec::new(),
                 last_seen: 0.0,
                 connected_at: 0.0,
@@ -3702,41 +3799,49 @@ impl SyncHost for Orchestrator {
                 runtime.name = peer.device_name.clone();
                 changed = true;
             }
-            // 配对成功后对端地址也会写进 manual_peers；已经由组播发现过的地址
-            // 不能因此翻成「远程」，否则局域网设备配对后会错误显示成远程。
-            let effective_source = if runtime.address == candidate
-                && runtime.address_source == AddrSource::Discovery
-            {
+            // 同地址时 merge 会保留旧来源；历史 manual_peers 里遗留的局域网地址
+            // 一旦收到组播包，就在这里纠正回「局域网」。
+            let effective_source = if peer.from_discovery {
                 AddrSource::Discovery
             } else {
                 candidate_source
             };
-            let (addr, p, source, alt, alt_p) = merge_peer_address(
+            let (addr, p, mut source, alt, alt_p, alt_source) = merge_peer_address(
                 if runtime.address.is_empty() {
                     None
                 } else {
                     Some((runtime.address.as_str(), runtime.port, runtime.address_source))
                 },
-                (runtime.alt_address.as_str(), runtime.alt_port),
+                (
+                    runtime.alt_address.as_str(),
+                    runtime.alt_port,
+                    runtime.alt_source,
+                ),
                 (&candidate, candidate_port),
                 effective_source,
             );
+            if peer.from_discovery && addr == candidate {
+                source = AddrSource::Discovery;
+            }
             if runtime.address != addr
                 || runtime.port != p
                 || runtime.address_source != source
                 || runtime.alt_address != alt
                 || runtime.alt_port != alt_p
+                || runtime.alt_source != alt_source
             {
                 runtime.address = addr;
                 runtime.port = p;
                 runtime.address_source = source;
                 runtime.alt_address = alt;
                 runtime.alt_port = alt_p;
+                runtime.alt_source = alt_source;
                 changed = true;
             }
-            // 对端可能撤下最后一个共享文件夹；必须照单全收为空，而不是保留旧列表，
-            // 否则仍会被当成「已匹配」并显示已同步。
-            if runtime.folders != peer.folders {
+            // 免密轻量发现包不带 folders，不能据此清空已握手的共享文件夹列表
+            // （否则同步照常进行，文件夹状态却会误判成「离线」）。
+            // 真正确认对端撤下共享的是带 folders 的 TCP 握手或 LS2 加密发现包。
+            if peer.folders_known && runtime.folders != peer.folders {
                 runtime.folders = peer.folders.clone();
                 changed = true;
             }
@@ -3849,7 +3954,7 @@ impl SyncHost for Orchestrator {
             .values()
             .cloned()
             .collect();
-        let mut out: Vec<(String, i64, Option<String>)> = Vec::new();
+        let mut out: Vec<(bool, (String, i64, Option<String>))> = Vec::new();
         let mut seen: HashSet<(String, i64)> = HashSet::new();
         for peer in peers {
             if peer.device_id.is_empty() || peer.address.is_empty() {
@@ -3869,7 +3974,10 @@ impl SyncHost for Orchestrator {
                 if peer.port > 0 { peer.port } else { default_port },
             );
             if seen.insert(primary.clone()) {
-                out.push((primary.0, primary.1, Some(peer.device_id.clone())));
+                out.push((
+                    peer.address_source == AddrSource::Discovery,
+                    (primary.0, primary.1, Some(peer.device_id.clone())),
+                ));
             }
             // 备用地址（远程组网或局域网另一路）在主路不通时补连：局域网优先，但不丢远程。
             if !peer.alt_address.is_empty() {
@@ -3878,7 +3986,10 @@ impl SyncHost for Orchestrator {
                     if peer.alt_port > 0 { peer.alt_port } else { default_port },
                 );
                 if seen.insert(alt.clone()) {
-                    out.push((alt.0, alt.1, Some(peer.device_id.clone())));
+                    out.push((
+                        peer.alt_source == AddrSource::Discovery,
+                        (alt.0, alt.1, Some(peer.device_id.clone())),
+                    ));
                 }
             }
         }
@@ -3887,10 +3998,12 @@ impl SyncHost for Orchestrator {
                 continue;
             };
             if seen.insert(parsed.clone()) {
-                out.push((parsed.0, parsed.1, None));
+                out.push((false, (parsed.0, parsed.1, None)));
             }
         }
-        out
+        // 局域网候选一律排在手动远程地址之前；同组内保持稳定顺序。
+        out.sort_by_key(|(lan, _)| !*lan);
+        out.into_iter().map(|(_, item)| item).collect()
     }
 
     fn note_peer_error(&self, key: &str, message: &str) {
@@ -4082,9 +4195,9 @@ mod tests {
         assert_eq!(AddrSource::parse("manual"), AddrSource::Manual);
         assert_eq!(AddrSource::parse("discovery"), AddrSource::Discovery);
         // 新设备：远程地址（蒲公英）先到
-        let (addr, port, source, alt, alt_port) = merge_peer_address(
+        let (addr, port, source, alt, alt_port, alt_source) = merge_peer_address(
             None,
-            ("", 0),
+            ("", 0, AddrSource::Manual),
             ("10.26.0.5", 8788),
             AddrSource::Manual,
         );
@@ -4092,25 +4205,27 @@ mod tests {
         assert_eq!(source, AddrSource::Manual);
         assert!(alt.is_empty());
         // 局域网地址出现：局域网上位，远程退为备用
-        let (addr, port, source, alt, alt_port) = merge_peer_address(
+        let (addr, port, source, alt, alt_port, alt_source) = merge_peer_address(
             Some((&addr, port, source)),
-            (&alt, alt_port),
+            (&alt, alt_port, alt_source),
             ("192.168.1.20", 8788),
             AddrSource::Discovery,
         );
         assert_eq!(addr, "192.168.1.20");
         assert_eq!(source, AddrSource::Discovery);
         assert_eq!(alt, "10.26.0.5");
+        assert_eq!(alt_source, AddrSource::Manual);
         // 远程地址再来：不抢主地址，只保留为备用
-        let (addr2, _, source2, alt2, _) = merge_peer_address(
+        let (addr2, _, source2, alt2, _, alt_source2) = merge_peer_address(
             Some((&addr, port, source)),
-            (&alt, alt_port),
+            (&alt, alt_port, alt_source),
             ("10.26.0.5", 8788),
             AddrSource::Manual,
         );
         assert_eq!(addr2, "192.168.1.20");
         assert_eq!(source2, AddrSource::Discovery);
         assert_eq!(alt2, "10.26.0.5");
+        assert_eq!(alt_source2, AddrSource::Manual);
     }
 
     #[test]
@@ -4138,6 +4253,7 @@ mod tests {
                         address_source: AddrSource::Discovery,
                         alt_address: String::new(),
                         alt_port: 0,
+                        alt_source: AddrSource::Discovery,
                         folders: Vec::new(),
                         last_seen: seen,
                         connected_at: 0.0,
@@ -4158,6 +4274,7 @@ mod tests {
                     address_source: AddrSource::Manual,
                     alt_address: String::new(),
                     alt_port: 0,
+                    alt_source: AddrSource::Manual,
                     folders: Vec::new(),
                     last_seen: 300.0,
                     connected_at: 0.0,
@@ -4554,6 +4671,111 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "对端握手卡死时停机不应被拖住，实际 {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_keeps_folders_and_corrects_lan_source() {
+        let dir = crate::testutil::test_dir("discovery-source");
+        let data = dir.join("data");
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let mut cfg = Config::new(data.clone());
+        cfg.ensure_identity();
+        cfg.add_folder(shared.to_str().unwrap(), None, None).unwrap();
+        // 模拟旧版本配对把局域网地址写进了 manual_peers
+        cfg.manual_peers = vec!["192.168.1.20:8788".into()];
+        cfg.save().unwrap();
+        let host = Orchestrator::new(cfg, "test", false, Some(false), 5.0).unwrap();
+
+        let info = |from_discovery: bool, folders_known: bool, folders: Vec<String>| PeerInfo {
+            device_id: "peer-a".into(),
+            device_name: "A".into(),
+            device_pub: String::new(),
+            address: "192.168.1.20".into(),
+            sync_port: 8788,
+            folders,
+            digests: HashMap::new(),
+            bucket_digests: HashMap::new(),
+            protocol: crate::protocol::PROTOCOL_VERSION,
+            from_discovery,
+            folders_known,
+        };
+        // 先 TCP 握手：来源被旧 manual_peers 误判为远程，但拿到共享列表
+        host.note_peer(&info(false, true, vec!["f1".into()]), Some("192.168.1.20"));
+        // 再收到 LS3 免密轻量发现包：不带 folders，但确实来自局域网组播
+        host.note_peer(&info(true, false, Vec::new()), Some("192.168.1.20"));
+        let view = host.peers_view();
+        let p = view.iter().find(|x| x["device_id"] == "peer-a").unwrap();
+        assert_eq!(p["remote"], false, "组播发现应纠正为局域网");
+        assert_eq!(p["source"], "discovery");
+        assert_eq!(
+            p["folders"],
+            serde_json::json!(["f1"]),
+            "轻量发现包不能清空共享文件夹列表"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_peer_view_marks_remote_and_pair_keeps_manual_peers_clean() {
+        let dir = crate::testutil::test_dir("manual-remote-view");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut cfg = Config::new(data.clone());
+        cfg.ensure_identity();
+        cfg.manual_peers = vec!["10.26.0.5:8788".into()];
+        cfg.save().unwrap();
+        let host = Orchestrator::new(cfg, "test", false, Some(false), 5.0).unwrap();
+        let view = host.peers_view();
+        let manual = view.iter().find(|x| x["device_id"] == "").unwrap();
+        assert_eq!(manual["remote"], true, "手动添加的远程对端必须标远程");
+        assert_eq!(manual["source"], "manual");
+
+        host.apply_pair_secret("new-secret", "peer-b", "192.168.1.20", 8788, "B")
+            .unwrap();
+        assert_eq!(
+            host.cfg.read().unwrap().manual_peers,
+            vec!["10.26.0.5:8788".to_string()],
+            "配对不得把局域网地址写进手动远程列表"
+        );
+        assert_eq!(
+            host.store.get_peer("peer-b").unwrap().unwrap().address,
+            "192.168.1.20"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_folder_synced_clears_stale_changed_at() {
+        let dir = crate::testutil::test_dir("mark-folder-synced");
+        let data = dir.join("data");
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let mut cfg = Config::new(data.clone());
+        cfg.ensure_identity();
+        cfg.add_folder(shared.to_str().unwrap(), None, None).unwrap();
+        let host = Orchestrator::new(cfg, "test", false, Some(false), 5.0).unwrap();
+        let folder = host.cfg.read().unwrap().folders[0].clone();
+        let now = now_secs();
+        host.store
+            .set_last_sync(&folder.id, Some(now - 10.0))
+            .unwrap();
+        {
+            let mut state = host.state.lock().unwrap();
+            let scan = state.scan_state.entry(folder.id.clone()).or_default();
+            scan.changed_at = now - 1.0;
+            scan.digest = "stale".into();
+        }
+        host.mark_folder_synced(&folder.id).unwrap();
+        let view = host.folder_views();
+        let f = view.iter().find(|x| x["id"] == folder.id).unwrap();
+        assert!(f["last_sync"].as_f64().unwrap() >= now - 1.0);
+        assert_eq!(
+            host.state.lock().unwrap().scan_state[&folder.id].changed_at,
+            0.0,
+            "同步写盘造成的扫描变化必须清零，不能永远停在待同步"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

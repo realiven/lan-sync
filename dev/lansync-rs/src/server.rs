@@ -341,6 +341,9 @@ fn handle_connection(
     // 同时记录对端地址，这样只有单边手动对端时，本机下一轮会主动回连。
     if peer.device_id > cfg.device_id {
         host.note_peer(&peer, Some(&address));
+        // 握手已成功，只是按约定方向由本机回连；刷新在线时间，避免大 ID 一侧
+        // 在回连途中被显示成离线、而小 ID 一侧显示在线。
+        host.note_peer_connected(&peer.device_id);
         host.log(
             "INFO",
             &format!("对端 {} 发起了连接，按约定方向由本机回连", peer.device_name),

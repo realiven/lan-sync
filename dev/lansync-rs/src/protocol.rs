@@ -97,6 +97,10 @@ pub struct PeerInfo {
     pub bucket_digests: HashMap<String, HashMap<String, String>>,
     /// 双方协商出的会话版本：1 = 只同步文件，2 = 额外同步目录清单。
     pub protocol: i64,
+    /// true 表示线索来自 UDP 组播/广播发现（局域网），而非 TCP 握手。
+    pub from_discovery: bool,
+    /// true 表示 folders 字段可信；免密轻量发现包不带 folders，不能据此清空已知列表。
+    pub folders_known: bool,
 }
 
 impl PeerInfo {
@@ -719,6 +723,8 @@ pub fn client_handshake(
         digests: digest_map(&challenge),
         bucket_digests: bucket_digest_map(&challenge),
         protocol: session_version,
+        from_discovery: false,
+        folders_known: true,
     })
 }
 
@@ -893,6 +899,8 @@ pub fn server_handshake_with_first(
         digests: digest_map(&hello),
         bucket_digests: bucket_digest_map(&hello),
         protocol: session_version,
+        from_discovery: false,
+        folders_known: true,
     })
 }
 
@@ -1457,6 +1465,8 @@ mod tests {
             digests: HashMap::new(),
             bucket_digests: HashMap::new(),
             protocol: version,
+            from_discovery: false,
+            folders_known: true,
         };
         assert!(!peer.supports_dirs(), "v1 对端不能启用目录同步");
         assert!(
@@ -1477,6 +1487,8 @@ mod tests {
             digests: HashMap::new(),
             bucket_digests: HashMap::new(),
             protocol,
+            from_discovery: false,
+            folders_known: true,
         };
         assert!(peer_at(2).supports_dirs());
         assert!(

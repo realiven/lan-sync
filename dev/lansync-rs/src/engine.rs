@@ -186,6 +186,11 @@ pub trait SyncHost: Send + Sync {
     fn bus(&self) -> &crate::progress::EventBus;
     fn trash(&self) -> &Trash;
     fn ensure_manifest(&self, folder: &FolderConfig) -> Result<ScanResult>;
+    /// 一轮同步成功结束后记录最近同步时间，并把本机扫描摘要刷新到同步后的磁盘状态。
+    /// 否则会话结束后的补扫会把「同步写盘」误判成「本机有新改动」，让界面一直停在「待同步」。
+    fn mark_folder_synced(&self, folder_id: &str) -> Result<()>;
+    /// 仅刷新握手成功时间（用于方向裁决被丢弃的反向连接，使两侧在线状态对称）。
+    fn note_peer_connected(&self, device_id: &str);
     /// 文件夹状态摘要（文件台账 + 墓碑 + 目录存在性）：握手时交换，
     /// 相同则跳过整轮清单交换。
     fn folder_digest(&self, folder_id: &str) -> Result<String>;
@@ -1344,7 +1349,7 @@ impl SyncSession {
                         // 摘要一致说明双方当前内容相同：若本机还没有该对端的 base 基线
                         //（新装/导入/重建库），补建基线，避免之后单边修改被误判为冲突。
                         let _ = self.ensure_base_baseline(&folder.id);
-                        let _ = self.host.store().set_last_sync(&folder.id, None);
+                        let _ = self.host.mark_folder_synced(&folder.id);
                         self.host.log(
                             "DEBUG",
                             &format!(
@@ -1892,7 +1897,7 @@ impl SyncSession {
         );
         // 有动作失败时不更新“最近同步”，界面不会把失败的一轮显示成绿色已同步。
         if delta.4 == 0 {
-            self.host.store().set_last_sync(&folder.id, None)?;
+            self.host.mark_folder_synced(&folder.id)?;
             self.host.bus().publish(
                 json!({"type": "folder_synced", "folder_id": folder.id, "ts": crate::util::now_secs()}),
             );
@@ -3091,24 +3096,24 @@ impl SyncSession {
     }
 
     // ------------------------------------------------------------------ 响应方
-    /// 响应方收到 `bye` 后，把本会话涉及的文件夹记为“最近同步”。
+    /// 响应方收到 `bye` 后，对本轮所有共享且授权的文件夹记为「最近同步」。
     ///
-    /// 只有发起方会在 `sync_folder_inner` 末尾写 `last_sync`；被动接收
-    /// 的一侧如果不补记，界面会永远停在“待同步”。
+    /// 不能只遍历 `seen_folders`：双方摘要一致时发起方会跳过 manifest_req/plan，
+    /// 响应方 seen_folders 为空，若因此不写 last_sync，界面会永远停在「待同步」。
     fn record_synced_folders(&self) {
-        let folders: Vec<String> = self.seen_folders.lock().unwrap().drain().collect();
         let failed = self.failed_folders.lock().unwrap().clone();
-        for folder_id in folders {
-            if failed.contains(&folder_id) {
+        for folder in self.shared_folders() {
+            if failed.contains(&folder.id) {
                 continue;
             }
-            if let Err(err) = self.host.store().set_last_sync(&folder_id, None) {
+            if let Err(err) = self.host.mark_folder_synced(&folder.id) {
                 if cfg!(debug_assertions) {
                     self.host
-                        .log("DEBUG", &format!("记录最近同步失败（{folder_id}）：{err}"));
+                        .log("DEBUG", &format!("记录最近同步失败（{}）：{err}", folder.id));
                 }
             }
         }
+        self.seen_folders.lock().unwrap().clear();
     }
 
     pub fn run_responder(self: &Arc<Self>) -> Result<()> {

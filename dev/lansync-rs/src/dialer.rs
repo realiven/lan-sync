@@ -209,6 +209,7 @@ fn dial(
             // 但仍要记下对端地址：如果本机只有手动对端、对端并不认识我们，
             // 记录下来后对方服务器也会在拒绝方向时记录本机地址并主动回连。
             host.note_peer(&peer, Some(address));
+            host.note_peer_connected(&peer.device_id);
             return Ok(());
         }
         host.accept_peer(&peer, address);
