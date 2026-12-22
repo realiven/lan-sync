@@ -6,6 +6,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use serde_json::Value;
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
@@ -29,14 +30,21 @@ struct TrayContext {
 
 static CONTEXT: Mutex<Option<Arc<TrayContext>>> = Mutex::new(None);
 static ICON_PATH: OnceLock<PathBuf> = OnceLock::new();
-static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static ICON_OK: AtomicBool = AtomicBool::new(false);
 static ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static UPDATE_CHECKING: AtomicBool = AtomicBool::new(false);
+struct CheckingGuard;
+impl Drop for CheckingGuard {
+    fn drop(&mut self) {
+        UPDATE_CHECKING.store(false, Ordering::SeqCst);
+    }
+}
 
 const MENU_OPEN: u32 = 1001;
 const MENU_SYNC: u32 = 1002;
 const MENU_EXIT: u32 = 1003;
+const MENU_CHECK_UPDATE: u32 = 1004;
 const WM_TRAY: u32 = WM_APP + 1;
 
 pub struct TrayHandle {
@@ -160,6 +168,50 @@ fn exit_app() {
     }
 }
 
+/// 把检查更新结果转成提示文案与消息框图标（MB_ICONINFORMATION / MB_ICONERROR）。
+fn update_result_text(info: &Value) -> (String, u32) {
+    let available = info.get("available").and_then(|v| v.as_bool()).unwrap_or(false);
+    let error = info.get("error").and_then(|v| v.as_str()).unwrap_or("");
+    let current = info.get("current").and_then(|v| v.as_str()).unwrap_or("");
+    let latest = info.get("latest").and_then(|v| v.as_str()).unwrap_or("");
+    if available {
+        (format!("发现新版本 v{latest}（当前 v{current}）。\n请打开界面，在「设置 → 检查更新」里下载安装。"), 0x0040)
+    } else if !error.is_empty() {
+        (format!("检查更新失败：{error}"), 0x0010)
+    } else {
+        (format!("已是最新版本 v{current}。"), 0x0040)
+    }
+}
+
+fn check_update() {
+    let Some(context) = tray_context() else {
+        return;
+    };
+    // 检查更新要走网络（最长约 10 秒），放到独立线程，不卡住托盘消息循环。
+    if UPDATE_CHECKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let host = Arc::clone(&context.host);
+    let _ = std::thread::Builder::new()
+        .name("lansync-tray-update".into())
+        .spawn(move || {
+            let _guard = CheckingGuard;
+            let info = host.check_update_with(true, None);
+            let (body, icon) = update_result_text(&info);
+            crate::logging::info("lansync.tray", &format!("托盘检查更新：{body}"));
+            if host.should_quit() {
+                return;
+            }
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
+                // 无父窗口：提示框居中于屏幕，不会贴到 0×0 的托盘隐藏窗口左上角。
+                // MB_OK | MB_SETFOREGROUND | icon
+                let flags = 0x0000u32 | 0x10000u32 | icon;
+                MessageBoxW(std::ptr::null_mut(), wide(&body).as_ptr(), wide("LanSync 检查更新").as_ptr(), flags);
+            }
+        });
+}
+
 fn open_url(url: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -181,26 +233,37 @@ fn handle_menu(id: u32) {
     match id {
         MENU_OPEN => open_ui(),
         MENU_SYNC => sync_now(),
+        MENU_CHECK_UPDATE => check_update(),
         MENU_EXIT => exit_app(),
         _ => {}
     }
 }
 
-unsafe fn show_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
+unsafe fn build_menu() -> windows_sys::Win32::UI::WindowsAndMessaging::HMENU {
     let menu = CreatePopupMenu();
     if menu.is_null() {
-        return;
+        return menu;
     }
     let title = wide("LanSync 局域网文件夹同步");
     AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, title.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     let open = wide("打开界面");
     let sync = wide("立即同步");
+    let check = wide("检查更新");
     let exit = wide("退出 LanSync");
     AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, open.as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_SYNC as usize, sync.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_CHECK_UPDATE as usize, check.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, exit.as_ptr());
+    menu
+}
+
+unsafe fn show_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
+    let menu = build_menu();
+    if menu.is_null() {
+        return;
+    }
     let mut point: POINT = std::mem::zeroed();
     GetCursorPos(&mut point);
     SetForegroundWindow(hwnd);
@@ -322,7 +385,6 @@ unsafe fn run_message_loop(
         return;
     }
     hwnd_slot.store(hwnd as isize, Ordering::SeqCst);
-    TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
 
     let mut icon = std::ptr::null_mut();
     let mut icon_owned = false;
@@ -365,5 +427,55 @@ unsafe fn run_message_loop(
         DestroyIcon(icon);
     }
     hwnd_slot.store(0, Ordering::SeqCst);
-    TRAY_HWND.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tray_update_result_text_covers_all_states() {
+        let (body, icon) = update_result_text(&json!({
+            "available": false, "current": "1.0.3", "error": ""
+        }));
+        assert_eq!(body, "已是最新版本 v1.0.3。");
+        assert_eq!(icon, 0x0040);
+
+        let (body, icon) = update_result_text(&json!({
+            "available": true, "current": "1.0.3", "latest": "1.0.4", "error": ""
+        }));
+        assert!(body.contains("发现新版本 v1.0.4"));
+        assert!(body.contains("设置 → 检查更新"));
+        assert_eq!(icon, 0x0040);
+
+        let (body, icon) = update_result_text(&json!({
+            "available": false, "current": "1.0.3", "error": "网络超时"
+        }));
+        assert_eq!(body, "检查更新失败：网络超时");
+        assert_eq!(icon, 0x0010);
+    }
+
+    #[test]
+    fn tray_menu_has_check_update_entry() {
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                DestroyMenu, GetMenuStringW, MF_BYCOMMAND,
+            };
+            let menu = build_menu();
+            assert!(!menu.is_null());
+            let mut buf = [0u16; 64];
+            for (id, expected) in [
+                (MENU_OPEN, "打开界面"),
+                (MENU_SYNC, "立即同步"),
+                (MENU_CHECK_UPDATE, "检查更新"),
+                (MENU_EXIT, "退出 LanSync"),
+            ] {
+                let n = GetMenuStringW(menu, id, buf.as_mut_ptr(), buf.len() as i32, MF_BYCOMMAND);
+                assert!(n > 0, "菜单项 {id} 不存在");
+                assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), expected);
+            }
+            DestroyMenu(menu);
+        }
+    }
 }

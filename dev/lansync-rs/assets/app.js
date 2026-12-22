@@ -7,6 +7,7 @@
   var state = null;
   var tasks = []; // 通用耗时任务进度（扫描/清空/导出/导入/检查更新），由 SSE task 事件实时更新
   var updateTask = null; // 自动更新进度（来自 update_job 事件，独立保存以免被 state.tasks 覆盖）
+  var dismissedTasks = {}; // 用户手动点掉的卡片 id：后续进度/定时重绘不再让它出现
   var page = 'home';
   var events = null;
   var themeTouched = false; // 本会话用户是否手动切过主题（避免 SSE 刷新覆盖）
@@ -86,8 +87,17 @@
   // ---------- 通用任务进度浮层 ----------
   // 扫描/清空回收区/导出/导入/检查更新这类一次性耗时操作，用右下角浮层实时显示
   // 阶段+百分比+逐条明细；SSE 的 task 事件直接更新它，不触发整页刷新打断操作。
+  function dismissTask(id) {
+    dismissedTasks[id] = true;
+    var keys = Object.keys(dismissedTasks);
+    if (keys.length > 20) delete dismissedTasks[keys[0]];
+    tasks = tasks.filter(function (t) { return t.id !== id; });
+    if (id === 'update-job') updateTask = null;
+    var card = $('#taskOverlay .task-card[data-tid="' + id + '"]');
+    if (card) card.remove();
+  }
   function upsertTask(task) {
-    if (!task || !task.id) return;
+    if (!task || !task.id || dismissedTasks[task.id]) return;
     var idx = -1;
     for (var i = 0; i < tasks.length; i++) { if (tasks[i].id === task.id) { idx = i; break; } }
     if (idx >= 0) tasks[idx] = task; else tasks.push(task);
@@ -95,7 +105,7 @@
     renderTaskOverlay();
   }
   function setUpdateTask(job) {
-    if (!job) return;
+    if (!job || dismissedTasks['update-job']) return;
     updateTask = {
       id: 'update-job',
       name: '下载并安装更新',
@@ -116,11 +126,12 @@
     if (!box) return;
     var now = Date.now() / 1000;
     var visible = tasks.filter(function (t) {
+      if (dismissedTasks[t.id]) return false;
       if (t.state === 'running') return true;
       var end = Number(t.finished_at) || 0;
       return end > 0 && now - end < 30;
     });
-    if (updateTask) {
+    if (updateTask && !dismissedTasks['update-job']) {
       var ut = updateTask;
       if (ut.state === 'running' || (Number(ut.finished_at) > 0 && now - Number(ut.finished_at) < 30)) {
         visible.push(ut);
@@ -137,6 +148,8 @@
         card = document.createElement('div');
         card.className = 'task-card enter';
         card.dataset.tid = id;
+        card.title = '点击关闭';
+        card.addEventListener('click', function () { dismissTask(id); });
         card.innerHTML = '<div class="task-head"><span class="task-name"></span><span class="task-state"></span></div>' +
           '<div class="task-phase"></div><div class="progress"><i></i></div>' +
           '<div class="task-detail"></div><div class="task-err"></div><div class="task-log"></div>';
@@ -712,6 +725,7 @@
     applyBtn.onclick = run(function () {
       var btn = this;
       btn.disabled = true; btn.textContent = '正在启动…';
+      delete dismissedTasks['update-job']; // 新一轮更新允许重新显示进度卡片
       return api('/api/update/apply', {}).then(function (jj) {
         // 立刻把后端返回的初始 job 写进 state 并重绘，进度条马上出现，
         // 不用等 SSE 再兜一圈；后续 SSE update_job 事件会持续刷新百分比与明细。
@@ -799,7 +813,7 @@
       // 不用滞后的快照覆盖本地已收到的新进度（否则进度条会往回跳）。
       if (state.tasks) {
         state.tasks.forEach(function (st) {
-          if (!tasks.some(function (t) { return t.id === st.id; })) tasks.push(st);
+          if (!dismissedTasks[st.id] && !tasks.some(function (t) { return t.id === st.id; })) tasks.push(st);
         });
         if (tasks.length > 6) tasks.splice(0, tasks.length - 6);
         renderTaskOverlay();

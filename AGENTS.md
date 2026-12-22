@@ -75,7 +75,7 @@
 | 轻量模式 | 默认开启：关窗 drop WebView2（6 子进程退出、释放约 390MB），点托盘经 `EventLoopProxy` 重建；设置页 `lightweight_mode=false` 可关掉退回「关窗仅隐藏」。实测开窗 435MB→关窗 48MB→唤回 456MB（`.runtime/runs/20261220-webview2-ui/evidence/`）。离屏验证脚本 `verify-lightweight.py`（debug 钩子 `LANSYNC_TEST_KEEP_TRAY=1` 模拟托盘驻留，因隐藏桌面无 explorer 托盘会创建失败） |
 | 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
 | 重点用例 | P0-01…P0-27（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
-| 项目基线 | 版本 `1.0.3`（2026-12-22，修复进度浮层闪烁；已发布 Release v1.0.3，裸 exe 3,799,552 字节 SHA256 `cef9e79b0dff529f221ff65b2fca14a0c3f5f2129a52d9d72d14b90980a6bfcc`，DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`，便携 zip 1,853,428 字节 SHA256 `231e35409d4de2bb7b116ecdd21d6b9502d7fdf0454743442c08314c7c580890`）：单测 202 通过 / 3 ignored（lib 200/3 + bin 2）、clippy release 0 error、release 0 warning、交互测试 87 项全过、selftest 61/61、demo 双向 24MB 100%、轻量模式 433MB→48MB→442MB、exe 冒烟通过（401/200/401、favicon 200、hello 200、版本 1.0.3、干净退出、哈希不变）、日志无敏感明文；进度条专项报告 `.runtime/runs/20261221-2120-progress-ui/report.md`、点击修复 `apply-fix-result.json`、不闪实测 `no-flicker-result.json`；历史报告：`.runtime/runs/20261220-code-review/`、`.runtime/runs/20261220-webview2-ui/`、`.runtime/runs/20261220-test-find-fix/`；旧版原生界面归档 `D:\Backup\lan-sync-archive-20261221\` |
+| 项目基线 | 版本 `1.0.4`（2026-12-22，进度卡片点一下关闭 + 托盘右键「检查更新」；已发布 Release v1.0.4，裸 exe 3,803,136 字节 SHA256 `4fd90c5f95e5b2227576943a7d52300fa38dfc3b59cf036ecc2e73c3a7f092c6`，DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`，便携 zip 1,855,225 字节 SHA256 `8304a6866bf3865f38cedf0d3e9beab636d53d1786ba7facd2746f01927da7be`）：单测 204 通过 / 3 ignored（lib 202/3 + bin 2）、clippy release 0 error、release 0 warning、交互测试 87 项全过、selftest 61/61、demo 双向 24MB 100%、轻量模式 433MB→48MB→442MB、exe 冒烟通过（无令牌 401/有令牌 200、favicon 200、hello 200 版本 1.0.4、前端资源含 dismissTask、干净退出、哈希不变）、日志无敏感明文；本轮报告 `.runtime/runs/20261222-task-card-dismiss/report.md`、`.runtime/runs/20261222-tray-check-update/report.md`、`.runtime/runs/20261222-v104-release/smoke-result.json`；进度条专项报告 `.runtime/runs/20261221-2120-progress-ui/report.md`、点击修复 `apply-fix-result.json`、不闪实测 `no-flicker-result.json`；历史报告：`.runtime/runs/20261220-code-review/`、`.runtime/runs/20261220-webview2-ui/`、`.runtime/runs/20261220-test-find-fix/`；旧版原生界面归档 `D:\Backup\lan-sync-archive-20261221\` |
 
 ### 项目事实
 
@@ -134,7 +134,7 @@ exe 冒烟：拷贝 `dist/lan-sync.exe` → `.runtime/cache/exe-smoke/`，记录
 |---|---|---|
 | P0-01 | 产物完整性 | `lan-sync.exe` + `SHA256SUMS.txt` 齐全且匹配；便携 zip 可解压 |
 | P0-02 | 版本一致 | `Cargo.toml` / `CHANGELOG.md` / `/api/state` 三处一致 |
-| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 202 通过 + 3 ignored：lib 200 通过 / 3 ignored + bin 2） |
+| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 204 通过 + 3 ignored：lib 202 通过 / 3 ignored + bin 2） |
 | P0-04 | 端到端自检 | `selftest` 全 PASS、退出码 0（当前 61 项，含三节点两文件夹并发、共享邀请/拒绝/撤销、空闲日志降噪、回收区恢复后再同步、手动放回（含发起方 A 场景）、同名修改大小不变、3MiB 块协商续传、回收区单条删除/清空） |
 | P0-05 | exe 冒烟 | 版本、401/200、静态/favicon 200、单实例、干净退出、副本哈希不变 |
 | P0-06 | 双节点演示 | `demo --duration 45`：A/B 双向同步；24MB 文件进度到 100% |
