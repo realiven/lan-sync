@@ -302,8 +302,10 @@ button { cursor: pointer; }
 .task-card {
   pointer-events: auto; background: var(--surface); border: 1px solid var(--border);
   border-left: 3px solid var(--info); border-radius: var(--radius); box-shadow: var(--shadow);
-  padding: 12px 14px; animation: slidein .2s ease-out;
+  padding: 12px 14px;
 }
+/* 滑入动画只在卡片首次出现时播一次；进度刷新只改文本/宽度，不重建 DOM、不重播动画。 */
+.task-card.enter { animation: slidein .2s ease-out; }
 .task-card.done { border-left-color: var(--success); }
 .task-card.failed { border-left-color: var(--danger); }
 .task-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 650; }

@@ -109,10 +109,11 @@
     };
     renderTaskOverlay();
   }
+  // 增量更新：卡片按 id 复用，收到进度事件只改文字与进度条宽度；
+  // 整块 innerHTML 重建会让每张卡片重播滑入动画，表现为「一直闪」。
   function renderTaskOverlay() {
     var box = $('#taskOverlay');
     if (!box) return;
-    // 只显示进行中 + 刚结束（30 秒内由后端保留）的任务，结束后 3 秒前端自动收起。
     var now = Date.now() / 1000;
     var visible = tasks.filter(function (t) {
       if (t.state === 'running') return true;
@@ -125,22 +126,45 @@
         visible.push(ut);
       }
     }
-    if (!visible.length) { box.innerHTML = ''; return; }
-    box.innerHTML = visible.map(function (t) {
+    var existing = {};
+    $$('.task-card', box).forEach(function (el) { if (el.dataset.tid) existing[el.dataset.tid] = el; });
+    var keep = {};
+    visible.forEach(function (t) {
+      var id = t.id || 'task';
+      keep[id] = true;
+      var card = existing[id];
+      if (!card) {
+        card = document.createElement('div');
+        card.className = 'task-card enter';
+        card.dataset.tid = id;
+        card.innerHTML = '<div class="task-head"><span class="task-name"></span><span class="task-state"></span></div>' +
+          '<div class="task-phase"></div><div class="progress"><i></i></div>' +
+          '<div class="task-detail"></div><div class="task-err"></div><div class="task-log"></div>';
+        box.appendChild(card);
+        // 动画播完就摘掉 enter 类，后续刷新不再重播。
+        setTimeout(function () { card.classList.remove('enter'); }, 260);
+      }
       var stateCls = t.state === 'failed' ? 'failed' : (t.state === 'done' ? 'done' : '');
-      var stateTxt = t.state === 'failed' ? '失败' : (t.state === 'done' ? '完成' : '进行中');
+      var cls = 'task-card ' + stateCls + (card.classList.contains('enter') ? ' enter' : '');
+      if (card.className !== cls) card.className = cls;
       var pct = Math.max(0, Math.min(100, Number(t.percent) || 0));
+      setText(card, '.task-name', t.name || '任务');
+      setText(card, '.task-state', t.state === 'failed' ? '失败' : (t.state === 'done' ? '完成' : '进行中'));
+      setText(card, '.task-phase', t.phase || '');
+      var bar = card.querySelector('.progress > i');
+      if (bar && bar.style.width !== pct + '%') bar.style.width = pct + '%';
       var detail = t.detail || t.phase || '';
+      setText(card, '.task-detail', detail ? detail + ' · ' + Math.round(pct) + '%' : '');
+      setText(card, '.task-err', t.error || '');
       var logs = (t.details || []).slice(-4).map(function (d) { return '<div>· ' + esc(d) + '</div>'; }).join('');
-      return '<div class="task-card ' + stateCls + '">' +
-        '<div class="task-head"><span>' + esc(t.name || '任务') + '</span><span class="task-state">' + stateTxt + '</span></div>' +
-        '<div class="task-phase">' + esc(t.phase || '') + '</div>' +
-        '<div class="progress"><i style="width:' + pct + '%"></i></div>' +
-        (detail ? '<div class="task-detail">' + esc(detail) + ' · ' + Math.round(pct) + '%' + '</div>' : '') +
-        (t.error ? '<div class="task-detail" style="color:var(--danger)">' + esc(t.error) + '</div>' : '') +
-        (logs ? '<div class="task-log">' + logs + '</div>' : '') +
-        '</div>';
-    }).join('');
+      var logEl = card.querySelector('.task-log');
+      if (logEl && logEl.dataset.sig !== logs) { logEl.innerHTML = logs; logEl.dataset.sig = logs; }
+    });
+    Object.keys(existing).forEach(function (id) { if (!keep[id]) existing[id].remove(); });
+  }
+  function setText(card, sel, text) {
+    var el = card.querySelector(sel);
+    if (el && el.textContent !== text) el.textContent = text;
   }
   // 定时重绘：结束后 30 秒由下方过滤自动收起，进行中的任务百分比靠 SSE 事件刷新。
   setInterval(renderTaskOverlay, 1000);
@@ -771,9 +795,13 @@
     try {
       var j = await api('/api/state');
       state = j.state;
-      // 任务进度：首屏/刷新时用快照补齐（SSE 事件负责实时推送）。
+      // 任务进度：SSE 事件负责实时推送；快照只补齐本地没有的任务，
+      // 不用滞后的快照覆盖本地已收到的新进度（否则进度条会往回跳）。
       if (state.tasks) {
-        tasks = state.tasks.slice();
+        state.tasks.forEach(function (st) {
+          if (!tasks.some(function (t) { return t.id === st.id; })) tasks.push(st);
+        });
+        if (tasks.length > 6) tasks.splice(0, tasks.length - 6);
         renderTaskOverlay();
       }
       // 后端 config.theme 是持久化的主题设置：启动时以它为准（仅当用户本会话
