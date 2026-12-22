@@ -152,6 +152,53 @@ fn work_area(scale: f64) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
+/// 主显示器工作区（物理像素）。居中统一用物理坐标，避免把主屏 scale 与
+/// 窗口所在屏 scale 混用——多显示器不同 DPI 时会算错位置。
+fn work_area_physical() -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut r as *mut RECT as *mut std::ffi::c_void,
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w > 100 && h > 100 {
+        Some((r.left, r.top, w, h))
+    } else {
+        None
+    }
+}
+
+/// 单轴居中并夹紧到工作区内；窗口比工作区还大时贴左上，保证左上角不越界。
+fn centered_axis(origin: i32, extent: i32, size: i32) -> i32 {
+    if size >= extent {
+        origin
+    } else {
+        (origin + (extent - size) / 2)
+            .max(origin)
+            .min(origin + extent - size)
+    }
+}
+
+/// 把窗口居中到主显示器工作区，并保证四边都不越界。
+fn center_window(window: &tao::window::Window) {
+    let Some((wx, wy, ww, wh)) = work_area_physical() else {
+        return;
+    };
+    let size = window.outer_size();
+    let x = centered_axis(wx, ww, size.width as i32);
+    let y = centered_axis(wy, wh, size.height as i32);
+    window.set_outer_position(PhysicalPosition::new(x, y));
+}
+
 fn geometry(event_loop: &tao::event_loop::EventLoopWindowTarget<WebuiEvent>, data_dir: &Path) -> Geometry {
     let scale = event_loop
         .primary_monitor()
@@ -310,22 +357,9 @@ pub fn run(
 
     if geo.maximized {
         window.set_maximized(true);
-    } else if let Some((wx, wy, ww, wh)) = work_area(
-        event_loop
-            .primary_monitor()
-            .map(|m| m.scale_factor())
-            .unwrap_or(1.0),
-    ) {
-        let size = window.outer_size();
-        let cur_scale = window.scale_factor();
-        let ow = size.width as f64 / cur_scale;
-        let oh = size.height as f64 / cur_scale;
-        let x = wx + (ww - ow) / 2.0;
-        let y = wy + (wh - oh) / 2.0;
-        window.set_outer_position(PhysicalPosition::new(
-            (x * cur_scale).round() as i32,
-            (y * cur_scale).round() as i32,
-        ));
+    } else {
+        // 新打开默认居中于显示器工作区（物理坐标，四边不越界）。
+        center_window(&window);
     }
 
     // 首次建 WebView：失败则回退浏览器。
@@ -400,6 +434,10 @@ pub fn run(
                     };
                     ShowWindow(hwnd_ptr(), SW_SHOW);
                     ShowWindow(hwnd_ptr(), SW_RESTORE);
+                }
+                // 从托盘唤回也算「新打开」：默认居中到工作区（最大化时保持不动）。
+                if !window.is_maximized() {
+                    center_window(&window);
                 }
                 if webview.is_none() {
                     let mut ctx = WebContext::new(Some(data_dir.join("webview")));
@@ -488,4 +526,50 @@ pub fn run(
             _ => {}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::centered_axis;
+
+    fn assert_inside(origin: i32, extent: i32, size: i32) {
+        let pos = centered_axis(origin, extent, size);
+        if size >= extent {
+            assert_eq!(pos, origin, "窗口不小于工作区时贴左上");
+            return;
+        }
+        assert!(pos >= origin, "左上角不能越过工作区起点");
+        assert!(pos + size <= origin + extent, "右下角不能越过工作区终点");
+    }
+
+    #[test]
+    fn centered_axis_basic() {
+        assert_eq!(centered_axis(0, 1000, 800), 100);
+        assert_eq!(centered_axis(0, 1001, 800), 100);
+        assert_eq!(centered_axis(100, 1000, 800), 200);
+    }
+
+    #[test]
+    fn centered_axis_clamps_and_handles_bigger_window() {
+        assert_eq!(centered_axis(0, 1000, 1000), 0);
+        assert_eq!(centered_axis(0, 1000, 1200), 0);
+        assert_eq!(centered_axis(0, 1000, 999), 0);
+    }
+
+    #[test]
+    fn centered_axis_negative_origin_secondary_monitor() {
+        // 副屏在左侧时工作区原点为负，居中后仍落在该屏内。
+        assert_eq!(centered_axis(-1920, 1920, 800), -1360);
+    }
+
+    #[test]
+    fn centered_axis_always_inside_work_area() {
+        for origin in [-1920, -100, 0, 100, 2560] {
+            for extent in [600, 1024, 1920, 3840] {
+                for size in [320, 800, 1000, 4000] {
+                    assert_inside(origin, extent, size);
+                }
+            }
+        }
+    }
 }
