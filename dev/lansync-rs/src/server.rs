@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 
 use crate::engine::{SyncHost, SyncSession};
-use crate::pairing::{build_received, PAIR_ACCEPT, PAIR_REJECT, PAIR_REQUEST};
+use crate::pairing::{build_hello_ack, build_received, PAIR_ACCEPT, PAIR_HELLO, PAIR_REJECT, PAIR_REQUEST};
 use crate::protocol::{
     get_str, server_handshake_with_first, FrameReader, FrameWriter, HandshakeParams,
     ProtocolError, HANDSHAKE_MAX_FRAME, HANDSHAKE_TIMEOUT,
@@ -262,6 +262,12 @@ fn handle_connection(
         }
     };
     let first_type = get_str(&first_frame, "type");
+    if first_type == PAIR_HELLO {
+        let reply = build_hello_ack(&cfg)
+            .unwrap_or_else(|_| serde_json::json!({"type": "pair_reject", "message": "本机身份不可用"}));
+        let _ = writer.write_json(&reply, false);
+        return;
+    }
     if first_type == PAIR_REQUEST {
         let ok = host.on_pair_request(&first_frame, &address);
         let reply = if ok {

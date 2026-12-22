@@ -652,6 +652,28 @@ fn handle_request(
         return;
     }
 
+    if method == Method::Get && path == "/api/history" {
+        let limit = query
+            .get("limit")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(300)
+            .clamp(1, 5000);
+        match host.store.recent_history(limit) {
+            Ok(rows) => {
+                let rows = serde_json::to_value(rows).unwrap_or(Value::Array(Vec::new()));
+                respond_json(request, 200, &json!({"ok": true, "records": rows}), cookie.as_deref());
+            }
+            Err(err) => respond_json(
+                request,
+                500,
+                &json!({"ok": false, "error": format!("读取同步记录失败: {err}")}),
+                cookie.as_deref(),
+            ),
+        }
+        return;
+    }
+
     if method == Method::Get && path == "/api/trash" {
         respond_json(
             request,
@@ -1156,7 +1178,8 @@ fn handle_request(
             }
         };
         let device_id = body.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
-        match host.request_pair(device_id) {
+        let address = body.get("address").and_then(|v| v.as_str());
+        match host.request_pair_at(device_id, address) {
             Ok(result) => respond_json(request, 200, &result, cookie.as_deref()),
             Err(err) => respond_json(
                 request,

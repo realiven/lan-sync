@@ -3735,6 +3735,14 @@ impl SyncSession {
                 }),
                 false,
             )?;
+            let _ = self.host.store().add_history(
+                &folder.id,
+                &relpath,
+                "up",
+                "ok",
+                sent,
+                &self.peer.device_name,
+            );
             self.stats.pushed.fetch_add(1, Ordering::Relaxed);
             self.stats
                 .bytes_sent

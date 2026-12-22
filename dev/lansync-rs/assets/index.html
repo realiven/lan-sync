@@ -41,19 +41,18 @@
       <button class="nav-item active" data-page="home"><span class="nav-ico" data-icon="home"></span><span>总览</span></button>
       <button class="nav-item" data-page="folders"><span class="nav-ico" data-icon="folder"></span><span>共享文件夹</span></button>
       <button class="nav-item" data-page="devices"><span class="nav-ico" data-icon="devices"></span><span>设备与共享</span></button>
+      <button class="nav-item" data-page="history"><span class="nav-ico" data-icon="history"></span><span>同步记录</span></button>
       <button class="nav-item" data-page="trash"><span class="nav-ico" data-icon="trash"></span><span>回收区</span></button>
       <button class="nav-item" data-page="conflicts"><span class="nav-ico" data-icon="alert"></span><span>冲突副本</span><span class="nav-badge" id="badgeConflicts" hidden>0</span></button>
       <button class="nav-item" data-page="settings"><span class="nav-ico" data-icon="settings"></span><span>设置</span></button>
       <button class="nav-item" data-page="update"><span class="nav-ico" data-icon="update"></span><span>检查更新</span><span class="nav-dot" id="dotUpdate" hidden></span></button>
     </nav>
     <div class="sidebar-foot">
-      <button class="sync-bar" id="syncBar" type="button" title="点击查看同步进度">
-        <span class="sync-dot" id="syncDot"></span>
-        <span class="sync-bar-text" id="syncBarText">同步就绪</span>
-        <span class="sync-bar-speed" id="syncSpeed"></span>
+      <button class="sync-status-card" id="syncBar" type="button" title="点击查看同步进度与记录">
+        <span class="sync-status-line"><span class="sync-dot" id="syncDot"></span><span class="sync-bar-text" id="syncBarText">同步就绪</span><span class="sync-bar-speed" id="syncSpeed"></span></span>
+        <span class="device-line"><span id="devName">本机</span><span class="ver" id="versionText">v…</span></span>
+        <span class="local-note">本机运行 · 数据在本机</span>
       </button>
-      <div class="device-line"><span id="devName">本机</span><span class="ver" id="versionText">v…</span></div>
-      <div class="local-note" title="按 Ctrl 并滚动鼠标滚轮可缩放界面，Ctrl+0 恢复 100%">本机运行 · 数据在本机</div>
     </div>
   </aside>
 

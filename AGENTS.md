@@ -75,14 +75,14 @@
 | 轻量模式 | 默认开启：关窗 drop WebView2（6 子进程退出、释放约 390MB），点托盘经 `EventLoopProxy` 重建；设置页 `lightweight_mode=false` 可关掉退回「关窗仅隐藏」。实测开窗 435MB→关窗 48MB→唤回 456MB（`.runtime/runs/20261220-webview2-ui/evidence/`）。离屏验证脚本 `verify-lightweight.py`（debug 钩子 `LANSYNC_TEST_KEEP_TRAY=1` 模拟托盘驻留，因隐藏桌面无 explorer 托盘会创建失败） |
 | 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
 | 重点用例 | P0-01…P0-27（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
-| 项目基线 | 版本 `1.0.9`（2026-12-22，免配对码自动发现 + 一键安全配对：LS3 免密广播发现设备，A 点配对 → B 点确定，配对码经 ECDH P-256 + HKDF-SHA256 + ChaCha20-Poly1305 加密协商、设备私钥签名，不进日志/API；后台例行扫描不再弹任务卡片；已发布 Release v1.0.9，裸 exe 3,875,840 字节 SHA256 `26b3917425925cedcc418c049d8ead5dd6305b26977178c50097f45cfbaa7b12`，DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`，便携 zip 1,887,041 字节 SHA256 `1df50b75c310f3d18ed4aa90a613fb460eecfb9cbd8dc2ba50bfa3cf104f61ff`）：本轮实测 单测 212 通过 / 3 ignored（lib 212 + bin 2）、selftest 61/61、双节点离屏实测「免密发现→配对→签名握手上线」全 PASS、日志无配对码泄漏、离屏截图两张；clippy release 0 error（1 条既有风格 warning）；本轮报告 `.runtime/runs/20261222-auto-pair/`；上一版报告 `.runtime/runs/20261222-update-no-overlay/`、`.runtime/runs/20261222-window-center/`、`.runtime/runs/20261222-update-check-inline/`、`.runtime/runs/20261222-updater-proxy-fix/report.md`、`.runtime/runs/20261222-task-card-dismiss/report.md`、`.runtime/runs/20261222-tray-check-update/report.md`、`.runtime/runs/20261222-v104-release/smoke-result.json`；进度条专项报告 `.runtime/runs/20261221-2120-progress-ui/report.md`、点击修复 `apply-fix-result.json`、不闪实测 `no-flicker-result.json`；历史报告：`.runtime/runs/20261220-code-review/`、`.runtime/runs/20261220-webview2-ui/`、`.runtime/runs/20261220-test-find-fix/`；旧版原生界面归档 `D:\Backup\lan-sync-archive-20261221\` |
+| 项目基线 | 版本 `1.0.10`（2026-12-22，开箱即用可视化与设备身份稳定化：授权码界面移除、同步记录可视化、侧栏底部居中、蒲公英手动地址一键配对、局域网优先+远程地址同行显示+同地址去重、机器绑定设备 ID 重装不变+名称旁短 ID、取消授权重启不恢复、全量审计修 5 条；已发布 Release v1.0.10，裸 exe 3,909,120 字节 SHA256 `45ef0bcaa428ce8239b4db2b9bd7d30f5c07c355394f74fdcd6ae6098e50ab01`，DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`，便携 zip 1,901,275 字节 SHA256 `89de7e07f3572175f11da368f57b56be8c0585ee569cf4febc26cf57bee0a79b`）：本轮实测 单测 218 通过 / 3 ignored（lib 216 + bin 2）、selftest 61/61、离屏实测 7/7 + 12/12、clippy release 0 error（1 条既有风格 warning）；本轮报告 `.runtime/runs/20261222-ui-clarity/`、`.runtime/runs/20261222-full-audit/`；上一版报告 `.runtime/runs/20261222-auto-pair/`；历史报告：`.runtime/runs/20261220-code-review/`、`.runtime/runs/20261220-webview2-ui/`、`.runtime/runs/20261220-test-find-fix/`；旧版原生界面归档 `D:\Backup\lan-sync-archive-20261221\` |
 
 ### 项目事实
 
 | 项 | 值 |
 |---|---|
 | 源码 | `dev/lansync-rs/src/`（Rust 2021，crate `lansync`）；界面为 WebView2：`webui.rs`（窗口壳 + 轻量模式：关窗 drop WebView2、托盘经 EventLoopProxy 重建）、`assets/index.html|style.css|app.js`（前端，内嵌进 exe）、`web.rs` 静态路由 + 31 个 API、`memguard.rs`（内存守护）；后端同步内核/协议/更新器原样保留 |
-| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 202 项通过 + 3 ignored：lib 200 通过 / 3 ignored + bin 2） |
+| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 216 项通过 + 3 ignored：lib 216 通过 / 3 ignored + bin 2） |
 | 构建 | `dev/lansync-rs/scripts/build.ps1` → `dist/lan-sync.exe`、`dist/WebView2Loader.dll`、`dist/SHA256SUMS.txt`（两行）、`dist/lan-sync-portable-<版本>.zip`（含 exe+DLL+校验）；`build.rs` 自动把 `assets/WebView2Loader.dll` 复制到 exe 同目录；**binutils 依赖 mingw 运行库**：`as.exe`/`dlltool.exe` 需要 `libintl-8.dll`、`libzstd.dll`、`libiconv-2.dll`，缺了在链接阶段报 `0xC0000135`，可从 `C:\Program Files\Git\ucrt64\bin` 复制进 `~/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/` |
 | 工具链 | 仅 `x86_64-pc-windows-gnu`；无 MSVC、无 NSIS；SQLite 动态加载 `winsqlite3.dll`，不需要 C 编译器；WebView2 用 `wry 0.37 + tao 0.26`（本机缓存已验证可离线编译，导入库预生成无需 dlltool 动态生成） |
 | 端口 | 产品 `127.0.0.1:8787`、同步 `8788`、发现 `8789`；测试用 `18787/18788/18789` |
@@ -134,7 +134,7 @@ exe 冒烟：拷贝 `dist/lan-sync.exe` → `.runtime/cache/exe-smoke/`，记录
 |---|---|---|
 | P0-01 | 产物完整性 | `lan-sync.exe` + `SHA256SUMS.txt` 齐全且匹配；便携 zip 可解压 |
 | P0-02 | 版本一致 | `Cargo.toml` / `CHANGELOG.md` / `/api/state` 三处一致 |
-| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 204 通过 + 3 ignored：lib 202 通过 / 3 ignored + bin 2） |
+| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 216 通过 + 3 ignored：lib 216 通过 / 3 ignored + bin 2） |
 | P0-04 | 端到端自检 | `selftest` 全 PASS、退出码 0（当前 61 项，含三节点两文件夹并发、共享邀请/拒绝/撤销、空闲日志降噪、回收区恢复后再同步、手动放回（含发起方 A 场景）、同名修改大小不变、3MiB 块协商续传、回收区单条删除/清空） |
 | P0-05 | exe 冒烟 | 版本、401/200、静态/favicon 200、单实例、干净退出、副本哈希不变 |
 | P0-06 | 双节点演示 | `demo --duration 45`：A/B 双向同步；24MB 文件进度到 100% |

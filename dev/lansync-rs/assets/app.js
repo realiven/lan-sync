@@ -15,7 +15,7 @@
   var modalCtx = {};
   var authWarned = false; // 401 只提示一次，避免 SSE 刷新刷屏
   var trashSeq = 0, conflictsSeq = 0; // 异步页面请求序号，避免 SSE 刷新竞态
-  var secretHideTimer = null; // 配对码明文显示的自动隐藏定时器
+  var histState = { dir: 'all', folder: '', q: '', records: [], lastLoad: 0, seq: 0 }; // 同步记录筛选与缓存
 
   // ---------- 工具 ----------
   function $(sel) { return document.querySelector(sel); }
@@ -207,7 +207,7 @@
 
   // ---------- 导航 ----------
   var pageTitles = {
-    home: '总览', folders: '共享文件夹', devices: '设备与共享',
+    home: '总览', folders: '共享文件夹', devices: '设备与共享', history: '同步记录',
     trash: '回收区', conflicts: '冲突副本', settings: '设置', update: '检查更新'
   };
   $('#nav').addEventListener('click', function (e) {
@@ -247,7 +247,9 @@
     return '<div class="empty"><span class="empty-ico">◇</span><div>' + esc(title) + '</div>' +
       (sub ? '<div class="hint">' + esc(sub) + '</div>' : '') + '</div>';
   }
-  function option(v, label, cur) { return '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + label + '</option>'; }
+  function option(v, label, cur) {
+    return '<option value="' + esc(v) + '"' + (v === cur ? ' selected' : '') + '>' + esc(label) + '</option>';
+  }
 
   // ---------- 总览 ----------
   function renderHome() {
@@ -292,7 +294,13 @@
       return rowFolder(f, false);
     }).join('') + '</div>';
     html += '</div>';
+
+    html += '<div class="card" style="margin-top:16px"><div class="card-title">最近同步记录 <span class="card-sub">逐条记录上传 / 下载 / 删除 / 恢复</span>' +
+      '<button class="btn btn-sm" id="btnAllHistory" style="margin-left:auto">查看全部</button></div>' +
+      historyRows(histState.records.slice(0, 8), true) + '</div>';
     $('#pageBody').innerHTML = html;
+    var allBtn = $('#btnAllHistory');
+    if (allBtn) allBtn.onclick = function () { gotoPage('history'); };
   }
 
   function rowFolder(f, withActions) {
@@ -352,9 +360,18 @@
       // 从当前 DOM 收集该文件夹的全部勾选状态（避免快速连点/state 过期丢失）。
       var boxes = $$('[data-fpeer]').filter(function (x) { return x.dataset.fpeer === fid; });
       var desired = boxes.filter(function (x) { return x.checked; }).map(function (x) { return x.value; });
+      var folder = (state.folders || []).filter(function (x) { return x.id === fid; })[0];
+      var removed = ((folder && folder.peers) || []).filter(function (id) { return desired.indexOf(id) < 0; });
       return api('/api/folders/' + encodeURIComponent(fid), { peers: desired }, 'PATCH').then(function () {
-        showToast('授权已更新', 'ok');
-        // 延迟刷新，避免立即重建 DOM 打断连续勾选。
+        if (removed.length) {
+          var names = removed.map(function (id) {
+            var p = (state.peers || []).filter(function (x) { return x.device_id === id; })[0];
+            return p ? (p.name || id) : id;
+          }).join('、');
+          showToast('已取消对 ' + names + ' 的授权；对方下次连接会收到撤销，重启后也不会自动恢复同步', 'ok');
+        } else {
+          showToast('授权已更新', 'ok');
+        }
         setTimeout(loadState, 300);
       });
     }); });
@@ -419,7 +436,7 @@
 
     // 别人发来的配对请求排在最前：必须亲眼核对设备名后手动点「确定」才生效。
     if (incoming.length) {
-      html += '<div class="card"><div class="card-title">配对请求 <span class="card-sub">核对设备名后点确定，配对码全程加密传输</span></div><div class="list">' +
+      html += '<div class="card"><div class="card-title">配对请求 <span class="card-sub">核对设备名后点确定，授权由程序自动加密协商</span></div><div class="list">' +
         incoming.map(function (r) {
           return '<div class="row"><div class="row-main"><div class="row-title">' + esc(r.device_name) + ' 请求配对</div>' +
             '<div class="row-meta">' + esc(r.address) + ' · ' + fmtTime(r.created_at) + '</div></div>' +
@@ -443,7 +460,9 @@
         manual.forEach(function (m) { if (!manualEntry && (m === base || m === addr || base.indexOf(m) >= 0)) manualEntry = m; });
         var waiting = sent.some(function (s) { return s.device_id === p.device_id; });
         var action = '';
-        if (p.device_id && !p.paired) {
+        if (p.manual && !p.device_id) {
+          action = '<button class="btn btn-sm btn-primary" data-pair-addr="' + esc(addr) + '">一键配对</button>';
+        } else if (p.device_id && !p.paired) {
           action = waiting
             ? '<span class="pill warn">等待对方确定</span>'
             : '<button class="btn btn-sm btn-primary" data-pair="' + esc(p.device_id) + '">配对</button>';
@@ -452,8 +471,19 @@
         } else {
           action = '<span class="pill off"><span class="dot"></span>离线</span>';
         }
-        html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(p.name || p.device_id) + '</div>' +
-          '<div class="row-meta">' + esc(addr) + ' · ' + fmtTime(p.last_seen) + '</div>' + err + '</div>' +
+        var shortId = String(p.device_id || '').slice(0, 8);
+        // 两个地址放在同一行，各自标注局域网/远程；实际同步用局域网那条。
+        var lines = '<div class="row-meta addr-line"><span class="pill ' + (p.remote ? 'info' : 'ok') + '">' +
+          (p.remote ? '远程' : '局域网') + '</span> ' + esc(addr) +
+          (p.alt_address
+            ? ' &nbsp; <span class="pill ' + (p.remote ? 'ok' : 'info') + '">' +
+              (p.remote ? '局域网' : '远程') + '</span> ' + esc(p.alt_address) +
+              (p.alt_port ? ':' + p.alt_port : '')
+            : '') + '</div>';
+        lines += '<div class="row-meta">' + fmtTime(p.last_seen) + '</div>';
+        html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(p.name || p.device_id) +
+          (shortId ? ' <span class="rec-meta">#' + esc(shortId) + '</span>' : '') + '</div>' +
+          lines + err + '</div>' +
           action +
           (manualEntry !== null ? '<button class="btn btn-sm btn-danger" data-delpeer="' + esc(manualEntry) + '">移除</button>' : '') + '</div>';
       });
@@ -464,9 +494,9 @@
           var a = b.indexOf(':') >= 0 ? b : (b + ':' + (p.port || ''));
           return b === m || a === m || b.indexOf(m) >= 0;
         })) return;
-        html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(m) + '</div>' +
+        html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(m) + ' <span class="pill info">远程</span></div>' +
           '<div class="row-meta">手动添加 · 等待握手</div></div>' +
-          '<span class="pill warn">待连接</span>' +
+          '<button class="btn btn-sm btn-primary" data-pair-addr="' + esc(m) + '">一键配对</button>' +
           '<button class="btn btn-sm btn-danger" data-delpeer="' + esc(m) + '">移除</button></div>';
       });
       html += '</div>';
@@ -483,40 +513,15 @@
     }).join('') + '</div>';
     html += '</div>';
 
-    html += '<div class="card" style="margin-top:16px"><div class="card-title">本机配对码 <span class="card-sub">仅手动添加对端或兼容旧版时使用；自动发现点「配对」无需填码</span></div>' +
-      '<div class="row"><div class="row-main"><input class="input" id="secretBox" type="password" value="' + esc(cfg.cluster_secret || '') + '" readonly></div>' +
-      '<button class="btn btn-sm" id="btnShowSecret">显示</button><button class="btn btn-sm" id="btnCopySecret">复制</button></div></div>';
     $('#pageBody').innerHTML = html;
 
-    $('#btnShowSecret').onclick = function () {
-      var b = $('#secretBox');
-      b.type = b.type === 'password' ? 'text' : 'password';
-      this.textContent = b.type === 'password' ? '显示' : '隐藏';
-      // 明文显示 8 秒后自动隐藏，避免旁边的人看到配对码。
-      if (b.type === 'text') {
-        clearTimeout(secretHideTimer);
-        secretHideTimer = setTimeout(function () {
-          var box = $('#secretBox');
-          if (box) { box.type = 'password'; }
-          var sb = $('#btnShowSecret');
-          if (sb) sb.textContent = '显示';
-        }, 8000);
-      }
-    };
-    $('#btnCopySecret').onclick = function () {
-      var b = $('#secretBox');
-      var text = b.value;
-      var done = function () { showToast('配对码已复制', 'ok'); };
-      var fail = function () { showToast('复制失败，请手动选择', 'warn'); };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done).catch(fail);
-      } else {
-        b.type = 'text'; b.select();
-        try { document.execCommand('copy') ? done() : fail(); } catch (_) { fail(); }
-      }
-    };
     $$('[data-pair]').forEach(function (b) { b.onclick = run(function () {
       return api('/api/pair/request', { device_id: b.dataset.pair }).then(function () {
+        showToast('已发送配对请求，请对方在「设备与共享」点确定', 'ok'); loadState();
+      });
+    }); });
+    $$('[data-pair-addr]').forEach(function (b) { b.onclick = run(function () {
+      return api('/api/pair/request', { address: b.dataset.pairAddr }).then(function () {
         showToast('已发送配对请求，请对方在「设备与共享」点确定', 'ok'); loadState();
       });
     }); });
@@ -532,13 +537,13 @@
     }); });
     $('#btnAddPeer').onclick = function () {
       modal('手动添加对端',
-        '<div class="field"><label>对端地址</label><input class="input" id="peerAddr" placeholder="127.0.0.1:18788 或 http://IP:端口"></div>' +
-        '<div class="hint">填写对方设备的同步地址；添加后需双方配对码一致才会连接。</div>',
+        '<div class="field"><label>对端 IP 地址</label><input class="input" id="peerAddr" placeholder="如 10.26.0.5 或 192.168.1.20"></div>' +
+        '<div class="hint">只填 IP 就行，端口自动用 8788，不用手写。蒲公英等远程虚拟局域网不通组播时，用这个方式添加，再点「一键配对」，对方点「确定」即可，无需填写授权码。</div>',
         '<button class="btn" data-act="cancel">取消</button><button class="btn btn-primary" data-act="add">添加</button>');
       $('#modalBox [data-act="cancel"]').onclick = closeModal;
       $('#modalBox [data-act="add"]').onclick = run(function () {
-        var a = $('#peerAddr').value.trim();
-        if (!a) { showToast('请输入地址', 'warn'); return; }
+        var a = $('#peerAddr').value.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+        if (!a) { showToast('请输入对方 IP 地址', 'warn'); return; }
         return api('/api/peers', { address: a }).then(function () { closeModal(); showToast('已添加对端', 'ok'); loadState(); });
       });
     };
@@ -616,13 +621,151 @@
     }).catch(function (e) { $('#pageBody').innerHTML = empty('加载失败：' + e.message); });
   }
 
+  // ---------- 同步记录 ----------
+  var DIR_INFO = {
+    up: ['up', '↑ 上传'], down: ['down', '↓ 下载'],
+    delete: ['delete', '✕ 删除'], restore: ['restore', '↺ 恢复']
+  };
+  function dirTag(dir) {
+    var m = DIR_INFO[dir] || ['', esc(dir || '其他')];
+    return '<span class="dir-tag ' + m[0] + '">' + m[1] + '</span>';
+  }
+  function folderName(id) {
+    var f = (state.folders || []).filter(function (x) { return x.id === id; })[0];
+    return f ? (f.name || f.path || id) : (id || '—');
+  }
+  function historyRows(rows, showFolder) {
+    if (!rows.length) return empty('还没有同步记录', '同步、删除或恢复文件后，这里会逐条显示');
+    return '<div class="table-scroll"><table class="rec-table"><thead><tr>' +
+      '<th>时间</th><th>类型</th><th>文件 / 目录</th>' +
+      (showFolder ? '<th>共享文件夹</th>' : '') +
+      '<th>大小</th><th>说明</th></tr></thead><tbody>' +
+      rows.map(function (r) {
+        var extra = r.status === 'local-tombstone' ? ' · 本地检测' : '';
+        return '<tr><td class="rec-time">' + fmtTime(r.ts) + '</td>' +
+          '<td>' + dirTag(r.direction) + '</td>' +
+          '<td class="rec-path">' + esc(r.relpath) + '</td>' +
+          (showFolder ? '<td class="rec-meta">' + esc(folderName(r.folder_id)) + '</td>' : '') +
+          '<td class="rec-size">' + (r.size > 0 ? fmtSize(r.size) : '—') + '</td>' +
+          '<td class="rec-meta">' + esc(r.detail || '—') + esc(extra) + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
+  }
+  async function loadHistory(force) {
+    var now = Date.now();
+    if (!force && now - histState.lastLoad < 2000) return;
+    histState.lastLoad = now;
+    var seq = ++histState.seq;
+    try {
+      var j = await api('/api/history?limit=500');
+      if (seq !== histState.seq) return;
+      histState.records = j.records || [];
+    } catch (_) { return; }
+    if (page === 'history') renderHistory();
+    else if (page === 'home') renderHome();
+  }
+  function historyFiltered() {
+    var q = histState.q.trim().toLowerCase();
+    return histState.records.filter(function (r) {
+      if (histState.dir !== 'all' && r.direction !== histState.dir) return false;
+      if (histState.folder && r.folder_id !== histState.folder) return false;
+      if (q && String(r.relpath || '').toLowerCase().indexOf(q) < 0
+        && String(r.detail || '').toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+  }
+  function renderHistory() {
+    var all = histState.records;
+    var count = function (d) {
+      return all.filter(function (r) { return d === 'all' || r.direction === d; }).length;
+    };
+    var chips = [['all', '全部'], ['up', '↑ 上传'], ['down', '↓ 下载'], ['delete', '✕ 删除'], ['restore', '↺ 恢复']];
+    var folders = state.folders || [];
+    var searchFocused = document.activeElement && document.activeElement.id === 'histSearch';
+    var caret = searchFocused ? document.activeElement.selectionStart : null;
+    var html = '<div class="grid grid-4">' +
+      statCard('记录总数', all.length, '条', '') +
+      statCard('上传', count('up'), '次', '') +
+      statCard('下载', count('down'), '次', '') +
+      statCard('删除 / 恢复', count('delete') + ' / ' + count('restore'), '', '') +
+      '</div>' +
+      '<div class="card" style="margin-top:16px">' +
+      '<div class="card-title">同步记录 <span class="card-sub">每次上传、下载、删除、恢复都有明细，最多保留最近 5000 条</span></div>' +
+      '<div class="chips">' + chips.map(function (c) {
+        return '<button class="chip' + (histState.dir === c[0] ? ' active' : '') + '" data-hdir="' + c[0] + '">' + c[1] + ' ' + count(c[0]) + '</button>';
+      }).join('') + '</div>' +
+      '<div class="toolbar">' +
+      '<input class="input" id="histSearch" placeholder="搜索文件名或来源设备…" value="' + esc(histState.q) + '">' +
+      '<select class="select" id="histFolder"><option value="">全部文件夹</option>' +
+      folders.map(function (f) { return option(f.id, f.name || f.path, histState.folder); }).join('') + '</select>' +
+      '<button class="btn btn-sm" id="btnHistRefresh">刷新</button>' +
+      '<button class="btn btn-sm" id="btnHistCsv">导出 CSV</button></div>';
+    var rows = historyFiltered();
+    html += '<div class="rec-meta" style="margin-bottom:8px">共 ' + rows.length + ' 条' +
+      (rows.length > 100 ? '，显示最近 100 条' : '') + '</div>' +
+      historyRows(rows.slice(0, 100), true) + '</div>';
+    var logs = (state.logs || []).slice(-80).reverse();
+    html += '<div class="card" style="margin-top:16px"><div class="card-title">运行日志 <span class="card-sub">最近 80 条，已自动脱敏</span>' +
+      '<button class="btn btn-sm" id="btnExportLog2" style="margin-left:auto">导出全部日志</button></div>' +
+      (logs.length ? '<div class="log-view">' + logs.map(function (l) {
+        var lv = String(l.level || 'INFO');
+        var cls = lv === 'ERROR' || lv === 'WARNING' ? 'err' : '';
+        return '<div class="log-line ' + cls + '"><span class="rec-time">' + fmtTime(l.time) + '</span>' +
+          '<span class="log-lvl">' + esc(lv) + '</span><span class="log-msg">' + esc(l.message || '') + '</span></div>';
+      }).join('') + '</div>' : empty('暂无运行日志')) + '</div>';
+    $('#pageBody').innerHTML = html;
+
+    $('#btnExportLog2').onclick = run(function () {
+      return api('/api/logs/export', {}).then(function (j) { showToast('日志已导出：' + (j.path || ''), 'ok'); });
+    });
+
+    $$('[data-hdir]').forEach(function (b) { b.onclick = function () { histState.dir = b.dataset.hdir; renderHistory(); }; });
+    $('#histFolder').onchange = function () { histState.folder = this.value; renderHistory(); };
+    $('#histSearch').oninput = function () {
+      histState.q = this.value;
+      var pos = this.selectionStart;
+      renderHistory();
+      var el = $('#histSearch');
+      if (el) {
+        el.focus();
+        try { el.setSelectionRange(pos, pos); } catch (_) {}
+      }
+    };
+    $('#btnHistRefresh').onclick = run(function () { return loadHistory(true); });
+    $('#btnHistCsv').onclick = function () {
+      var csv = '﻿时间,类型,文件/目录,共享文件夹,大小,说明\n';
+      rows.forEach(function (r) {
+        var cells = [fmtTime(r.ts), DIR_INFO[r.direction] ? DIR_INFO[r.direction][1] : r.direction,
+          r.relpath, folderName(r.folder_id), r.size > 0 ? fmtSize(r.size) : '', r.detail || ''];
+        csv += cells.map(function (v) {
+          var s = String(v == null ? '' : v);
+          // Excel 公式注入防护：以 = + - @ 开头的文本前置单引号。
+          if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+          return '"' + s.replace(/"/g, '""') + '"';
+        }).join(',') + '\n';
+      });
+      var blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'lansync-history.csv';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+      showToast('已导出 ' + rows.length + ' 条记录', 'ok');
+    };
+    if (searchFocused && caret != null) {
+      var el = $('#histSearch');
+      if (el) {
+        el.focus();
+        try { el.setSelectionRange(caret, caret); } catch (_) {}
+      }
+    }
+  }
+
   // ---------- 设置 ----------
   function renderSettings() {
     var c = state.config || {}, d = state.device || {};
     var html = '<div class="grid grid-2">' +
       '<div class="card"><div class="card-title">设备</div>' +
       '<div class="field"><label>设备名称</label><input class="input" id="setDevName" value="' + esc(c.device_name || '') + '"></div>' +
-      '<div class="field"><label>配对码（手动添加对端或旧版兼容用；自动发现点「配对」无需填写）</label><div style="display:flex;gap:8px"><input class="input" id="setSecret" type="password" value="' + esc(c.cluster_secret || '') + '"><button class="btn btn-sm" id="btnGenSecret" style="flex:none">生成</button><button class="btn btn-sm" id="btnShowSetSecret" style="flex:none">显示</button></div></div>' +
       '<div class="field"><label>主题</label><select class="select" id="setTheme">' +
         option('auto', '跟随系统', c.theme) + option('light', '浅色', c.theme) + option('dark', '深色', c.theme) + '</select></div>' +
       '<div class="field"><label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="setLightweight"' + (c.lightweight_mode !== false ? ' checked' : '') + '> 轻量模式</label>' +
@@ -637,14 +780,13 @@
       '<textarea class="textarea" id="setIgnore">' + esc((c.ignore_patterns || []).join('\n')) + '</textarea></div>' +
       '<div class="form-actions"><button class="btn btn-primary" id="btnSaveSettings">保存设置</button></div>' +
       '<div class="card" style="margin-top:16px"><div class="card-title">工具</div>' +
-      '<div class="row"><div class="row-main"><div class="row-title">导出运行日志</div><div class="row-meta">日志已自动脱敏，不含令牌和配对码</div></div>' +
+      '<div class="row"><div class="row-main"><div class="row-title">导出运行日志</div><div class="row-meta">日志已自动脱敏，不含令牌和口令</div></div>' +
       '<button class="btn btn-sm" id="btnExportLog">导出</button></div>' +
-      '<div class="row"><div class="row-main"><div class="row-title">导入旧配置</div><div class="row-meta">从旧版 config.json 导入设备/配对码/文件夹，不覆盖本机身份</div></div>' +
-      '<button class="btn btn-sm" id="btnImportCfg">导入</button></div>' +
       '<div class="row"><div class="row-main"><div class="row-title">桌面快捷方式</div><div class="row-meta">在桌面创建 LanSync 图标</div></div>' +
       '<button class="btn btn-sm" id="btnShortcut">创建</button></div></div>' +
       '<div class="card" style="margin-top:16px"><div class="card-title">关于</div>' +
       '<div class="row-meta">LanSync v' + esc(d.version || '') + ' · 设备 ' + esc(d.device_id || '') + '</div>' +
+      '<div class="hint">设备 ID 由本机 Windows 标识派生，同一台电脑重装软件也不变；同步授权按它识别，设备列表里显示前 8 位方便区分同名电脑。旧版随机 ID 升级后保持不变，删配置重装才会换成机器绑定 ID。</div>' +
       '<div class="row-meta">数据目录：' + esc(c.data_dir || '') + '</div>' +
       '<div class="form-actions"><button class="btn btn-danger" id="btnQuit">退出 LanSync</button></div></div>';
     $('#pageBody').innerHTML = html;
@@ -659,7 +801,6 @@
       if (!isFinite(chunkV) || chunkV < 16 || chunkV > 4096) { showToast('分块大小需在 16–4096 KB 之间', 'warn'); $('#setChunk').focus(); return; }
       var body = {
         device_name: $('#setDevName').value.trim(),
-        cluster_secret: $('#setSecret').value.trim(),
         theme: $('#setTheme').value,
         lightweight_mode: $('#setLightweight').checked,
         scan_interval: scanV,
@@ -673,25 +814,6 @@
         loadState();
       });
     });
-    $('#btnGenSecret').onclick = function () {
-      // 纯前端生成随机配对码（本地生成，保存才写后端）
-      var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
-      var arr = new Uint32Array(12);
-      if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(arr);
-      else for (var i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 4294967296);
-      var s = '';
-      for (var j = 0; j < arr.length; j++) s += chars[arr[j] % chars.length];
-      $('#setSecret').value = s;
-      $('#setSecret').type = 'text';
-      // 生成的配对码明文显示 8 秒后自动隐藏。
-      clearTimeout(secretHideTimer);
-      secretHideTimer = setTimeout(function () {
-        var box = $('#setSecret');
-        if (box) box.type = 'password';
-      }, 8000);
-      showToast('已生成新配对码，记得点「保存设置」', 'ok');
-    };
-    $('#btnShowSetSecret').onclick = function () { var b = $('#setSecret'); b.type = b.type === 'password' ? 'text' : 'password'; };
     $('#btnQuit').onclick = function () {
       confirmDanger('退出 LanSync', '确定退出吗？退出后同步会停止，托盘驻留时可在托盘重新打开。', run(function () {
         return api('/api/quit', {}).then(function () { showToast('正在退出…', 'ok'); document.body.innerHTML = '<div style="padding:60px;text-align:center;color:#888">LanSync 已退出，可关闭此窗口。</div>'; });
@@ -700,18 +822,6 @@
     $('#btnExportLog').onclick = run(function () {
       return api('/api/logs/export', {}).then(function (j) { showToast('日志已导出：' + (j.path || ''), 'ok'); });
     });
-    $('#btnImportCfg').onclick = function () {
-      modal('导入旧配置',
-        '<div class="field"><label>config.json 路径</label><input class="input" id="impPath" placeholder="D:\\旧配置\\config.json"></div>' +
-        '<div class="hint">导入设备名、配对码、共享文件夹等；本机设备身份与更新源保持不变。</div>',
-        '<button class="btn" data-act="cancel">取消</button><button class="btn btn-primary" data-act="import">导入</button>');
-      $('#modalBox [data-act="cancel"]').onclick = closeModal;
-      $('#modalBox [data-act="import"]').onclick = run(function () {
-        var p = $('#impPath').value.trim();
-        if (!p) { showToast('请输入路径', 'warn'); return; }
-        return api('/api/config/import', { path: p }).then(function () { closeModal(); showToast('配置已导入', 'ok'); loadState(); });
-      });
-    };
     $('#btnShortcut').onclick = run(function () {
       return api('/api/shortcut', {}).then(function () { showToast('快捷方式已创建', 'ok'); });
     });
@@ -820,7 +930,7 @@
   function render() {
     if (!state) return;
     ({
-      home: renderHome, folders: renderFolders, devices: renderDevices,
+      home: renderHome, folders: renderFolders, devices: renderDevices, history: renderHistory,
       trash: renderTrash, conflicts: renderConflicts, settings: renderSettings, update: renderUpdate
     })[page]();
     var cc = (state.conflicts || []).length;
@@ -869,6 +979,7 @@
       $('#bootMask').classList.add('hidden');
       $('#appRoot').hidden = false;
       refreshChrome();
+      if (page === 'history' || page === 'home') await loadHistory(false);
       render();
     } catch (e) {
       if ($('#appRoot').hidden) $('#bootMask').innerHTML = '<div class="boot-text">无法连接 LanSync：' + esc(e.message) + '</div>';
@@ -917,7 +1028,7 @@
   try {
     if (/[?&]t=/.test(location.search)) {
       var clean = location.search.replace(/([?&])t=[^&]*&?/, '$1').replace(/[?&]$/, '');
-      history.replaceState(null, '', location.pathname + (clean || '') + location.hash);
+      window.history.replaceState(null, '', location.pathname + (clean || '') + location.hash);
     }
   } catch (_) {}
   // 可选 ?page=xxx：便于自动化直接打开指定页面（正常启动不带此参数，默认总览）。

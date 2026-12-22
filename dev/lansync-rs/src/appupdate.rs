@@ -380,11 +380,15 @@ pub fn schedule(params: &ApplyParams) -> Result<PathBuf> {
     // 瞬间退出说明它被组策略/安全软件拦截或语法拒绝：此时不能直接退出程序，
     // 否则用户只看到窗口消失、没有任何提示。
     std::thread::sleep(Duration::from_millis(500));
-    if let Ok(Some(status)) = child.try_wait() {
+    if let Ok(Some(exit_status)) = child.try_wait() {
         let _ = std::fs::remove_file(&script);
+        // 恢复旧状态，避免上次的失败原因被静默丢失。
+        if let Some(bytes) = &old_status {
+            let _ = std::fs::write(&status, bytes);
+        }
         return Err(anyhow!(
             "更新脚本启动后立即退出（{}），可能被安全软件或组策略拦截，程序未改动",
-            status
+            exit_status
         ));
     }
     cleanup_stale(&update_dir);

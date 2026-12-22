@@ -711,12 +711,12 @@ impl Config {
         self.folders.len() != before
     }
 
-    /// 给 UI 的视图：不含 ui_token（浏览器已持有），但含集群口令以便配对。
+    /// 给 UI 的视图：不含 ui_token（浏览器已持有），也不含 cluster_secret
+    /// （一键配对后配对码由程序自动协商，界面无需查看或填写）。
     pub fn public_dict(&self) -> Value {
         let mut map = Map::new();
         map.insert("device_id".into(), self.device_id.clone().into());
         map.insert("device_name".into(), self.device_name.clone().into());
-        map.insert("cluster_secret".into(), self.cluster_secret.clone().into());
         map.insert("sync_port".into(), self.sync_port.into());
         map.insert("ui_port".into(), self.ui_port.into());
         map.insert("theme".into(), self.theme.clone().into());
@@ -894,8 +894,9 @@ mod tests {
         cfg.ensure_identity();
         cfg.peer_aliases.insert("peer-abc".into(), "客厅电脑".into());
         let dict = cfg.public_dict();
-        // ui_token 不能下发到页面（页面已经持有）；其余可写字段都要在。
+        // ui_token 和 cluster_secret 都不下发到页面；其余可写字段都要在。
         assert!(dict.get("ui_token").is_none());
+        assert!(dict.get("cluster_secret").is_none());
         assert!(dict.get("ignore_patterns").is_some());
         assert_eq!(dict.get("theme").and_then(|v| v.as_str()), Some("system"));
         assert_eq!(

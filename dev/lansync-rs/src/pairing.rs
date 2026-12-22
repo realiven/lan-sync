@@ -27,6 +27,9 @@ pub const PAIR_REQUEST: &str = "pair_request";
 pub const PAIR_RECEIVED: &str = "pair_received";
 pub const PAIR_ACCEPT: &str = "pair_accept";
 pub const PAIR_REJECT: &str = "pair_reject";
+/// 手动地址一键配对前的身份探测（蒲公英等虚拟局域网通常不通组播，无法靠广播发现公钥）。
+pub const PAIR_HELLO: &str = "pair_hello";
+pub const PAIR_HELLO_ACK: &str = "pair_hello_ack";
 /// 待确认配对请求的有效期（秒），过期自动忽略，防重放。
 pub const PAIR_REQUEST_TTL: f64 = 300.0;
 const PAIR_KDF_INFO: &[u8] = b"lansync-pairing-v1";
@@ -84,6 +87,18 @@ fn accept_signing_bytes(frame: &Value) -> Vec<u8> {
         get_str(frame, "pub"),
     ]))
     .unwrap_or_default()
+}
+
+/// 回应 pair_hello：只公开设备身份与公钥，不涉及配对码或共享文件夹。
+pub fn build_hello_ack(local: &SessionConfig) -> Result<Value, String> {
+    let pub_hex = crate::device_key::public_hex_from_private(&local.device_key)?;
+    Ok(json!({
+        "type": PAIR_HELLO_ACK,
+        "device_id": local.device_id,
+        "device_name": local.device_name,
+        "pub": pub_hex,
+        "sync_port": local.sync_port,
+    }))
 }
 
 /// A 构造配对请求帧：secret 经 ECDH 协商出的密钥加密，并附设备签名。
@@ -304,6 +319,18 @@ mod tests {
             data_dir: std::env::temp_dir(),
         };
         (cfg, public)
+    }
+
+    #[test]
+    fn hello_ack_exposes_identity_only() {
+        let (b, b_pub) = cfg("device-b", "B 电脑");
+        let ack = build_hello_ack(&b).expect("构造身份回应");
+        assert_eq!(get_str(&ack, "type"), PAIR_HELLO_ACK);
+        assert_eq!(get_str(&ack, "device_id"), b.device_id);
+        assert_eq!(get_str(&ack, "pub"), b_pub);
+        let raw = serde_json::to_string(&ack).unwrap();
+        assert!(!raw.contains(&b.cluster_secret), "身份回应不得泄漏配对码");
+        assert!(!raw.contains("folders"), "身份回应不得泄漏共享文件夹");
     }
 
     #[test]

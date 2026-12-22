@@ -32,7 +32,80 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
     std::process::abort();
 }
 
+/// 读取 Windows 安装的 MachineGuid：普通用户只读，重装 LanSync 不会变。
+#[cfg(windows)]
+fn machine_guid() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
+    };
+    let sub: Vec<u16> = r"SOFTWARE\Microsoft\Cryptography"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != 0 {
+        return None;
+    }
+    let name: Vec<u16> = "MachineGuid"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut ty: u32 = 0;
+    let mut size: u32 = 0;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut ty,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if rc != 0 || ty != REG_SZ || size == 0 || size > 1024 {
+        unsafe { RegCloseKey(hkey) };
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut ty,
+            buf.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if rc != 0 {
+        return None;
+    }
+    let words: Vec<u16> = buf
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|&c| c != 0)
+        .collect();
+    let guid = String::from_utf16_lossy(&words);
+    if guid.trim().is_empty() {
+        None
+    } else {
+        Some(guid.trim().to_string())
+    }
+}
+
+/// 设备 ID：同一台电脑重装软件也保持不变，方便管理、配对与列表识别。
+/// 由 Windows MachineGuid 经固定域名的 BLAKE2b 派生，不把 MachineGuid 原文写入配置。
+/// 读不到机器标识（非 Windows / 权限受限）时回退到随机数。
 pub fn new_device_id() -> String {
+    #[cfg(windows)]
+    {
+        if let Some(guid) = machine_guid() {
+            let full = crate::hashing::hash_bytes(format!("lansync-device-id-v1|{guid}").as_bytes());
+            return full[..32].to_string();
+        }
+    }
     hex::encode(random_bytes(16))
 }
 
@@ -149,6 +222,30 @@ pub fn normalize_folder_id(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn device_id_is_stable_across_reinstall() {
+        // 读不到 MachineGuid 的环境（例如精简系统）跳过稳定断言，只校验格式。
+        if machine_guid().is_none() {
+            let id = new_device_id();
+            assert_eq!(id.len(), 32);
+            return;
+        }
+        // 模拟重装软件：新的 Config 会重新生成 device_id，仍应与原来一致。
+        let dir = crate::testutil::test_dir("device-id-stable");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut cfg = crate::config::Config::new(data.clone());
+        cfg.ensure_identity();
+        let first = cfg.device_id.clone();
+        let mut fresh = crate::config::Config::new(data.clone());
+        fresh.ensure_identity();
+        assert_eq!(fresh.device_id, first);
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn token_lengths_match_python() {
