@@ -27,6 +27,7 @@ use crate::protocol::PeerInfo;
 use crate::scanner::{manifest_as_records, mtime_ns, scan_folder, ScanResult};
 use crate::server::SyncServer;
 use crate::store::Store;
+use crate::task_progress::TaskManager;
 use crate::trash::Trash;
 use crate::updater;
 use crate::util::{cleanup_stale_temp, now_secs, safe_join};
@@ -209,6 +210,8 @@ pub struct Orchestrator {
     pub bus: Arc<EventBus>,
     pub store: Store,
     pub items: Arc<ItemManager>,
+    /// 一次性耗时任务的进度（检查更新/扫描/清空回收区/导出/导入）。
+    pub tasks: Arc<TaskManager>,
     pub trash: Trash,
     logs: Arc<Mutex<VecDeque<Value>>>,
     state: Mutex<State>,
@@ -311,6 +314,7 @@ impl Orchestrator {
             }));
         }
         let items = Arc::new(ItemManager::new(Arc::clone(&bus)));
+        let tasks = Arc::new(TaskManager::new(Arc::clone(&bus)));
         let trash = Trash::new(&cfg.data_dir);
         Ok(Arc::new(Self {
             cfg: RwLock::new(cfg),
@@ -318,6 +322,7 @@ impl Orchestrator {
             bus,
             store,
             items,
+            tasks,
             trash,
             logs,
             state: Mutex::new(State {
@@ -416,6 +421,8 @@ impl Orchestrator {
 
     /// 导出详细日志到程序目录 `data\exports\`，返回生成的文件路径。
     pub fn export_log(&self) -> Result<String> {
+        let task_id = self.tasks.begin("导出运行日志", "正在收集日志");
+        let result = (|| -> Result<String> {
         let (data_dir, log_dir) = {
             let cfg = self.cfg.read().unwrap();
             (cfg.data_dir.clone(), cfg.log_dir())
@@ -457,8 +464,20 @@ impl Orchestrator {
                 })
                 .collect::<String>();
         }
+        self.tasks.set(
+            &task_id,
+            "正在写入导出文件",
+            85.0,
+            &format!("共 {} 字节", content.len()),
+        );
         std::fs::write(&path, content.as_bytes())?;
         Ok(path.to_string_lossy().into_owned())
+        })();
+        match &result {
+            Ok(_) => self.tasks.finish(&task_id, ""),
+            Err(err) => self.tasks.finish(&task_id, &err.to_string()),
+        }
+        result
     }
 
     // ------------------------------------------------------------------ 生命周期
@@ -592,6 +611,7 @@ impl Orchestrator {
                     let mut tick: u64 = 0;
                     while !stop.load(Ordering::SeqCst) && !this.quit.load(Ordering::SeqCst) {
                         this.items.tick();
+                        this.tasks.tick();
                         // 10 秒推一次即可：文件夹/设备列表变化不频繁；有新状态变化时
                         // publish_* 会被动作直接触发，避免高频全量推送。
                         if tick % 10 == 0 {
@@ -742,18 +762,39 @@ impl Orchestrator {
         }
         self.publish_folders(false);
         let matcher = self.matcher_for(folder);
+        // 扫描可能跑几秒（首扫/大目录）：从建任务起就实时推阶段与文件计数，
+        // 不再让「扫描中」只有一个静态药丸、用户误以为卡死。
+        let task_id = self
+            .tasks
+            .begin(&format!("扫描 {}", folder.name), "正在枚举文件");
+        let tasks = Arc::clone(&self.tasks);
+        let tid = task_id.clone();
+        let on_progress = move |done: usize, total: usize| {
+            let pct = if total > 0 {
+                done as f64 * 100.0 / total as f64
+            } else {
+                0.0
+            };
+            tasks.set(
+                &tid,
+                "正在计算文件指纹",
+                pct,
+                &format!("已扫描 {done}/{total} 个文件"),
+            );
+        };
         let result = scan_folder(
             &self.store,
             folder,
             &matcher,
             &self.scan_cancel,
             4,
-            None,
+            Some(&on_progress),
         );
         let result = match result {
             Ok(result) => result,
             Err(err) => {
                 let message = err.to_string();
+                self.tasks.finish(&task_id, &message);
                 let should_log = {
                     let mut state = self.state.lock().unwrap();
                     let scan = state.scan_state.entry(folder.id.clone()).or_default();
@@ -848,6 +889,7 @@ impl Orchestrator {
             self.wake.notify();
         }
         self.publish_folders(false);
+        self.tasks.finish(&task_id, "");
         Ok(result)
     }
 
@@ -1207,6 +1249,7 @@ impl Orchestrator {
             "peers": self.peers_view(),
             "stats": self.items.stats(),
             "items": self.items.snapshot(),
+            "tasks": self.tasks.snapshot(),
             "logs": logs,
             "conflicts": conflicts,
             "update": self.update_info.lock().unwrap().clone().unwrap_or(json!({})),
@@ -1752,6 +1795,8 @@ impl Orchestrator {
     /// 从旧版（1.x）或另一份安装导出的 `config.json` 导入设置。
     /// 保留本机数据目录、界面绑定/令牌与同步端口；其余用户配置按文件覆盖。
     pub fn import_config_file(self: &Arc<Self>, path: &Path) -> Result<Value> {
+        let task_id = self.tasks.begin("导入旧配置", "正在读取文件");
+        let result = (|| -> Result<Value> {
         if std::fs::metadata(path)
             .map(|meta| meta.len() > 4 * 1024 * 1024)
             .unwrap_or(false)
@@ -1760,8 +1805,10 @@ impl Orchestrator {
         }
         let text = std::fs::read_to_string(path)
             .map_err(|err| anyhow!("读取配置文件失败：{err}"))?;
+        self.tasks.set(&task_id, "正在解析配置", 30.0, "配置文件已读取");
         let value: Value = serde_json::from_str(&text)
             .map_err(|err| anyhow!("配置不是合法 JSON：{err}"))?;
+        self.tasks.set(&task_id, "正在校验配置", 55.0, "JSON 解析完成");
         let obj = value
             .as_object()
             .ok_or_else(|| anyhow!("配置必须是 JSON 对象"))?;
@@ -1962,10 +2009,17 @@ impl Orchestrator {
             "INFO",
             &format!("已导入配置：{name}，{folders} 个共享文件夹"),
         );
+        self.tasks.set(&task_id, "正在应用配置", 80.0, "正在写入并重启同步服务");
         self.announce();
         self.publish_folders(true);
         self.wake.notify();
         Ok(json!({ "folders": folders, "device_name": name }))
+        })();
+        match &result {
+            Ok(_) => self.tasks.finish(&task_id, ""),
+            Err(err) => self.tasks.finish(&task_id, &err.to_string()),
+        }
+        result
     }
 
     pub fn add_manual_peer(&self, entry: &str) -> Result<Vec<String>> {
@@ -2176,7 +2230,24 @@ impl Orchestrator {
 
     /// 清空整个回收区，返回永久删除的文件数。
     pub fn clear_trash(&self) -> Value {
-        let removed = self.trash.clear();
+        let task_id = self.tasks.begin("清空回收区", "正在统计条目");
+        let tasks = Arc::clone(&self.tasks);
+        let tid = task_id.clone();
+        let on_progress = move |done: usize, total: usize| {
+            let pct = if total > 0 {
+                done as f64 * 100.0 / total as f64
+            } else {
+                0.0
+            };
+            tasks.set(
+                &tid,
+                "正在永久删除文件",
+                pct,
+                &format!("已删除 {done}/{total} 个文件"),
+            );
+        };
+        let removed = self.trash.clear_with(Some(&on_progress));
+        self.tasks.finish(&task_id, "");
         self.log("INFO", &format!("回收区已清空，永久删除 {removed} 个文件"));
         json!({ "removed": removed })
     }

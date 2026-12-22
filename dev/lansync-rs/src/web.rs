@@ -907,7 +907,21 @@ fn handle_request(
     }
 
     if method == Method::Post && path == "/api/update/check" {
-        let info = host.check_update(true);
+        // 检查更新可能走多个网络通道、最长 10 秒。开始前就建任务并发 SSE 事件，
+        // 让界面立刻出现进度条；每个通道步骤经 notifier 实时写进明细。
+        let task_id = host.tasks.begin("检查更新", "正在连接更新源");
+        let tasks = Arc::clone(&host.tasks);
+        let tid = task_id.clone();
+        let notifier: crate::updater::CheckNotifier = Arc::new(move |msg: &str| {
+            tasks.note(&tid, msg);
+        });
+        let info = host.check_update_with(true, Some(notifier));
+        let err = info
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        host.tasks.finish(&task_id, &err);
         respond_json(request, 200, &json!({"ok": true, "update": info}), cookie.as_deref());
         return;
     }

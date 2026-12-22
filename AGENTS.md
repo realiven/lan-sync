@@ -75,14 +75,14 @@
 | 轻量模式 | 默认开启：关窗 drop WebView2（6 子进程退出、释放约 390MB），点托盘经 `EventLoopProxy` 重建；设置页 `lightweight_mode=false` 可关掉退回「关窗仅隐藏」。实测开窗 435MB→关窗 48MB→唤回 456MB（`.runtime/runs/20261220-webview2-ui/evidence/`）。离屏验证脚本 `verify-lightweight.py`（debug 钩子 `LANSYNC_TEST_KEEP_TRAY=1` 模拟托盘驻留，因隐藏桌面无 explorer 托盘会创建失败） |
 | 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
 | 重点用例 | P0-01…P0-27（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
-| 项目基线 | 版本 `1.0.0`（2026-12-21，现代 WebView2 界面 + 轻量模式；已发布 Release v1.0.0，裸 exe 3,773,952 字节 SHA256 `47f8df03107317909adf36b72e88d514f389a827a9650dc65f8e511d81a665f3`，DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`，便携 zip 1,844,186 字节 SHA256 `41a1bcc2ac796e457e71ff553265948b4a31ea9cc91cfa642371cacf06f42dc5`）：单测 200 通过 / 3 ignored（lib 200/3 + bin 2）、clippy release 0 error、release 0 warning、交互测试 87 项全过、selftest 61/61、demo 双向 24MB 100%、轻量模式 433MB→48MB→442MB、exe 冒烟通过（401/200/401、favicon 200、hello 200、SSE hello、单实例、版本 1.0.0、干净退出、哈希不变）、日志无敏感明文；历史报告：`.runtime/runs/20261220-code-review/`、`.runtime/runs/20261220-webview2-ui/`、`.runtime/runs/20261220-test-find-fix/`；旧版原生界面归档 `D:\Backup\lan-sync-archive-20261221\` |
+| 项目基线 | 版本 `1.0.1`（2026-12-22，全流程实时进度；已发布 Release v1.0.1，裸 exe 3,796,480 字节 SHA256 `687a3af99e335ee06b48eb93a8662321cb5a1a15233d841cb58846ce56b03cb6`，DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`，便携 zip 1,852,192 字节 SHA256 `154565833f169f6008114e8348a5a78fa53e255dc1813e84d971b3c74d7a12ab`）：单测 202 通过 / 3 ignored（lib 200/3 + bin 2）、clippy release 0 error、release 0 warning、交互测试 87 项全过、selftest 61/61、demo 双向 24MB 100%、轻量模式 433MB→48MB→442MB、exe 冒烟通过（401/200/401、favicon 200、hello 200、版本 1.0.1、干净退出、哈希不变）、日志无敏感明文；进度条专项报告 `.runtime/runs/20261221-2120-progress-ui/report.md`；历史报告：`.runtime/runs/20261220-code-review/`、`.runtime/runs/20261220-webview2-ui/`、`.runtime/runs/20261220-test-find-fix/`；旧版原生界面归档 `D:\Backup\lan-sync-archive-20261221\` |
 
 ### 项目事实
 
 | 项 | 值 |
 |---|---|
 | 源码 | `dev/lansync-rs/src/`（Rust 2021，crate `lansync`）；界面为 WebView2：`webui.rs`（窗口壳 + 轻量模式：关窗 drop WebView2、托盘经 EventLoopProxy 重建）、`assets/index.html|style.css|app.js`（前端，内嵌进 exe）、`web.rs` 静态路由 + 31 个 API、`memguard.rs`（内存守护）；后端同步内核/协议/更新器原样保留 |
-| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 200 项通过 + 3 ignored：lib 197 通过 / 3 ignored + bin 2） |
+| 单测 | `cargo test`（模块内 `#[cfg(test)]`，当前 202 项通过 + 3 ignored：lib 200 通过 / 3 ignored + bin 2） |
 | 构建 | `dev/lansync-rs/scripts/build.ps1` → `dist/lan-sync.exe`、`dist/WebView2Loader.dll`、`dist/SHA256SUMS.txt`（两行）、`dist/lan-sync-portable-<版本>.zip`（含 exe+DLL+校验）；`build.rs` 自动把 `assets/WebView2Loader.dll` 复制到 exe 同目录；**binutils 依赖 mingw 运行库**：`as.exe`/`dlltool.exe` 需要 `libintl-8.dll`、`libzstd.dll`、`libiconv-2.dll`，缺了在链接阶段报 `0xC0000135`，可从 `C:\Program Files\Git\ucrt64\bin` 复制进 `~/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/` |
 | 工具链 | 仅 `x86_64-pc-windows-gnu`；无 MSVC、无 NSIS；SQLite 动态加载 `winsqlite3.dll`，不需要 C 编译器；WebView2 用 `wry 0.37 + tao 0.26`（本机缓存已验证可离线编译，导入库预生成无需 dlltool 动态生成） |
 | 端口 | 产品 `127.0.0.1:8787`、同步 `8788`、发现 `8789`；测试用 `18787/18788/18789` |
@@ -134,7 +134,7 @@ exe 冒烟：拷贝 `dist/lan-sync.exe` → `.runtime/cache/exe-smoke/`，记录
 |---|---|---|
 | P0-01 | 产物完整性 | `lan-sync.exe` + `SHA256SUMS.txt` 齐全且匹配；便携 zip 可解压 |
 | P0-02 | 版本一致 | `Cargo.toml` / `CHANGELOG.md` / `/api/state` 三处一致 |
-| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 195 通过 + 2 ignored：lib 195 通过 / 2 ignored + bin 2） |
+| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 202 通过 + 3 ignored：lib 200 通过 / 3 ignored + bin 2） |
 | P0-04 | 端到端自检 | `selftest` 全 PASS、退出码 0（当前 61 项，含三节点两文件夹并发、共享邀请/拒绝/撤销、空闲日志降噪、回收区恢复后再同步、手动放回（含发起方 A 场景）、同名修改大小不变、3MiB 块协商续传、回收区单条删除/清空） |
 | P0-05 | exe 冒烟 | 版本、401/200、静态/favicon 200、单实例、干净退出、副本哈希不变 |
 | P0-06 | 双节点演示 | `demo --duration 45`：A/B 双向同步；24MB 文件进度到 100% |

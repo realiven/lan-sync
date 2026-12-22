@@ -189,9 +189,16 @@ impl Trash {
 
     /// 清空回收区，返回永久删除的文件数。
     pub fn clear(&self) -> usize {
+        self.clear_with(None)
+    }
+
+    /// 带进度的清空：每删完一个时间戳目录就上报 (已删, 总数)，
+    /// 让界面能显示「正在删除 x/y 个文件」而不是静默等待。
+    pub fn clear_with(&self, on_progress: Option<&dyn Fn(usize, usize)>) -> usize {
         if !self.root.exists() {
             return 0;
         }
+        let total = count_files(&self.root);
         let mut removed = 0;
         let Ok(folders) = fs::read_dir(&self.root) else {
             return 0;
@@ -208,6 +215,9 @@ impl Trash {
                 let stamp_path = stamp.path();
                 if is_real_dir(&stamp_path) {
                     removed += clear_dir(&stamp_path);
+                    if let Some(progress) = on_progress {
+                        progress(removed, total);
+                    }
                 }
             }
             // 只调用非递归 remove_dir：非空目录不会被误删。
@@ -305,6 +315,29 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|meta| meta.file_type().is_dir() && !meta.file_type().is_symlink())
         .unwrap_or(false)
+}
+
+/// 统计目录树里的文件数（只读、不跟随符号链接），用于清空回收区时给出百分比分母。
+fn count_files(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            count += count_files(&path);
+        } else {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// 删除目录下所有文件并清掉空子目录，返回删除的文件数（不跟随符号链接/重解析点）。

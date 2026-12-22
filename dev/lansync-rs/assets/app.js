@@ -5,6 +5,7 @@
 
   // ---------- 全局状态 ----------
   var state = null;
+  var tasks = []; // 通用耗时任务进度（扫描/清空/导出/导入/检查更新），由 SSE task 事件实时更新
   var page = 'home';
   var events = null;
   var themeTouched = false; // 本会话用户是否手动切过主题（避免 SSE 刷新覆盖）
@@ -80,6 +81,47 @@
     wrap.appendChild(el);
     setTimeout(function () { el.classList.add('fade'); setTimeout(function () { el.remove(); }, 320); }, 3400);
   }
+
+  // ---------- 通用任务进度浮层 ----------
+  // 扫描/清空回收区/导出/导入/检查更新这类一次性耗时操作，用右下角浮层实时显示
+  // 阶段+百分比+逐条明细；SSE 的 task 事件直接更新它，不触发整页刷新打断操作。
+  function upsertTask(task) {
+    if (!task || !task.id) return;
+    var idx = -1;
+    for (var i = 0; i < tasks.length; i++) { if (tasks[i].id === task.id) { idx = i; break; } }
+    if (idx >= 0) tasks[idx] = task; else tasks.push(task);
+    if (tasks.length > 6) tasks.splice(0, tasks.length - 6);
+    renderTaskOverlay();
+  }
+  function renderTaskOverlay() {
+    var box = $('#taskOverlay');
+    if (!box) return;
+    // 只显示进行中 + 刚结束（30 秒内由后端保留）的任务，结束后 3 秒前端自动收起。
+    var now = Date.now() / 1000;
+    var visible = tasks.filter(function (t) {
+      if (t.state === 'running') return true;
+      var end = Number(t.finished_at) || 0;
+      return end > 0 && now - end < 30;
+    });
+    if (!visible.length) { box.innerHTML = ''; return; }
+    box.innerHTML = visible.map(function (t) {
+      var stateCls = t.state === 'failed' ? 'failed' : (t.state === 'done' ? 'done' : '');
+      var stateTxt = t.state === 'failed' ? '失败' : (t.state === 'done' ? '完成' : '进行中');
+      var pct = Math.max(0, Math.min(100, Number(t.percent) || 0));
+      var detail = t.detail || t.phase || '';
+      var logs = (t.details || []).slice(-4).map(function (d) { return '<div>· ' + esc(d) + '</div>'; }).join('');
+      return '<div class="task-card ' + stateCls + '">' +
+        '<div class="task-head"><span>' + esc(t.name || '任务') + '</span><span class="task-state">' + stateTxt + '</span></div>' +
+        '<div class="task-phase">' + esc(t.phase || '') + '</div>' +
+        '<div class="progress"><i style="width:' + pct + '%"></i></div>' +
+        (detail ? '<div class="task-detail">' + esc(detail) + ' · ' + Math.round(pct) + '%' + '</div>' : '') +
+        (t.error ? '<div class="task-detail" style="color:var(--danger)">' + esc(t.error) + '</div>' : '') +
+        (logs ? '<div class="task-log">' + logs + '</div>' : '') +
+        '</div>';
+    }).join('');
+  }
+  // 定时重绘：结束后 30 秒由下方过滤自动收起，进行中的任务百分比靠 SSE 事件刷新。
+  setInterval(renderTaskOverlay, 1000);
 
   // ---------- 弹窗 ----------
   function modal(title, bodyHtml, footHtml) {
@@ -186,7 +228,7 @@
 
     // 实时传输条目
     var items = state.items || [];
-    var activeItems = items.filter(function (it) { return ['queued', 'transferring', 'hashing', 'scanning'].indexOf(it.status) >= 0; });
+    var activeItems = items.filter(function (it) { return ['queued', 'transferring', 'hashing', 'verifying', 'scanning'].indexOf(it.status) >= 0; });
     if (activeItems.length) {
       html += '<div class="card" style="margin-top:16px"><div class="card-title">正在传输</div><div class="list">' +
         activeItems.slice(0, 12).map(function (it) {
@@ -600,7 +642,9 @@
       '<div id="updateResult" style="margin-top:16px"></div>' +
       '<div id="updateJob" style="margin-top:8px"></div></div>';
 
-    if (job && job.state && job.state !== 'done') {
+    // 后端 update_job 字段是 running/phase/detail/details/percent/ok/error，
+    // 早期版本误读 state/step 导致条件恒假、进度条从未显示。按真实字段判断与渲染。
+    if (job && (job.running || (job.percent != null && job.percent < 100 && !job.ok))) {
       html += jobHtml(job);
     }
     $('#pageBody').innerHTML = html;
@@ -649,10 +693,18 @@
     };
   }
   function jobHtml(job) {
-    var pct = job.percent || 0;
-    return '<div class="card" style="margin-top:16px"><div class="card-title">更新进度 <span class="card-sub">' + esc(job.state || '') + '</span></div>' +
+    var pct = Number(job.percent) || 0;
+    var phase = job.phase || job.detail || '';
+    var details = job.details || [];
+    var logs = details.slice(-6).map(function (d) { return '<div>· ' + esc(d) + '</div>'; }).join('');
+    var stateTxt = job.ok ? '已完成' : (job.running ? '进行中' : (job.error ? '失败' : ''));
+    var bytes = (job.total ? fmtSize(job.downloaded) + ' / ' + fmtSize(job.total) : '');
+    return '<div class="card" style="margin-top:16px"><div class="card-title">更新进度 <span class="card-sub">' + esc(stateTxt) + '</span></div>' +
       '<div class="progress"><i style="width:' + Math.max(0, Math.min(100, pct)) + '%"></i></div>' +
-      '<div class="hint" style="margin-top:8px">' + esc(job.step || '') + ' · ' + pct + '%' + (job.error ? ' · <span style="color:var(--danger)">' + esc(job.error) + '</span>' : '') + '</div></div>';
+      '<div class="hint" style="margin-top:8px">' + esc(phase) + ' · ' + Math.round(pct) + '%' +
+      (bytes ? ' · ' + bytes : '') +
+      (job.error ? ' · <span style="color:var(--danger)">' + esc(job.error) + '</span>' : '') + '</div>' +
+      (logs ? '<div class="task-log" style="margin-top:8px">' + logs + '</div>' : '') + '</div>';
   }
 
   // ---------- 渲染分发 ----------
@@ -687,6 +739,11 @@
     try {
       var j = await api('/api/state');
       state = j.state;
+      // 任务进度：首屏/刷新时用快照补齐（SSE 事件负责实时推送）。
+      if (state.tasks) {
+        tasks = state.tasks.slice();
+        renderTaskOverlay();
+      }
       // 后端 config.theme 是持久化的主题设置：启动时以它为准（仅当用户本会话
       // 没手动切过主题），修复「后端存深色但界面显示系统浅色」的不一致。
       if (!themeTouched && state.config && state.config.theme) {
@@ -711,6 +768,13 @@
       // 'log' 不触发全页刷新：日志变化频繁，重建整页会打断用户输入/操作。
       ['folders', 'peers', 'stats', 'items', 'items_remove', 'shares', 'share_offer', 'update', 'update_job', 'overflow'].forEach(function (name) {
         events.addEventListener(name, scheduleRefresh);
+      });
+      // task 事件只更新右下角进度浮层，不重建页面（避免打断正在填写的表单/弹窗）。
+      events.addEventListener('task', function (e) {
+        try {
+          var t = JSON.parse(e.data).task;
+          if (t) upsertTask(t);
+        } catch (_) {}
       });
     } catch (_) {}
   }

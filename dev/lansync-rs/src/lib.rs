@@ -38,6 +38,7 @@ pub mod service_windows;
 pub mod shortcut;
 pub mod sqlite;
 pub mod store;
+pub mod task_progress;
 pub mod testbed;
 pub mod transfer;
 pub mod trash;

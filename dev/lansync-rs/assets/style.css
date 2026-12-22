@@ -297,6 +297,25 @@ button { cursor: pointer; }
 .toast.fade { opacity: 0; transform: translateX(12px); transition: .3s; }
 @keyframes slidein { from { transform: translateX(16px); opacity: 0; } }
 
+/* ---------- 通用任务进度浮层（扫描/清空/导出/导入/检查更新） ---------- */
+.task-overlay { position: fixed; right: 22px; bottom: 92px; z-index: 89; display: flex; flex-direction: column; gap: 10px; width: min(380px, calc(100vw - 44px)); pointer-events: none; }
+.task-card {
+  pointer-events: auto; background: var(--surface); border: 1px solid var(--border);
+  border-left: 3px solid var(--info); border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: 12px 14px; animation: slidein .2s ease-out;
+}
+.task-card.done { border-left-color: var(--success); }
+.task-card.failed { border-left-color: var(--danger); }
+.task-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 650; }
+.task-head .task-state { font-size: 11px; font-weight: 600; color: var(--muted); }
+.task-card.done .task-state { color: var(--success); }
+.task-card.failed .task-state { color: var(--danger); }
+.task-phase { font-size: 11px; color: var(--muted); margin-top: 3px; }
+.task-card .progress { margin-top: 8px; }
+.task-detail { font-size: 11px; color: var(--text-3); margin-top: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-log { margin-top: 6px; max-height: 76px; overflow: hidden; font-size: 10px; line-height: 1.5; color: var(--text-3); font-family: ui-monospace, Consolas, monospace; }
+.task-log div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* ---------- 响应式 ---------- */
 @media (max-width: 900px) {
   .app { grid-template-columns: 68px 1fr; }
