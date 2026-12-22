@@ -727,11 +727,24 @@ pub fn server_handshake(
     writer: &mut FrameWriter,
     params: HandshakeParams<'_>,
 ) -> ProtocolResult<PeerInfo> {
+    server_handshake_with_first(reader, writer, params, None)
+}
+
+/// 与 server_handshake 相同，但允许调用方先读入首帧并分流（配对请求 vs 常规同步握手）。
+pub fn server_handshake_with_first(
+    reader: &mut FrameReader,
+    writer: &mut FrameWriter,
+    params: HandshakeParams<'_>,
+    first_frame: Option<Value>,
+) -> ProtocolResult<PeerInfo> {
     reader.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     reader.set_max_frame(HANDSHAKE_MAX_FRAME);
     reader.set_deadline(Some(Instant::now() + HANDSHAKE_TIMEOUT));
     writer.set_write_timeout(HANDSHAKE_TIMEOUT)?;
-    let hello = reader.read_json()?;
+    let hello = match first_frame {
+        Some(value) => value,
+        None => reader.read_json()?,
+    };
     if get_str(&hello, "type") != "hello" {
         let _ = writer.write_json(&json!({"type": "error", "message": "expected hello"}), false);
         return Err(ProtocolError::Protocol("expected hello".to_string()));

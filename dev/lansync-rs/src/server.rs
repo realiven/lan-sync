@@ -13,8 +13,10 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 
 use crate::engine::{SyncHost, SyncSession};
+use crate::pairing::{build_received, PAIR_ACCEPT, PAIR_REJECT, PAIR_REQUEST};
 use crate::protocol::{
-    server_handshake, FrameReader, FrameWriter, HandshakeParams, ProtocolError,
+    get_str, server_handshake_with_first, FrameReader, FrameWriter, HandshakeParams,
+    ProtocolError, HANDSHAKE_MAX_FRAME, HANDSHAKE_TIMEOUT,
 };
 
 /// 同时处理的同步连接上限（正常局域网设备远小于该值，留足余量）。
@@ -184,6 +186,37 @@ impl SyncServer {
     }
 }
 
+/// 未认证连接失败做每 IP 节流：扫描/暴力尝试不再每个连接刷一条 WARNING 日志。
+fn log_handshake_failure(
+    host: &Arc<dyn SyncHost>,
+    address: &str,
+    recent_failures: &Arc<Mutex<HashMap<IpAddr, std::time::Instant>>>,
+    message: &str,
+) {
+    let ip_key = address.parse::<IpAddr>().ok();
+    let should_log = {
+        let mut map = recent_failures.lock().unwrap();
+        match ip_key.and_then(|ip| map.get(&ip).copied()) {
+            Some(last) if last.elapsed() < Duration::from_secs(60) => false,
+            _ => {
+                if let Some(ip) = ip_key {
+                    map.insert(ip, std::time::Instant::now());
+                }
+                if map.len() > 256 {
+                    map.retain(|_, at| at.elapsed() < Duration::from_secs(600));
+                }
+                true
+            }
+        }
+    };
+    if should_log {
+        host.log(
+            "WARNING",
+            &format!("拒绝来自 {} 的连接: {message}", if address.is_empty() { "?" } else { address }),
+        );
+    }
+}
+
 fn handle_connection(
     host: Arc<dyn SyncHost>,
     stream: TcpStream,
@@ -217,6 +250,38 @@ fn handle_connection(
             return;
         }
     };
+    // 先读首帧分流：配对请求/确认不进入常规同步握手（也不需要计算目录摘要），
+    // 其余帧原样交给 server_handshake_with_first。
+    let _ = reader.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    reader.set_max_frame(HANDSHAKE_MAX_FRAME);
+    let first_frame = match reader.read_json() {
+        Ok(value) => value,
+        Err(err) => {
+            log_handshake_failure(&host, &address, &recent_failures, &err.to_string());
+            return;
+        }
+    };
+    let first_type = get_str(&first_frame, "type");
+    if first_type == PAIR_REQUEST {
+        let ok = host.on_pair_request(&first_frame, &address);
+        let reply = if ok {
+            build_received(&get_str(&first_frame, "request_id"))
+        } else {
+            serde_json::json!({"type": PAIR_REJECT, "message": "配对请求无效或已过期"})
+        };
+        let _ = writer.write_json(&reply, false);
+        return;
+    }
+    if first_type == PAIR_ACCEPT {
+        let ok = host.on_pair_accept(&first_frame, &address);
+        let reply = if ok {
+            serde_json::json!({"type": "pair_ack"})
+        } else {
+            serde_json::json!({"type": PAIR_REJECT, "message": "配对确认无效或已过期"})
+        };
+        let _ = writer.write_json(&reply, false);
+        return;
+    }
     let digests: HashMap<String, String> = cfg
         .folders
         .iter()
@@ -238,7 +303,7 @@ fn handle_connection(
                 .map(|buckets| (folder.id.clone(), buckets))
         })
         .collect();
-    let peer = match server_handshake(
+    let peer = match server_handshake_with_first(
         &mut reader,
         &mut writer,
         HandshakeParams {
@@ -252,6 +317,7 @@ fn handle_connection(
             sync_port: cfg.sync_port,
             address: &address,
         },
+        Some(first_frame),
     ) {
         Ok(peer) => peer,
         Err(err) => {
@@ -259,29 +325,7 @@ fn handle_connection(
                 ProtocolError::Auth(msg) | ProtocolError::Protocol(msg) => msg,
                 other => other.to_string(),
             };
-            // 未认证握手失败做每 IP 节流：扫描/暴力尝试不再每个连接刷一条 WARNING 日志。
-            let ip_key = address.parse::<IpAddr>().ok();
-            let should_log = {
-                let mut map = recent_failures.lock().unwrap();
-                match ip_key.and_then(|ip| map.get(&ip).copied()) {
-                    Some(last) if last.elapsed() < Duration::from_secs(60) => false,
-                    _ => {
-                        if let Some(ip) = ip_key {
-                            map.insert(ip, std::time::Instant::now());
-                        }
-                        if map.len() > 256 {
-                            map.retain(|_, at| at.elapsed() < Duration::from_secs(600));
-                        }
-                        true
-                    }
-                }
-            };
-            if should_log {
-                host.log(
-                    "WARNING",
-                    &format!("拒绝来自 {} 的连接: {message}", if address.is_empty() { "?" } else { &address }),
-                );
-            }
+            log_handshake_failure(&host, &address, &recent_failures, &message);
             return;
         }
     };

@@ -27,6 +27,7 @@ pub mod memguard;
 // 只留 native_theme（设置系统标题栏深浅色）与 window（HWND 桥，供托盘唤回）。
 pub mod native_theme;
 pub mod orchestrator;
+pub mod pairing;
 pub mod pool;
 pub mod progress;
 pub mod protocol;

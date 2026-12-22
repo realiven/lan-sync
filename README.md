@@ -3,16 +3,16 @@
 Rust 实现的局域网双向文件夹同步工具。**现代 WebView2 界面**（内嵌独立桌面窗口，卡片式布局、深浅色主题、实时进度，界面好看且操作直观），同步引擎、SQLite 台账、UDP 发现、托盘、Windows 服务、自动更新全部由 Rust 实现。
 
 - 仓库：`realiven/lan-sync`
-- 版本：`1.0.8`
+- 版本：`1.0.9`
 - 平台：Windows 10/11 x64（需系统自带 WebView2 运行时，Win10 1803+/Win11 通常已内置；无需 .NET/VC++）
-- 下载：https://github.com/realiven/lan-sync/releases/tag/v1.0.8
+- 下载：https://github.com/realiven/lan-sync/releases/tag/v1.0.9
 
 > 便携包需与 `lan-sync.exe` 放在一起保留 `WebView2Loader.dll`，否则界面无法启动（程序会自动回退到系统浏览器）。
 
 ## 5 分钟上手
 
-1. 解压 `lan-sync-portable-1.0.8.zip`（确保 `lan-sync.exe` 与 `WebView2Loader.dll` 在同一目录），双击 `lan-sync.exe`，数据只放在程序目录 `data\`。
-2. 任意一台 → 左侧「设置」→ 填相同的配对码（可点「生成」自动生成一个，再点「复制」发给其他台）；在「设置」里可改设备名、主题、同步参数。
+1. 解压 `lan-sync-portable-1.0.9.zip`（确保 `lan-sync.exe` 与 `WebView2Loader.dll` 在同一目录），双击 `lan-sync.exe`，数据只放在程序目录 `data\`。
+2. 两台电脑都装好后，打开左侧「设备与共享」：同一局域网内的 LanSync 会自动出现在「已发现设备」里；点「配对」，另一台核对设备名后点「确定」即可，不用填 IP 或配对码（配对码全程加密传输）。可在「设置」里改设备名、主题、同步参数。
 3. 左侧「共享文件夹」→「＋ 添加文件夹」选择要共享的目录 → 勾选要授权的设备；另一台在「设备与共享」的「共享邀请」里选择本地目录接受。
 4. 连上的设备会出现在「设备与共享」里，文件自动双向同步；冲突会生成「冲突副本」，删除会进「回收区」可恢复。所有操作都在左侧导航切换页面完成。
 

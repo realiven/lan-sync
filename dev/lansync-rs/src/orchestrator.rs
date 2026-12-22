@@ -16,14 +16,15 @@ use serde_json::{json, Value};
 use crate::appupdate::{self, ApplyParams};
 use crate::config::{Config, FolderConfig, ShareNotice, ShareOffer};
 use crate::conn::ConnectionRegistry;
-use crate::identity::normalize_folder_id;
+use crate::identity::{new_cluster_secret, normalize_folder_id};
 use crate::dialer::Dialer;
 use crate::discovery::DiscoveryService;
 use crate::engine::{SessionConfig, SessionStats, SyncHost};
 use crate::ignore::{read_ignore_file, IgnoreMatcher};
 use crate::logging::{self, Level};
+use crate::pairing::{self, PairRequest};
 use crate::progress::{EventBus, ItemManager};
-use crate::protocol::PeerInfo;
+use crate::protocol::{get_str, FrameReader, FrameWriter, PeerInfo, HANDSHAKE_MAX_FRAME};
 use crate::scanner::{manifest_as_records, mtime_ns, scan_folder, ScanResult};
 use crate::server::SyncServer;
 use crate::store::Store;
@@ -129,20 +130,25 @@ impl Default for Wake {
 struct PeerRuntime {
     device_id: String,
     name: String,
+    /// 对端在免密发现宣告里广播的 ECDSA 公钥；用于配对请求验签与 ECDH 加密。
+    device_pub: String,
     address: String,
     port: i64,
     folders: Vec<String>,
+    /// 最近一次发现/握手看到对端的时间（含未配对的发现线索）。
     last_seen: f64,
+    /// 最近一次成功握手或会话活动时间；只有配对成功才更新，发现线索不会算在线。
     connected_at: f64,
+    /// 最近一次成功签名握手的时间，用于区分「已发现」与「已配对」。
+    handshake_at: f64,
     /// 最近一次握手协商出的协议版本（1 = 仅文件，2 = 含目录清单）。
     protocol: i64,
 }
 
 impl PeerRuntime {
-    /// 仅按时间窗口判断（最近握手/会话活动 90 秒内）。是否“当前正在会话”
-    /// 由调用方结合 `State::sessions` 判断，见 `peer_is_online`。
+    /// 仅按握手/会话活动时间判断在线；发现线索（last_seen）不算在线。
     fn online(&self) -> bool {
-        now_secs() - self.last_seen.max(self.connected_at) < ONLINE_WINDOW
+        now_secs() - self.connected_at < ONLINE_WINDOW
     }
 
     fn public(&self, online: bool) -> Value {
@@ -153,10 +159,22 @@ impl PeerRuntime {
             "port": self.port,
             "folders": self.folders,
             "online": online,
+            "paired": self.handshake_at > 0.0,
+            "discovered": self.last_seen > 0.0,
             "last_seen": self.last_seen,
             "protocol": self.protocol,
         })
     }
+}
+
+#[derive(Clone, Debug)]
+struct SentPair {
+    request_id: String,
+    device_id: String,
+    device_name: String,
+    /// 仅本机内存保存，等对方点「确定」回签确认后写入配置；绝不出 API/日志。
+    secret: String,
+    created_at: f64,
 }
 
 /// 对端是否在线：最近握手/会话活动在 90 秒窗口内，**或**当前正与该对端
@@ -194,6 +212,12 @@ struct State {
     peers: HashMap<String, PeerRuntime>,
     sessions: HashSet<String>,
     peer_errors: HashMap<String, String>,
+    /// 其他设备发来的待确认配对请求（secret 仅在内存中，API 不返回）。
+    pair_requests: Vec<PairRequest>,
+    /// 本机已发出、等待对方点「确定」的配对请求。
+    sent_pair_requests: Vec<SentPair>,
+    /// 已受理过的 request_id → 受理时间，防重放。
+    seen_pair_requests: HashMap<String, f64>,
     scan_state: HashMap<String, ScanState>,
     missing_seen: HashMap<String, HashSet<String>>,
     missing_dirs_seen: HashMap<String, HashSet<String>>,
@@ -279,6 +303,7 @@ impl Orchestrator {
                 PeerRuntime {
                     device_id: peer.device_id,
                     name: display_name,
+                    device_pub: String::new(),
                     address: peer.address,
                     port: if peer.sync_port > 0 {
                         peer.sync_port
@@ -288,6 +313,7 @@ impl Orchestrator {
                     folders: Vec::new(),
                     last_seen: peer.last_seen,
                     connected_at: 0.0,
+                    handshake_at: 0.0,
                     // 磁盘只记录对端身份，不知道版本；等首次握手后刷新。
                     protocol: crate::protocol::PROTOCOL_VERSION,
                 },
@@ -329,6 +355,9 @@ impl Orchestrator {
                 peers,
                 sessions: HashSet::new(),
                 peer_errors: HashMap::new(),
+                pair_requests: Vec::new(),
+                sent_pair_requests: Vec::new(),
+                seen_pair_requests: HashMap::new(),
                 scan_state,
                 missing_seen: HashMap::new(),
                 missing_dirs_seen: HashMap::new(),
@@ -762,39 +791,21 @@ impl Orchestrator {
         }
         self.publish_folders(false);
         let matcher = self.matcher_for(folder);
-        // 扫描可能跑几秒（首扫/大目录）：从建任务起就实时推阶段与文件计数，
-        // 不再让「扫描中」只有一个静态药丸、用户误以为卡死。
-        let task_id = self
-            .tasks
-            .begin(&format!("扫描 {}", folder.name), "正在枚举文件");
-        let tasks = Arc::clone(&self.tasks);
-        let tid = task_id.clone();
-        let on_progress = move |done: usize, total: usize| {
-            let pct = if total > 0 {
-                done as f64 * 100.0 / total as f64
-            } else {
-                0.0
-            };
-            tasks.set(
-                &tid,
-                "正在计算文件指纹",
-                pct,
-                &format!("已扫描 {done}/{total} 个文件"),
-            );
-        };
+        // 后台例行扫描每天/每几秒都会跑，不弹右下角任务卡片：
+        // 否则 5670 文件的目录每扫一次就冒一张「扫描/枚举文件」卡片，反复打扰用户。
+        // 用户主动触发的耗时操作仍走 TaskManager 实时进度。
         let result = scan_folder(
             &self.store,
             folder,
             &matcher,
             &self.scan_cancel,
             4,
-            Some(&on_progress),
+            None,
         );
         let result = match result {
             Ok(result) => result,
             Err(err) => {
                 let message = err.to_string();
-                self.tasks.finish(&task_id, &message);
                 let should_log = {
                     let mut state = self.state.lock().unwrap();
                     let scan = state.scan_state.entry(folder.id.clone()).or_default();
@@ -889,7 +900,6 @@ impl Orchestrator {
             self.wake.notify();
         }
         self.publish_folders(false);
-        self.tasks.finish(&task_id, "");
         Ok(result)
     }
 
@@ -1203,6 +1213,44 @@ impl Orchestrator {
         out
     }
 
+    /// 待确认的配对请求视图：绝不返回解密出的 secret。
+    fn pair_requests_view(&self) -> Vec<Value> {
+        let now = now_secs();
+        let state = self.state.lock().unwrap();
+        state
+            .pair_requests
+            .iter()
+            .filter(|r| now - r.created_at <= pairing::PAIR_REQUEST_TTL)
+            .map(|r| {
+                json!({
+                    "request_id": r.request_id,
+                    "device_id": r.device_id,
+                    "device_name": r.device_name,
+                    "address": r.address,
+                    "created_at": r.created_at,
+                })
+            })
+            .collect()
+    }
+
+    fn sent_pair_requests_view(&self) -> Vec<Value> {
+        let now = now_secs();
+        let state = self.state.lock().unwrap();
+        state
+            .sent_pair_requests
+            .iter()
+            .filter(|r| now - r.created_at <= pairing::PAIR_REQUEST_TTL)
+            .map(|r| {
+                json!({
+                    "request_id": r.request_id,
+                    "device_id": r.device_id,
+                    "device_name": r.device_name,
+                    "created_at": r.created_at,
+                })
+            })
+            .collect()
+    }
+
     pub fn snapshot(&self) -> Value {
         let (device_id, device_name, public_config, sync_port, started_at, sessions) = {
             let cfg = self.cfg.read().unwrap();
@@ -1247,6 +1295,8 @@ impl Orchestrator {
             "folders": self.folder_views(),
             "share_offers": self.share_offers(),
             "peers": self.peers_view(),
+            "pair_requests": self.pair_requests_view(),
+            "sent_pair_requests": self.sent_pair_requests_view(),
             "stats": self.items.stats(),
             "items": self.items.snapshot(),
             "tasks": self.tasks.snapshot(),
@@ -2043,6 +2093,197 @@ impl Orchestrator {
         cfg.manual_peers.retain(|item| item != entry);
         cfg.save()?;
         Ok(cfg.manual_peers.clone())
+    }
+
+    /// 向指定对端同步端口发一帧配对消息并读取回执。
+    fn send_pair_frame(&self, address: &str, port: i64, frame: &Value) -> Result<Value> {
+        let stream = crate::server::connect_with_timeout(address, port, Duration::from_secs(4))?;
+        let _guard = self.register_connection(&stream);
+        let read_stream = stream.try_clone()?;
+        let mut reader = FrameReader::new(read_stream)?;
+        reader.set_read_timeout(Some(Duration::from_secs(8)))?;
+        reader.set_max_frame(HANDSHAKE_MAX_FRAME);
+        let mut writer = FrameWriter::new(stream)?;
+        writer.write_json(frame, false)?;
+        Ok(reader.read_json()?)
+    }
+
+    /// 配对成功后切换本机配对码、记录对端地址并立刻重启发现服务。
+    fn apply_pair_secret(
+        &self,
+        secret: &str,
+        peer_id: &str,
+        address: &str,
+        port: i64,
+        peer_name: &str,
+    ) -> Result<()> {
+        {
+            let mut cfg = self.cfg.write().unwrap();
+            cfg.cluster_secret = secret.to_string();
+            if !address.is_empty() && port > 0 {
+                let entry = format_peer_address(address, port);
+                if !cfg.manual_peers.contains(&entry) {
+                    cfg.manual_peers.push(entry);
+                }
+            }
+            cfg.save()?;
+        }
+        if self.enable_discovery.load(Ordering::SeqCst) {
+            if let Some(discovery) = self.discovery.lock().unwrap().take() {
+                discovery.stop();
+            }
+            let host: Arc<dyn SyncHost> = unsafe { self.arc_self() };
+            let discovery = DiscoveryService::new();
+            match discovery.start(host) {
+                Ok(_) => {
+                    discovery.announce_now();
+                    *self.discovery.lock().unwrap() = Some(discovery);
+                }
+                Err(err) => self.log("WARNING", &format!("配对后重启发现服务失败：{err}")),
+            }
+        }
+        self.wake.notify();
+        self.publish_peers(true);
+        self.log("INFO", &format!("配对成功：{peer_name}"));
+        self.bus.publish(json!({"type": "paired", "device_name": peer_name}));
+        let _ = peer_id;
+        Ok(())
+    }
+
+    /// A 点「配对」：用 B 的公钥做 ECDH 加密后发送签名配对请求，等 B 人工点「确定」。
+    pub fn request_pair(self: &Arc<Self>, device_id: &str) -> Result<Value> {
+        let (address, port, device_pub, name) = {
+            let state = self.state.lock().unwrap();
+            let Some(rt) = state.peers.get(device_id) else {
+                return Err(anyhow!("尚未发现该设备，请稍候再试"));
+            };
+            (
+                rt.address.clone(),
+                rt.port,
+                rt.device_pub.clone(),
+                rt.name.clone(),
+            )
+        };
+        if address.is_empty() || port <= 0 {
+            return Err(anyhow!("设备地址无效，请稍候再试"));
+        }
+        if device_pub.is_empty() {
+            return Err(anyhow!("尚未收到该设备的公钥，请稍候再试"));
+        }
+        let secret = new_cluster_secret();
+        let frame = pairing::build_request(&self.session_config(), device_id, &device_pub, &secret)
+            .map_err(|err| anyhow!(err))?;
+        let request_id = get_str(&frame, "request_id").to_string();
+        {
+            let mut state = self.state.lock().unwrap();
+            let now = now_secs();
+            state
+                .sent_pair_requests
+                .retain(|r| now - r.created_at <= pairing::PAIR_REQUEST_TTL);
+            state.sent_pair_requests.push(SentPair {
+                request_id: request_id.clone(),
+                device_id: device_id.to_string(),
+                device_name: name.clone(),
+                secret,
+                created_at: now,
+            });
+        }
+        let this = Arc::clone(self);
+        let tid_for_thread = request_id.clone();
+        let name_for_thread = name.clone();
+        std::thread::Builder::new()
+            .name("lansync-pair-request".into())
+            .spawn(move || match this.send_pair_frame(&address, port, &frame) {
+                Ok(reply) => {
+                    let kind = get_str(&reply, "type");
+                    if kind == pairing::PAIR_ACCEPT {
+                        this.on_pair_accept(&reply, &address);
+                    } else if kind == pairing::PAIR_REJECT {
+                        this.state.lock().unwrap().sent_pair_requests.retain(|r| {
+                            r.request_id != tid_for_thread
+                        });
+                        this.log("WARNING", &format!("对方未同意配对：{name_for_thread}"));
+                        this.bus.publish(json!({"type": "pair_rejected", "device_name": name_for_thread}));
+                    }
+                }
+                Err(err) => {
+                    this.state.lock().unwrap().sent_pair_requests.retain(|r| {
+                        r.request_id != tid_for_thread
+                    });
+                    this.log("WARNING", &format!("发送配对请求失败（{name_for_thread}）：{err}"));
+                    this.bus.publish(json!({"type": "pair_rejected", "device_name": name_for_thread}));
+                }
+            })?;
+        self.bus.publish(json!({
+            "type": "pair_request_sent",
+            "request_id": request_id,
+            "device_name": name,
+        }));
+        Ok(json!({"ok": true, "request_id": request_id, "device_name": name}))
+    }
+
+    /// B 点「确定」：写入解密出的配对码并回签确认帧给 A。
+    pub fn accept_pair(self: &Arc<Self>, request_id: &str) -> Result<Value> {
+        let req = {
+            let mut state = self.state.lock().unwrap();
+            let now = now_secs();
+            state
+                .pair_requests
+                .retain(|r| now - r.created_at <= pairing::PAIR_REQUEST_TTL);
+            let pos = state
+                .pair_requests
+                .iter()
+                .position(|r| r.request_id == request_id)
+                .ok_or_else(|| anyhow!("配对请求不存在或已过期"))?;
+            state.pair_requests.remove(pos)
+        };
+        self.apply_pair_secret(
+            &req.secret,
+            &req.device_id,
+            &req.address,
+            req.sync_port,
+            &req.device_name,
+        )?;
+        let frame = pairing::build_accept(&self.session_config(), &req.request_id)
+            .map_err(|err| anyhow!(err))?;
+        let this = Arc::clone(self);
+        let address = req.address.clone();
+        let port = req.sync_port;
+        std::thread::Builder::new()
+            .name("lansync-pair-accept".into())
+            .spawn(move || {
+                if let Err(err) = this.send_pair_frame(&address, port, &frame) {
+                    this.log(
+                        "WARNING",
+                        &format!("回传配对确认失败（本机配对码已生效，可稍后自动连接）：{err}"),
+                    );
+                }
+            })?;
+        Ok(json!({"ok": true, "device_name": req.device_name}))
+    }
+
+    /// B 点「忽略」：丢弃待确认请求并告知 A。
+    pub fn reject_pair(self: &Arc<Self>, request_id: &str) -> Result<Value> {
+        let (address, port) = {
+            let mut state = self.state.lock().unwrap();
+            let pos = state
+                .pair_requests
+                .iter()
+                .position(|r| r.request_id == request_id)
+                .ok_or_else(|| anyhow!("配对请求不存在或已过期"))?;
+            let req = state.pair_requests.remove(pos);
+            (req.address, req.sync_port)
+        };
+        let frame = json!({"type": pairing::PAIR_REJECT, "request_id": request_id});
+        let this = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("lansync-pair-reject".into())
+            .spawn(move || {
+                if port > 0 && !address.is_empty() {
+                    let _ = this.send_pair_frame(&address, port, &frame);
+                }
+            })?;
+        Ok(json!({"ok": true}))
     }
 
     pub fn sync_now(&self, folder_id: Option<&str>) {
@@ -3162,6 +3403,14 @@ impl SyncHost for Orchestrator {
                 .unwrap_or(false)
         };
         self.note_peer(peer, Some(address));
+        {
+            let now = now_secs();
+            let mut state = self.state.lock().unwrap();
+            if let Some(runtime) = state.peers.get_mut(&peer.device_id) {
+                runtime.connected_at = now;
+                runtime.handshake_at = now;
+            }
+        }
         if !was_online {
             self.log(
                 "INFO",
@@ -3184,15 +3433,21 @@ impl SyncHost for Orchestrator {
                 PeerRuntime {
                     device_id: peer.device_id.clone(),
                     name: peer.device_name.clone(),
+                    device_pub: peer.device_pub.clone(),
                     address: peer.address.clone(),
                     port: peer.sync_port,
                     folders: Vec::new(),
                     last_seen: 0.0,
                     connected_at: 0.0,
+                    handshake_at: 0.0,
                     protocol: peer.protocol,
                 }
             });
             let mut changed = !existed;
+            if !peer.device_pub.is_empty() && runtime.device_pub != peer.device_pub {
+                runtime.device_pub = peer.device_pub.clone();
+                changed = true;
+            }
             if !peer.device_name.is_empty() && runtime.name != peer.device_name {
                 runtime.name = peer.device_name.clone();
                 changed = true;
@@ -3327,6 +3582,11 @@ impl SyncHost for Orchestrator {
             if peer.device_id.is_empty() || peer.address.is_empty() {
                 continue;
             }
+            // 免密发现到的陌生设备只是「配对候选」：在用户点确定、首次签名握手成功前
+            // 不主动拨号，避免配对码尚未协商时两侧反复握手失败刷日志。
+            if peer.handshake_at <= 0.0 {
+                continue;
+            }
             // 已知对端即使超过 120 秒没握手也要继续拨号：发现被禁用/被防火墙
             // 拦掉时，握手是唯一会刷新 last_seen 的途径，按 last_seen 跳过会让
             // 重启或断网 >120 秒后的对端永远不再重连。重试节奏交给拨号器的
@@ -3353,6 +3613,94 @@ impl SyncHost for Orchestrator {
             state.peer_errors.remove(key);
         } else {
             state.peer_errors.insert(key.to_string(), message.to_string());
+        }
+    }
+
+    fn on_pair_request(&self, frame: &Value, address: &str) -> bool {
+        let peer_id = get_str(frame, "device_id");
+        let pub_hex = {
+            let state = self.state.lock().unwrap();
+            state
+                .peers
+                .get(&peer_id)
+                .map(|r| r.device_pub.clone())
+                .unwrap_or_default()
+        };
+        if pub_hex.is_empty() {
+            // 发现广播可能丢失/迟到：允许请求自带公钥验签，仍须本端人工点「确定」。
+            self.log("INFO", &format!("收到配对请求（{}），暂未缓存对方公钥，改用请求自带公钥验签", address));
+        }
+        let req = match pairing::parse_request(frame, &self.session_config(), &pub_hex, address) {
+            Ok(req) => req,
+            Err(err) => {
+                self.log("WARNING", &format!("拒绝无效配对请求（{}）：{err}", address));
+                return false;
+            }
+        };
+        let now = now_secs();
+        {
+            let mut state = self.state.lock().unwrap();
+            state
+                .seen_pair_requests
+                .retain(|_, at| now - *at <= pairing::PAIR_REQUEST_TTL);
+            if state.seen_pair_requests.contains_key(&req.request_id) {
+                return false;
+            }
+            state
+                .pair_requests
+                .retain(|r| now - r.created_at <= pairing::PAIR_REQUEST_TTL);
+            if state.pair_requests.len() >= 10 {
+                return false;
+            }
+            state
+                .seen_pair_requests
+                .insert(req.request_id.clone(), now);
+            state.pair_requests.push(req);
+        }
+        self.bus.publish(json!({"type": "pair_request"}));
+        true
+    }
+
+    fn on_pair_accept(&self, frame: &Value, address: &str) -> bool {
+        let request_id = get_str(frame, "request_id");
+        let (sent, pub_hex) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(pos) = state
+                .sent_pair_requests
+                .iter()
+                .position(|r| r.request_id == request_id)
+            else {
+                return false;
+            };
+            let sent = state.sent_pair_requests.remove(pos);
+            let pub_hex = state
+                .peers
+                .get(&sent.device_id)
+                .map(|r| r.device_pub.clone())
+                .unwrap_or_default();
+            (sent, pub_hex)
+        };
+        match pairing::parse_accept(frame, &sent.request_id, &pub_hex) {
+            Ok((id, name)) if id == sent.device_id => {
+                let port = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .peers
+                    .get(&id)
+                    .map(|r| r.port)
+                    .unwrap_or(0);
+                if let Err(err) = self.apply_pair_secret(&sent.secret, &id, address, port, &name) {
+                    self.log("WARNING", &format!("应用配对结果失败：{err}"));
+                    return false;
+                }
+                true
+            }
+            Ok(_) => false,
+            Err(err) => {
+                self.log("WARNING", &format!("拒绝无效配对确认：{err}"));
+                false
+            }
         }
     }
 }

@@ -211,7 +211,7 @@ fn dial(
             host.note_peer(&peer, Some(address));
             return Ok(());
         }
-        host.note_peer(&peer, Some(address));
+        host.accept_peer(&peer, address);
         host.note_peer_error(key, "");
         if !host.begin_session(&peer.device_id) {
             // 对端正在同步：下一轮尽快重试，不要退避。

@@ -414,13 +414,23 @@
   // ---------- 设备与共享 ----------
   function renderDevices() {
     var peers = state.peers || [], offers = state.share_offers || [], cfg = state.config || {};
-    var html = '<div class="card"><div class="card-title">本机配对码 <span class="card-sub">其他设备填这个码才能连接</span></div>' +
-      '<div class="row"><div class="row-main"><input class="input" id="secretBox" type="password" value="' + esc(cfg.cluster_secret || '') + '" readonly></div>' +
-      '<button class="btn btn-sm" id="btnShowSecret">显示</button><button class="btn btn-sm" id="btnCopySecret">复制</button></div></div>';
+    var incoming = state.pair_requests || [], sent = state.sent_pair_requests || [];
+    var html = '';
 
-    html += '<div class="card" style="margin-top:16px"><div class="card-title">已发现设备 <span class="card-sub">' + peers.filter(function (p) { return p.online; }).length + ' 台在线</span></div>';
+    // 别人发来的配对请求排在最前：必须亲眼核对设备名后手动点「确定」才生效。
+    if (incoming.length) {
+      html += '<div class="card"><div class="card-title">配对请求 <span class="card-sub">核对设备名后点确定，配对码全程加密传输</span></div><div class="list">' +
+        incoming.map(function (r) {
+          return '<div class="row"><div class="row-main"><div class="row-title">' + esc(r.device_name) + ' 请求配对</div>' +
+            '<div class="row-meta">' + esc(r.address) + ' · ' + fmtTime(r.created_at) + '</div></div>' +
+            '<button class="btn btn-sm btn-primary" data-accept-pair="' + esc(r.request_id) + '">确定</button>' +
+            '<button class="btn btn-sm" data-reject-pair="' + esc(r.request_id) + '">忽略</button></div>';
+        }).join('') + '</div></div>';
+    }
+
+    html += '<div class="card"' + (incoming.length ? ' style="margin-top:16px"' : '') + '><div class="card-title">已发现设备 <span class="card-sub">同一局域网内的 LanSync 会自动出现</span></div>';
     var manual = cfg.manual_peers || [];
-    if (!peers.length && !manual.length) html += empty('还没有发现设备', '同一局域网内的其他 LanSync 会自动出现，或手动添加对端');
+    if (!peers.length && !manual.length) html += empty('还没有发现设备', '请确认两台电脑在同一个局域网；若路由器隔离了设备，可用下方「手动添加对端」');
     else {
       html += '<div class="list">';
       peers.forEach(function (p) {
@@ -431,9 +441,20 @@
         // 手动对端的 entry 必须是 manual_peers 里的原始字符串（后端按它定位删除）。
         var manualEntry = null;
         manual.forEach(function (m) { if (!manualEntry && (m === base || m === addr || base.indexOf(m) >= 0)) manualEntry = m; });
+        var waiting = sent.some(function (s) { return s.device_id === p.device_id; });
+        var action = '';
+        if (p.device_id && !p.paired) {
+          action = waiting
+            ? '<span class="pill warn">等待对方确定</span>'
+            : '<button class="btn btn-sm btn-primary" data-pair="' + esc(p.device_id) + '">配对</button>';
+        } else if (p.paired) {
+          action = '<span class="pill ok"><span class="dot"></span>' + (p.online ? '在线' : '已配对') + '</span>';
+        } else {
+          action = '<span class="pill off"><span class="dot"></span>离线</span>';
+        }
         html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(p.name || p.device_id) + '</div>' +
           '<div class="row-meta">' + esc(addr) + ' · ' + fmtTime(p.last_seen) + '</div>' + err + '</div>' +
-          (p.online ? '<span class="pill ok"><span class="dot"></span>在线</span>' : '<span class="pill off"><span class="dot"></span>离线</span>') +
+          action +
           (manualEntry !== null ? '<button class="btn btn-sm btn-danger" data-delpeer="' + esc(manualEntry) + '">移除</button>' : '') + '</div>';
       });
       // 手动添加但还没握手的对端也列出来，允许移除
@@ -461,6 +482,10 @@
         '<button class="btn btn-sm" data-reject="' + encodeURIComponent(o.folder_id || '') + '|' + encodeURIComponent(o.peer_id || '') + '">拒绝</button></div>';
     }).join('') + '</div>';
     html += '</div>';
+
+    html += '<div class="card" style="margin-top:16px"><div class="card-title">本机配对码 <span class="card-sub">仅手动添加对端或兼容旧版时使用；自动发现点「配对」无需填码</span></div>' +
+      '<div class="row"><div class="row-main"><input class="input" id="secretBox" type="password" value="' + esc(cfg.cluster_secret || '') + '" readonly></div>' +
+      '<button class="btn btn-sm" id="btnShowSecret">显示</button><button class="btn btn-sm" id="btnCopySecret">复制</button></div></div>';
     $('#pageBody').innerHTML = html;
 
     $('#btnShowSecret').onclick = function () {
@@ -490,6 +515,21 @@
         try { document.execCommand('copy') ? done() : fail(); } catch (_) { fail(); }
       }
     };
+    $$('[data-pair]').forEach(function (b) { b.onclick = run(function () {
+      return api('/api/pair/request', { device_id: b.dataset.pair }).then(function () {
+        showToast('已发送配对请求，请对方在「设备与共享」点确定', 'ok'); loadState();
+      });
+    }); });
+    $$('[data-accept-pair]').forEach(function (b) { b.onclick = run(function () {
+      return api('/api/pair/accept', { request_id: b.dataset.acceptPair }).then(function () {
+        showToast('配对成功，可在「共享文件夹」勾选设备授权同步', 'ok'); loadState();
+      });
+    }); });
+    $$('[data-reject-pair]').forEach(function (b) { b.onclick = run(function () {
+      return api('/api/pair/reject', { request_id: b.dataset.rejectPair }).then(function () {
+        showToast('已忽略配对请求', 'ok'); loadState();
+      });
+    }); });
     $('#btnAddPeer').onclick = function () {
       modal('手动添加对端',
         '<div class="field"><label>对端地址</label><input class="input" id="peerAddr" placeholder="127.0.0.1:18788 或 http://IP:端口"></div>' +
@@ -582,7 +622,7 @@
     var html = '<div class="grid grid-2">' +
       '<div class="card"><div class="card-title">设备</div>' +
       '<div class="field"><label>设备名称</label><input class="input" id="setDevName" value="' + esc(c.device_name || '') + '"></div>' +
-      '<div class="field"><label>配对码（≥6 位，其他设备用它连接）</label><div style="display:flex;gap:8px"><input class="input" id="setSecret" type="password" value="' + esc(c.cluster_secret || '') + '"><button class="btn btn-sm" id="btnGenSecret" style="flex:none">生成</button><button class="btn btn-sm" id="btnShowSetSecret" style="flex:none">显示</button></div></div>' +
+      '<div class="field"><label>配对码（手动添加对端或旧版兼容用；自动发现点「配对」无需填写）</label><div style="display:flex;gap:8px"><input class="input" id="setSecret" type="password" value="' + esc(c.cluster_secret || '') + '"><button class="btn btn-sm" id="btnGenSecret" style="flex:none">生成</button><button class="btn btn-sm" id="btnShowSetSecret" style="flex:none">显示</button></div></div>' +
       '<div class="field"><label>主题</label><select class="select" id="setTheme">' +
         option('auto', '跟随系统', c.theme) + option('light', '浅色', c.theme) + option('dark', '深色', c.theme) + '</select></div>' +
       '<div class="field"><label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="setLightweight"' + (c.lightweight_mode !== false ? ' checked' : '') + '> 轻量模式</label>' +
@@ -841,7 +881,8 @@
     try {
       events = new EventSource('/api/events');
       // 'log' 不触发全页刷新：日志变化频繁，重建整页会打断用户输入/操作。
-      ['folders', 'peers', 'stats', 'items', 'items_remove', 'shares', 'share_offer', 'update', 'update_job', 'overflow'].forEach(function (name) {
+      ['folders', 'peers', 'stats', 'items', 'items_remove', 'shares', 'share_offer', 'update', 'update_job', 'overflow',
+       'pair_request', 'pair_request_sent', 'pair_rejected', 'paired'].forEach(function (name) {
         events.addEventListener(name, scheduleRefresh);
       });
       // task 事件只更新右下角进度浮层，不重建页面（避免打断正在填写的表单/弹窗）。

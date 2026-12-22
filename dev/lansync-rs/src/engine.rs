@@ -231,6 +231,10 @@ pub trait SyncHost: Send + Sync {
     fn set_sync_port(&self, port: i64);
     fn dial_candidates(&self) -> Vec<(String, i64, Option<String>)>;
     fn note_peer_error(&self, key: &str, message: &str);
+    /// 收到免密配对请求（已由服务端按帧类型分流）：验签并解密后暂存待用户确认。
+    fn on_pair_request(&self, frame: &Value, address: &str) -> bool;
+    /// 收到配对确认帧：验签后把协商出的配对码写入配置。
+    fn on_pair_accept(&self, frame: &Value, address: &str) -> bool;
 }
 
 pub fn choose_winner(local: &EntryView, remote: &EntryView, now_ns: i64) -> &'static str {

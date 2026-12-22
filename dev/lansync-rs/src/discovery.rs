@@ -26,6 +26,10 @@ use crate::util::now_secs;
 const MAGIC: &str = "lansync/1";
 /// 加密发现报文的线格式前缀：LS2 + 12 字节随机 nonce + ChaCha20-Poly1305 密文。
 const WIRE_MAGIC: &[u8; 3] = b"LS2";
+/// 免密轻量发现报文：LS3 + 12 字节随机 nonce + JSON。
+/// 只携带设备身份与公钥（用于配对请求验签），不广播文件夹清单/配对码，
+/// 让同一局域网的两台新设备无需事先填同一个配对码就能互相看见。
+const WIRE_MAGIC_PLAIN: &[u8; 3] = b"LS3";
 const WIRE_NONCE_LEN: usize = 12;
 const DISCOVERY_AAD: &[u8] = b"lansync-discovery-v2";
 
@@ -104,14 +108,41 @@ impl DiscoveryService {
                     let should_announce =
                         announce.swap(false, Ordering::SeqCst) || now - last_sent >= 60.0;
                     if should_announce {
+                        // LS2 加密包：同配对码设备可解密（含文件夹清单，兼容旧版）；
+                        // LS3 轻量包：免配对码即可发现设备，只带设备名与公钥。
+                        let mut sent = false;
                         if let Some(payload) = payload(&host_for_thread) {
                             if let Err(err) = udp.send_to(&payload, (group, port as u16)) {
                                 host.log("DEBUG", &format!("发送组播失败: {err}"));
+                            } else {
+                                sent = true;
                             }
-                            let _ = udp.send_to(
+                            if let Err(err) = udp.send_to(
                                 &payload,
                                 (Ipv4Addr::BROADCAST, port as u16),
-                            );
+                            ) {
+                                host.log("DEBUG", &format!("发送广播失败: {err}"));
+                            } else {
+                                sent = true;
+                            }
+                        }
+                        if let Some(plain) = plain_payload(&host_for_thread) {
+                            if let Err(err) = udp.send_to(&plain, (group, port as u16)) {
+                                host.log("DEBUG", &format!("发送轻量组播失败: {err}"));
+                            } else {
+                                sent = true;
+                            }
+                            if let Err(err) = udp.send_to(
+                                &plain,
+                                (Ipv4Addr::BROADCAST, port as u16),
+                            ) {
+                                host.log("DEBUG", &format!("发送轻量广播失败: {err}"));
+                            } else {
+                                sent = true;
+                            }
+                        }
+                        if !sent {
+                            host.log("DEBUG", "发送发现广播失败");
                         }
                         last_sent = now;
                     }
@@ -119,10 +150,7 @@ impl DiscoveryService {
                     match udp.recv_from(&mut buf) {
                         Ok((size, addr)) => {
                             let data = &buf[..size];
-                            let header = WIRE_MAGIC.len() + WIRE_NONCE_LEN;
-                            let replay = if size >= header && &data[..WIRE_MAGIC.len()] == WIRE_MAGIC {
-                                let mut nonce = [0u8; 12];
-                                nonce.copy_from_slice(&data[WIRE_MAGIC.len()..header]);
+                            let replay = packet_nonce(data).is_some_and(|nonce| {
                                 let now2 = now_secs();
                                 match seen_nonces.get(&nonce) {
                                     Some((first_ip, at)) if now2 - *at <= 330.0 => {
@@ -133,9 +161,7 @@ impl DiscoveryService {
                                         false
                                     }
                                 }
-                            } else {
-                                false
-                            };
+                            });
                             if !replay {
                                 if let Some((device_id, peer)) =
                                     parse_announce(data, &addr, &host_for_thread)
@@ -149,11 +175,19 @@ impl DiscoveryService {
                                     if due {
                                         replied.insert(device_id.clone(), now2);
                                         // 单播回执，加速双向发现（有些交换机不转发未知组播）。
+                                        let mut replied_ok = false;
                                         if let Some(reply) = payload(&host_for_thread) {
-                                            let _ = udp.send_to(
-                                                &reply,
-                                                (addr.ip(), port as u16),
-                                            );
+                                            replied_ok = udp
+                                                .send_to(&reply, (addr.ip(), port as u16))
+                                                .is_ok();
+                                        }
+                                        if let Some(plain) = plain_payload(&host_for_thread) {
+                                            replied_ok |= udp
+                                                .send_to(&plain, (addr.ip(), port as u16))
+                                                .is_ok();
+                                        }
+                                        if !replied_ok {
+                                            host.log("DEBUG", "发送发现回执失败");
                                         }
                                     }
                                 }
@@ -253,6 +287,32 @@ fn open_announce(secret: &str, data: &[u8]) -> Option<Value> {
     serde_json::from_slice(&plain).ok()
 }
 
+/// 提取 LS2/LS3 报文的 12 字节 nonce，用于同一报文跨 IP 重放检测。
+fn packet_nonce(data: &[u8]) -> Option<[u8; 12]> {
+    let magic = if data.starts_with(WIRE_MAGIC) {
+        WIRE_MAGIC
+    } else if data.starts_with(WIRE_MAGIC_PLAIN) {
+        WIRE_MAGIC_PLAIN
+    } else {
+        return None;
+    };
+    let header = magic.len() + WIRE_NONCE_LEN;
+    if data.len() < header + 16 {
+        return None;
+    }
+    let mut nonce = [0u8; WIRE_NONCE_LEN];
+    nonce.copy_from_slice(&data[magic.len()..header]);
+    Some(nonce)
+}
+
+fn open_plain_announce(data: &[u8]) -> Option<Value> {
+    let header = WIRE_MAGIC_PLAIN.len() + WIRE_NONCE_LEN;
+    if data.len() < header + 16 || &data[..WIRE_MAGIC_PLAIN.len()] != WIRE_MAGIC_PLAIN {
+        return None;
+    }
+    serde_json::from_slice(&data[header..]).ok()
+}
+
 fn payload(host: &Arc<dyn SyncHost>) -> Option<Vec<u8>> {
     let cfg = host.session_config();
     let folders: Vec<String> = cfg
@@ -272,6 +332,27 @@ fn payload(host: &Arc<dyn SyncHost>) -> Option<Vec<u8>> {
     seal_announce(&cfg.cluster_secret, &info)
 }
 
+/// 免密轻量宣告：只含设备名/ID/端口/公钥/时间，不泄漏文件夹清单与配对码。
+fn plain_payload(host: &Arc<dyn SyncHost>) -> Option<Vec<u8>> {
+    let cfg = host.session_config();
+    let pub_hex = crate::device_key::public_hex_from_private(&cfg.device_key).unwrap_or_default();
+    let info = json!({
+        "magic": MAGIC,
+        "device_id": cfg.device_id,
+        "device_name": cfg.device_name,
+        "port": cfg.sync_port,
+        "pub": pub_hex,
+        "ts": now_secs(),
+    });
+    let plain = serde_json::to_vec(&info).ok()?;
+    let nonce = random_bytes(WIRE_NONCE_LEN);
+    let mut out = Vec::with_capacity(WIRE_MAGIC_PLAIN.len() + WIRE_NONCE_LEN + plain.len());
+    out.extend_from_slice(WIRE_MAGIC_PLAIN);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&plain);
+    Some(out)
+}
+
 fn ts_is_fresh(info: &Value, now: f64) -> bool {
     info.get("ts")
         .and_then(|v| v.as_f64())
@@ -284,7 +365,13 @@ fn parse_announce(
     host: &Arc<dyn SyncHost>,
 ) -> Option<(String, PeerInfo)> {
     let cfg = host.session_config();
-    let info = open_announce(&cfg.cluster_secret, data)?;
+    let info = if data.starts_with(WIRE_MAGIC) {
+        open_announce(&cfg.cluster_secret, data)?
+    } else if data.starts_with(WIRE_MAGIC_PLAIN) {
+        open_plain_announce(data)?
+    } else {
+        return None;
+    };
     if get_str(&info, "magic") != MAGIC {
         return None;
     }
@@ -306,8 +393,8 @@ fn parse_announce(
                 name
             }
         },
-        // 发现报文只是未经认证的线索，公钥在 TCP 握手签名校验后才有意义。
-        device_pub: String::new(),
+        // LS3 携带的公钥供配对请求验签；真正身份绑定仍在 TCP 握手签名校验后完成。
+        device_pub: get_str(&info, "pub").to_lowercase(),
         address: addr.ip().to_string(),
         sync_port: info
             .get("port")
@@ -385,5 +472,27 @@ mod tests {
         assert!(!ts_is_fresh(&info, now), "异常未来时间也应拒绝");
         info.as_object_mut().unwrap().remove("ts");
         assert!(!ts_is_fresh(&info, now), "缺少时间戳的报文应拒绝");
+    }
+
+    #[test]
+    fn plain_announce_carries_identity_without_secret_or_folders() {
+        let mut info = sample();
+        info.as_object_mut().unwrap().remove("folders");
+        info["pub"] = json!("00112233445566778899");
+        let plain = serde_json::to_vec(&info).unwrap();
+        let nonce = random_bytes(WIRE_NONCE_LEN);
+        let mut packet = Vec::new();
+        packet.extend_from_slice(WIRE_MAGIC_PLAIN);
+        packet.extend_from_slice(&nonce);
+        packet.extend_from_slice(&plain);
+        assert_eq!(packet_nonce(&packet).as_ref().map(|n| n.as_slice()), Some(nonce.as_slice()));
+        assert!(open_announce("cluster-secret", &packet).is_none(), "LS3 不能被 LS2 解密路径接受");
+        let opened = open_plain_announce(&packet).expect("LS3 可免密解析");
+        assert_eq!(get_str(&opened, "device_id"), "abc123");
+        assert_eq!(get_str(&opened, "pub"), "00112233445566778899");
+        assert!(opened.get("folders").is_none(), "轻量宣告不得泄漏文件夹清单");
+        assert!(opened.get("cluster_secret").is_none(), "轻量宣告不得泄漏配对码");
+        assert!(open_plain_announce(&packet[..10]).is_none(), "截断报文不应崩溃");
+        assert!(open_plain_announce(&serde_json::to_vec(&info).unwrap()).is_none());
     }
 }

@@ -1146,6 +1146,68 @@ fn handle_request(
         return;
     }
 
+    // 免配对码一键配对：A 发起 → B 点确定 → 双方自动协商同一个配对码。
+    if method == Method::Post && path == "/api/pair/request" {
+        let body = match read_body(&mut request) {
+            Ok(v) => v,
+            Err(err) => {
+                respond_json(request, 400, &json!({"ok": false, "error": err.to_string()}), cookie.as_deref());
+                return;
+            }
+        };
+        let device_id = body.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+        match host.request_pair(device_id) {
+            Ok(result) => respond_json(request, 200, &result, cookie.as_deref()),
+            Err(err) => respond_json(
+                request,
+                400,
+                &json!({"ok": false, "error": err.to_string()}),
+                cookie.as_deref(),
+            ),
+        }
+        return;
+    }
+    if method == Method::Post && path == "/api/pair/accept" {
+        let body = match read_body(&mut request) {
+            Ok(v) => v,
+            Err(err) => {
+                respond_json(request, 400, &json!({"ok": false, "error": err.to_string()}), cookie.as_deref());
+                return;
+            }
+        };
+        let request_id = body.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
+        match host.accept_pair(request_id) {
+            Ok(result) => respond_json(request, 200, &result, cookie.as_deref()),
+            Err(err) => respond_json(
+                request,
+                400,
+                &json!({"ok": false, "error": err.to_string()}),
+                cookie.as_deref(),
+            ),
+        }
+        return;
+    }
+    if method == Method::Post && path == "/api/pair/reject" {
+        let body = match read_body(&mut request) {
+            Ok(v) => v,
+            Err(err) => {
+                respond_json(request, 400, &json!({"ok": false, "error": err.to_string()}), cookie.as_deref());
+                return;
+            }
+        };
+        let request_id = body.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
+        match host.reject_pair(request_id) {
+            Ok(result) => respond_json(request, 200, &result, cookie.as_deref()),
+            Err(err) => respond_json(
+                request,
+                400,
+                &json!({"ok": false, "error": err.to_string()}),
+                cookie.as_deref(),
+            ),
+        }
+        return;
+    }
+
     respond_json(
         request,
         404,
