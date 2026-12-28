@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use crate::appupdate::{self, ApplyParams};
 use crate::config::{Config, FolderConfig, ShareNotice, ShareOffer};
 use crate::conn::ConnectionRegistry;
-use crate::identity::{new_cluster_secret, normalize_folder_id};
+use crate::identity::normalize_folder_id;
 use crate::dialer::Dialer;
 use crate::discovery::DiscoveryService;
 use crate::engine::{SessionConfig, SessionStats, SyncHost};
@@ -300,14 +300,16 @@ struct SentPair {
     request_id: String,
     device_id: String,
     device_name: String,
-    /// 仅本机内存保存，等对方点「确定」回签确认后写入配置；绝不出 API/日志。
-    secret: String,
     created_at: f64,
     /// 对端同步地址与端口：手动地址配对时本机尚未缓存该对端，需用这里的地址写入配置。
     address: String,
     port: i64,
-    /// 对端设备公钥（来自发现或手动探测），配对成功后写入身份绑定表。
+    /// 对端设备公钥（发起时 TCP 直连探测并验签所用公钥的快照），确认帧只能用这把公钥验签。
     device_pub: String,
+    /// 原始请求的规范哈希：确认/拒绝帧必须回签它，防跨请求拼接与 TOCTOU 换公钥。
+    request_hash: String,
+    /// 本机屏幕向用户展示的 6 位配对码（对方需在它的屏幕上输入这串数字）。
+    sas: String,
 }
 
 /// 对端是否在线：最近握手/会话活动在 90 秒窗口内，**或**当前正与该对端
@@ -351,6 +353,8 @@ struct State {
     sent_pair_requests: Vec<SentPair>,
     /// 已受理过的 request_id → 受理时间，防重放。
     seen_pair_requests: HashMap<String, f64>,
+    /// 安全类告警节流（key → 上次记录时间），防伪造包刷爆日志。
+    security_notice_at: HashMap<String, f64>,
     scan_state: HashMap<String, ScanState>,
     missing_seen: HashMap<String, HashSet<String>>,
     missing_dirs_seen: HashMap<String, HashSet<String>>,
@@ -515,6 +519,7 @@ impl Orchestrator {
                 pair_requests: Vec::new(),
                 sent_pair_requests: Vec::new(),
                 seen_pair_requests: HashMap::new(),
+                security_notice_at: HashMap::new(),
                 scan_state,
                 missing_seen: HashMap::new(),
                 missing_dirs_seen: HashMap::new(),
@@ -840,6 +845,8 @@ impl Orchestrator {
                                 let _ = this.store.purge_revived(1);
                                 let _ = this.trash.purge(cfg.trash_days);
                                 let _ = this.store.trim_history(5000);
+                                // 顺带清理更新目录里已完成/遗留的旧脚本与下载临时包（缓存有上限）。
+                                crate::appupdate::cleanup_stale_updates(&cfg.data_dir);
                             }
                         }
                         tick = tick.wrapping_add(1);
@@ -1467,7 +1474,9 @@ impl Orchestrator {
                     "device_id": r.device_id,
                     "device_name": r.device_name,
                     "address": r.address,
+                    "port": r.port,
                     "created_at": r.created_at,
+                    "sas": r.sas,
                 })
             })
             .collect()
@@ -2455,7 +2464,8 @@ impl Orchestrator {
         Ok(reader.read_json()?)
     }
 
-    /// 配对成功后切换本机配对码、把对端地址与公钥记进身份表/内存运行时并立刻重启发现服务。
+    /// 配对成功后写入群组口令（发起方传自己原口令，口令不变；接收方加入发起方群组），
+    /// 把对端地址与公钥记进身份表/内存运行时并立刻重启发现服务。
     /// 这里绝不写 manual_peers：那份列表专放用户手动添加的远程地址，
     /// 把局域网配对地址塞进去会让局域网设备重启后被误标成「远程」。
     fn apply_pair_secret(
@@ -2553,79 +2563,123 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// A 点「配对」：用 B 的公钥做 ECDH 加密后发送签名配对请求，等 B 人工点「确定」。
+    /// 安全告警节流：同一 key 5 分钟内最多记一条 WARNING，防伪造包刷日志。
+    fn should_log_security(&self, key: &str) -> bool {
+        let now = now_secs();
+        let mut state = self.state.lock().unwrap();
+        state.security_notice_at.retain(|_, at| now - *at < 3600.0);
+        if state.security_notice_at.len() >= 256 {
+            state.security_notice_at.clear();
+        }
+        let due = state
+            .security_notice_at
+            .get(key)
+            .map(|at| now - *at >= 300.0)
+            .unwrap_or(true);
+        if due {
+            state.security_notice_at.insert(key.to_string(), now);
+        }
+        due
+    }
+
+    /// A 点「配对」：直连核验公钥后，把本机所在群组的口令加密发给对方并显示 6 位配对码。
     pub fn request_pair(self: &Arc<Self>, device_id: &str) -> Result<Value> {
         self.request_pair_at(device_id, None)
     }
 
-    /// 与 request_pair 相同，但允许只给一个手动地址（蒲公英等虚拟局域网通常不通
-    /// 组播，界面没有缓存对方公钥时先向该地址探测一次公开身份，再发加密配对请求）。
+    /// 始终通过 TCP `PAIR_HELLO` 向目标地址直连核验公钥，绝不只信 UDP 发现缓存；
+    /// 已钉扎或已记录的公钥与直连结果不符时拒绝配对，并提示用「移除」清理旧记录。
     pub fn request_pair_at(
         self: &Arc<Self>,
         device_id: &str,
         address_hint: Option<&str>,
     ) -> Result<Value> {
-        let (address, port, device_pub, name) = {
+        let (cached_addr, cached_port, cached_pub, cached_name, pinned_pub, default_port) = {
+            let cfg = self.cfg.read().unwrap();
+            let pinned = cfg.peer_keys.get(device_id).cloned().unwrap_or_default();
             let state = self.state.lock().unwrap();
-            state
-                .peers
-                .get(device_id)
-                .map(|rt| {
-                    (
-                        rt.address.clone(),
-                        rt.port,
-                        rt.device_pub.clone(),
-                        rt.name.clone(),
-                    )
-                })
-                .unwrap_or_default()
+            let rt = state.peers.get(device_id);
+            (
+                rt.map(|r| r.address.clone()).unwrap_or_default(),
+                rt.map(|r| r.port).unwrap_or(0),
+                rt.map(|r| r.device_pub.clone()).unwrap_or_default(),
+                rt.map(|r| r.name.clone()).unwrap_or_default(),
+                pinned,
+                cfg.sync_port,
+            )
         };
-        if !device_pub.is_empty() && !address.is_empty() && port > 0 {
-            return self.request_pair_with_identity(
-                device_id.to_string(),
-                address,
-                port,
-                device_pub,
-                name,
-            );
-        }
-        let hint = address_hint.ok_or_else(|| anyhow!("尚未发现该设备，请稍候再试"))?;
-        let default_port = self.cfg.read().unwrap().sync_port;
-        let (addr, prt) = parse_peer_address(hint, default_port)
-            .ok_or_else(|| anyhow!("对端地址格式应为 IP:端口"))?;
+        let (addr, prt) = if let Some(hint) = address_hint.map(str::trim).filter(|h| !h.is_empty()) {
+            parse_peer_address(hint, default_port)
+                .ok_or_else(|| anyhow!("对端地址格式应为 IP 或 IP:端口"))?
+        } else if !cached_addr.is_empty() {
+            (
+                cached_addr.clone(),
+                if cached_port > 0 { cached_port } else { default_port },
+            )
+        } else {
+            return Err(anyhow!("尚未发现该设备，请稍候再试或手动添加对端 IP"));
+        };
         let reply = self
-            .send_pair_frame(&addr, prt, &json!({"type": pairing::PAIR_HELLO}))
-            .map_err(|err| anyhow!("无法连接对端 {addr}:{prt}：{err}"))?;
+            .send_pair_frame(
+                &addr,
+                prt,
+                &json!({"type": pairing::PAIR_HELLO, "pv": pairing::PAIR_PROTOCOL}),
+            )
+            .map_err(|err| anyhow!("无法连接对端 {addr}:{prt} 核验身份：{err}"))?;
         if get_str(&reply, "type") != pairing::PAIR_HELLO_ACK {
-            return Err(anyhow!("对端版本不支持一键配对，请升级后再试"));
+            return Err(anyhow!("对端未返回身份信息，请确认对方 LanSync 正在运行并已升级"));
         }
-        let remote_id = get_str(&reply, "device_id").to_string();
-        let remote_pub = get_str(&reply, "pub").to_string();
-        let remote_name = get_str(&reply, "device_name").to_string();
-        if remote_id.is_empty() || remote_pub.is_empty() {
-            return Err(anyhow!("对端身份信息不完整"));
+        if reply.get("pv").and_then(|v| v.as_i64()) != Some(pairing::PAIR_PROTOCOL) {
+            return Err(anyhow!("对端版本过旧，一键配对需双方升级到同一版本"));
+        }
+        let remote_id = get_str(&reply, "device_id");
+        let remote_pub = get_str(&reply, "pub").trim().to_lowercase();
+        let remote_name = get_str(&reply, "device_name");
+        if remote_id.is_empty()
+            || remote_pub.is_empty()
+            || crate::device_key::ecdh_public_from_ecdsa_public_hex(&remote_pub).is_err()
+        {
+            return Err(anyhow!("对端身份信息或公钥无效"));
         }
         if !device_id.is_empty() && remote_id != device_id {
-            return Err(anyhow!("对端设备身份与所选设备不一致"));
+            return Err(anyhow!(
+                "该地址上的设备与所选设备身份不一致（地址可能已被其他设备占用），请刷新后重试"
+            ));
+        }
+        if !pinned_pub.is_empty() && !pinned_pub.eq_ignore_ascii_case(&remote_pub) {
+            return Err(anyhow!(
+                "对方公钥与已绑定身份不一致，已拒绝配对；如对方确实重置过数据，请先点「移除」再重新配对"
+            ));
+        }
+        if pinned_pub.is_empty()
+            && !cached_pub.is_empty()
+            && !cached_pub.eq_ignore_ascii_case(&remote_pub)
+        {
+            return Err(anyhow!(
+                "对方公钥与之前记录不一致，为防止冒充已暂停配对；如对方刚重置过数据，请先点「移除」再重试"
+            ));
         }
         let remote_port = reply
             .get("sync_port")
             .and_then(|v| v.as_i64())
-            .filter(|p| *p > 0)
+            .filter(|p| (1..=65535).contains(p))
             .unwrap_or(prt);
         self.request_pair_with_identity(
             remote_id,
             addr,
             remote_port,
             remote_pub,
-            if remote_name.is_empty() {
-                "对端设备".to_string()
-            } else {
+            if !remote_name.is_empty() {
                 remote_name
+            } else if !cached_name.is_empty() {
+                cached_name
+            } else {
+                "对端设备".to_string()
             },
         )
     }
 
+    /// 把 A 当前所在的群组口令发给新设备 B（口令本身不变，避免顶掉 A 的已有设备）。
     fn request_pair_with_identity(
         self: &Arc<Self>,
         peer_id: String,
@@ -2634,25 +2688,59 @@ impl Orchestrator {
         device_pub: String,
         name: String,
     ) -> Result<Value> {
-        let secret = new_cluster_secret();
+        let secret = {
+            let mut cfg = self.cfg.write().unwrap();
+            if cfg.cluster_secret.is_empty() {
+                cfg.ensure_identity();
+                cfg.save()?;
+            }
+            cfg.cluster_secret.clone()
+        };
         let frame = pairing::build_request(&self.session_config(), &peer_id, &device_pub, &secret)
             .map_err(|err| anyhow!(err))?;
         let request_id = get_str(&frame, "request_id").to_string();
+        let request_hash = pairing::request_hash(&frame);
+        let sas = pairing::sas_from_hash(&request_hash);
         {
             let mut state = self.state.lock().unwrap();
             let now = now_secs();
             state
                 .sent_pair_requests
                 .retain(|r| now - r.created_at <= pairing::PAIR_REQUEST_TTL);
+            // 15 秒内的连点合并成同一请求（防连弹卡片）；超过 15 秒用户再次点「配对」
+            // 视为主动重发（例如旧请求已被对方作废/忽略但通知丢失），换新码重新发。
+            if !peer_id.is_empty() {
+                let recent_existing = state
+                    .sent_pair_requests
+                    .iter()
+                    .find(|r| r.device_id == peer_id && now - r.created_at < 15.0)
+                    .map(|r| (r.request_id.clone(), r.device_name.clone(), r.sas.clone()));
+                if let Some((rid, dname, esas)) = recent_existing {
+                    return Ok(json!({
+                        "ok": true,
+                        "request_id": rid,
+                        "device_name": dname,
+                        "sas": esas,
+                        "already_sent": true,
+                    }));
+                }
+                state
+                    .sent_pair_requests
+                    .retain(|r| r.device_id != peer_id || now - r.created_at < 15.0);
+            }
+            if state.sent_pair_requests.len() >= 32 {
+                return Err(anyhow!("等待对方确认的配对请求过多，请稍候再试"));
+            }
             state.sent_pair_requests.push(SentPair {
                 request_id: request_id.clone(),
                 device_id: peer_id,
                 device_name: name.clone(),
-                secret,
                 created_at: now,
                 address: address.clone(),
                 port,
-                device_pub: device_pub.clone(),
+                device_pub: device_pub.to_lowercase(),
+                request_hash,
+                sas: sas.clone(),
             });
         }
         let this = Arc::clone(self);
@@ -2669,8 +2757,19 @@ impl Orchestrator {
                         this.state.lock().unwrap().sent_pair_requests.retain(|r| {
                             r.request_id != tid_for_thread
                         });
-                        this.log("WARNING", &format!("对方未同意配对：{name_for_thread}"));
-                        this.bus.publish(json!({"type": "pair_rejected", "device_name": name_for_thread}));
+                        // 同步响应是对端服务器对本机刚发出请求的直接答复（含版本不符等明确原因）。
+                        let reason = get_str(&reply, "message");
+                        let message = if reason.is_empty() {
+                            "对方未同意配对".to_string()
+                        } else {
+                            reason.to_string()
+                        };
+                        this.log("WARNING", &format!("{name_for_thread} 配对未完成：{message}"));
+                        this.bus.publish(json!({
+                            "type": "pair_rejected",
+                            "device_name": name_for_thread,
+                            "message": message,
+                        }));
                     }
                 }
                 Err(err) => {
@@ -2678,20 +2777,25 @@ impl Orchestrator {
                         r.request_id != tid_for_thread
                     });
                     this.log("WARNING", &format!("发送配对请求失败（{name_for_thread}）：{err}"));
-                    this.bus.publish(json!({"type": "pair_rejected", "device_name": name_for_thread}));
+                    this.bus.publish(json!({
+                        "type": "pair_rejected",
+                        "device_name": name_for_thread,
+                        "message": format!("发送配对请求失败：{err}"),
+                    }));
                 }
             })?;
         self.bus.publish(json!({
             "type": "pair_request_sent",
             "request_id": request_id,
             "device_name": name,
+            "sas": sas,
         }));
-        Ok(json!({"ok": true, "request_id": request_id, "device_name": name}))
+        Ok(json!({"ok": true, "request_id": request_id, "device_name": name, "sas": sas}))
     }
 
-    /// B 点「确定」：先回签确认帧给 A 并等 A 确认收到（pair_ack），成功后再切换本机
-    /// 配对码并写入对端身份；回传失败时不改本机配置，避免一边成功一边仍是旧码。
-    pub fn accept_pair(self: &Arc<Self>, request_id: &str) -> Result<Value> {
+    /// B 输入 A 屏幕上的 6 位配对码并点「确定」：服务端核对码与原始请求绑定一致后，
+    /// 先回签确认帧给 A 并等 `pair_ack`，再把 B 的群组口令切到 A 的群组口令并写入对端身份。
+    pub fn accept_pair(self: &Arc<Self>, request_id: &str, code: &str) -> Result<Value> {
         let req = {
             let mut state = self.state.lock().unwrap();
             let now = now_secs();
@@ -2703,31 +2807,83 @@ impl Orchestrator {
                 .iter()
                 .position(|r| r.request_id == request_id)
                 .ok_or_else(|| anyhow!("配对请求不存在或已过期"))?;
-            state.pair_requests[pos].clone()
-        };
-        let frame = pairing::build_accept(&self.session_config(), &req.request_id)
-            .map_err(|err| anyhow!(err))?;
-        if req.sync_port > 0 && !req.address.is_empty() {
-            let reply = self
-                .send_pair_frame(&req.address, req.sync_port, &frame)
-                .map_err(|err| {
-                    anyhow!(
-                        "无法回传配对确认给 {}（{}）：{err}；未修改本机配对码，请稍后重试",
-                        req.device_name,
-                        req.address
-                    )
-                })?;
-            if get_str(&reply, "type") != "pair_ack" {
-                let msg = get_str(&reply, "message");
-                return Err(anyhow!(
-                    "对方未接受配对确认{}",
-                    if msg.is_empty() {
-                        String::new()
-                    } else {
-                        format!("：{msg}")
+            if !crate::protocol::constant_time_eq(code.trim(), &state.pair_requests[pos].sas) {
+                state.pair_requests[pos].attempts += 1;
+                let attempts = state.pair_requests[pos].attempts;
+                if attempts >= pairing::PAIR_CODE_MAX_ATTEMPTS {
+                    let removed = state.pair_requests.remove(pos);
+                    drop(state);
+                    self.log(
+                        "WARNING",
+                        &format!(
+                            "配对验证码连续错误已达 {} 次，作废来自 {} 的配对请求",
+                            pairing::PAIR_CODE_MAX_ATTEMPTS, removed.address
+                        ),
+                    );
+                    // 同时给 A 发签名拒绝帧，让 A 立刻清掉等待中的作废码，不必空等 5 分钟。
+                    if let Ok(rej_frame) = pairing::build_reject(
+                        &self.session_config(),
+                        &removed.request_id,
+                        &removed.request_hash,
+                        &removed.device_id,
+                        "配对码错误次数过多，本次请求已作废，请重新发起",
+                    ) {
+                        let this = Arc::clone(self);
+                        let rej_addr = removed.address.clone();
+                        let rej_port = removed.sync_port;
+                        let _ = std::thread::Builder::new()
+                            .name("lansync-pair-lockout".into())
+                            .spawn(move || {
+                                if (1..=65535).contains(&rej_port)
+                                    && rej_addr.parse::<std::net::IpAddr>().is_ok()
+                                {
+                                    let _ = this.send_pair_frame(&rej_addr, rej_port, &rej_frame);
+                                }
+                            });
                     }
+                    self.publish_peers(true);
+                    return Err(anyhow!(
+                        "配对码错误次数过多，本次请求已作废，请对方重新发起配对"
+                    ));
+                }
+                let left = pairing::PAIR_CODE_MAX_ATTEMPTS - attempts;
+                return Err(anyhow!(
+                    "配对码不正确，请核对对方屏幕上的 6 位数字（还可尝试 {left} 次）"
                 ));
             }
+            state.pair_requests[pos].clone()
+        };
+        if req.address.parse::<std::net::IpAddr>().is_err()
+            || !(1..=65535).contains(&req.sync_port)
+        {
+            return Err(anyhow!("配对请求的回传地址或端口无效，未修改本机配置"));
+        }
+        let frame = pairing::build_accept(
+            &self.session_config(),
+            &req.request_id,
+            &req.request_hash,
+            &req.device_id,
+        )
+        .map_err(|err| anyhow!(err))?;
+        let reply = self
+            .send_pair_frame(&req.address, req.sync_port, &frame)
+            .map_err(|err| {
+                anyhow!(
+                    "无法回传配对确认给 {}（{}）：{err}；未修改本机配置，请稍后重试",
+                    req.device_name,
+                    req.address
+                )
+            })?;
+        if get_str(&reply, "type") != "pair_ack" {
+            let msg = get_str(&reply, "message");
+            return Err(anyhow!(
+                "对方未接受配对确认{}；本机配置未改动",
+                if msg.is_empty() {
+                    String::new()
+                } else {
+                    format!("：{msg}")
+                }
+            ));
         }
         self.apply_pair_secret(
             &req.secret,
@@ -2741,30 +2897,40 @@ impl Orchestrator {
             let mut state = self.state.lock().unwrap();
             state.pair_requests.retain(|r| r.request_id != req.request_id);
         }
+        self.publish_peers(true);
         Ok(json!({"ok": true, "device_name": req.device_name}))
     }
 
-    /// B 点「忽略」：丢弃待确认请求并告知 A。
+    /// B 点「忽略」：丢弃待确认请求并发送签名拒绝帧通知 A（A 验签后才清除等待）。
     pub fn reject_pair(self: &Arc<Self>, request_id: &str) -> Result<Value> {
-        let (address, port) = {
+        let req = {
             let mut state = self.state.lock().unwrap();
             let pos = state
                 .pair_requests
                 .iter()
                 .position(|r| r.request_id == request_id)
                 .ok_or_else(|| anyhow!("配对请求不存在或已过期"))?;
-            let req = state.pair_requests.remove(pos);
-            (req.address, req.sync_port)
+            state.pair_requests.remove(pos)
         };
-        let frame = json!({"type": pairing::PAIR_REJECT, "request_id": request_id});
+        let frame = pairing::build_reject(
+            &self.session_config(),
+            request_id,
+            &req.request_hash,
+            &req.device_id,
+            "对方未同意配对",
+        )
+        .map_err(|err| anyhow!(err))?;
+        let address = req.address;
+        let port = req.sync_port;
         let this = Arc::clone(self);
         std::thread::Builder::new()
             .name("lansync-pair-reject".into())
             .spawn(move || {
-                if port > 0 && !address.is_empty() {
+                if (1..=65535).contains(&port) && address.parse::<std::net::IpAddr>().is_ok() {
                     let _ = this.send_pair_frame(&address, port, &frame);
                 }
             })?;
+        self.publish_peers(true);
         Ok(json!({"ok": true}))
     }
 
@@ -3974,6 +4140,17 @@ impl SyncHost for Orchestrator {
         if peer.device_id == device_id {
             return;
         }
+        let incoming_pub = {
+            let raw = peer.device_pub.trim().to_lowercase();
+            if raw.is_empty()
+                || crate::device_key::ecdh_public_from_ecdsa_public_hex(&raw).is_err()
+            {
+                String::new()
+            } else {
+                raw
+            }
+        };
+        let pinned_norm = pinned_pub.to_lowercase();
         let now = now_secs();
         let raw = address.or(Some(&peer.address)).unwrap_or("");
         let (candidate, candidate_port) = match parse_peer_address(raw, peer.sync_port) {
@@ -3994,13 +4171,13 @@ impl SyncHost for Orchestrator {
         } else {
             AddrSource::Discovery
         };
-        let (name, address_text, port, changed) = {
+        let (name, address_text, port, changed, pubkey_conflict) = {
             let mut state = self.state.lock().unwrap();
             let existed = state.peers.contains_key(&peer.device_id);
             let runtime = state.peers.entry(peer.device_id.clone()).or_insert_with(|| PeerRuntime {
                 device_id: peer.device_id.clone(),
                 name: peer.device_name.clone(),
-                device_pub: peer.device_pub.clone(),
+                device_pub: incoming_pub.clone(),
                 address: String::new(),
                 port: 0,
                 address_source: AddrSource::Discovery,
@@ -4014,80 +4191,102 @@ impl SyncHost for Orchestrator {
                 protocol: peer.protocol,
             });
             let mut changed = !existed;
-            // 已绑定公钥就是身份证：发现包（未经签名）不得覆盖，防止身份被污染。
-            if !pinned_pub.is_empty() {
-                if runtime.device_pub != pinned_pub {
-                    runtime.device_pub = pinned_pub.clone();
+            // 已绑定公钥（peer_keys）与首次已记录公钥（TOFU）都不允许被未签名的发现包
+            // 静默换掉：LS3 虽无签名，但绝不许把已知 device_id 的公钥覆盖成攻击者公钥。
+            let pubkey_conflict = pinned_norm.is_empty()
+                && !runtime.device_pub.is_empty()
+                && !incoming_pub.is_empty()
+                && !runtime.device_pub.eq_ignore_ascii_case(&incoming_pub);
+            if pubkey_conflict {
+                runtime.last_seen = now;
+                (runtime.name.clone(), runtime.address.clone(), runtime.port, false, true)
+            } else {
+                if !pinned_norm.is_empty() {
+                    if runtime.device_pub != pinned_norm {
+                        runtime.device_pub = pinned_norm.clone();
+                        changed = true;
+                    }
+                } else if !incoming_pub.is_empty() && runtime.device_pub.is_empty() {
+                    runtime.device_pub = incoming_pub.clone();
                     changed = true;
                 }
-            } else if !peer.device_pub.is_empty() && runtime.device_pub != peer.device_pub {
-                runtime.device_pub = peer.device_pub.clone();
-                changed = true;
-            }
-            if !peer.device_name.is_empty() && runtime.name != peer.device_name {
-                runtime.name = peer.device_name.clone();
-                changed = true;
-            }
-            // 同地址时 merge 会保留旧来源；历史 manual_peers 里遗留的局域网地址
-            // 一旦收到组播包，就在这里纠正回「局域网」。
-            let effective_source = if peer.from_discovery {
-                AddrSource::Discovery
-            } else {
-                candidate_source
-            };
-            let (addr, p, mut source, alt, alt_p, alt_source) = merge_peer_address(
-                if runtime.address.is_empty() {
-                    None
+                if !peer.device_name.is_empty() && runtime.name != peer.device_name {
+                    runtime.name = peer.device_name.clone();
+                    changed = true;
+                }
+                // 同地址时 merge 会保留旧来源；历史 manual_peers 里遗留的局域网地址
+                // 一旦收到组播包，就在这里纠正回「局域网」。
+                let effective_source = if peer.from_discovery {
+                    AddrSource::Discovery
                 } else {
-                    Some((runtime.address.as_str(), runtime.port, runtime.address_source))
-                },
+                    candidate_source
+                };
+                let (addr, p, mut source, alt, alt_p, alt_source) = merge_peer_address(
+                    if runtime.address.is_empty() {
+                        None
+                    } else {
+                        Some((runtime.address.as_str(), runtime.port, runtime.address_source))
+                    },
+                    (
+                        runtime.alt_address.as_str(),
+                        runtime.alt_port,
+                        runtime.alt_source,
+                    ),
+                    (&candidate, candidate_port),
+                    effective_source,
+                );
+                if peer.from_discovery && addr == candidate {
+                    source = AddrSource::Discovery;
+                }
+                if runtime.address != addr
+                    || runtime.port != p
+                    || runtime.address_source != source
+                    || runtime.alt_address != alt
+                    || runtime.alt_port != alt_p
+                    || runtime.alt_source != alt_source
+                {
+                    runtime.address = addr;
+                    runtime.port = p;
+                    runtime.address_source = source;
+                    runtime.alt_address = alt;
+                    runtime.alt_port = alt_p;
+                    runtime.alt_source = alt_source;
+                    changed = true;
+                }
+                // 免密轻量发现包不带 folders，不能据此清空已握手的共享文件夹列表
+                // （否则同步照常进行，文件夹状态却会误判成「离线」）。
+                // 真正确认对端撤下共享的是带 folders 的 TCP 握手或 LS2 加密发现包。
+                if peer.folders_known && runtime.folders != peer.folders {
+                    runtime.folders = peer.folders.clone();
+                    changed = true;
+                }
+                // 发现报文里的版本只是线索（写死为 1），绝不能覆盖握手下
+                // 协商出的更高版本；只允许向上升级。
+                if peer.protocol > runtime.protocol {
+                    runtime.protocol = peer.protocol;
+                    changed = true;
+                }
+                runtime.last_seen = now;
                 (
-                    runtime.alt_address.as_str(),
-                    runtime.alt_port,
-                    runtime.alt_source,
-                ),
-                (&candidate, candidate_port),
-                effective_source,
-            );
-            if peer.from_discovery && addr == candidate {
-                source = AddrSource::Discovery;
+                    runtime.name.clone(),
+                    runtime.address.clone(),
+                    runtime.port,
+                    changed,
+                    false,
+                )
             }
-            if runtime.address != addr
-                || runtime.port != p
-                || runtime.address_source != source
-                || runtime.alt_address != alt
-                || runtime.alt_port != alt_p
-                || runtime.alt_source != alt_source
-            {
-                runtime.address = addr;
-                runtime.port = p;
-                runtime.address_source = source;
-                runtime.alt_address = alt;
-                runtime.alt_port = alt_p;
-                runtime.alt_source = alt_source;
-                changed = true;
-            }
-            // 免密轻量发现包不带 folders，不能据此清空已握手的共享文件夹列表
-            // （否则同步照常进行，文件夹状态却会误判成「离线」）。
-            // 真正确认对端撤下共享的是带 folders 的 TCP 握手或 LS2 加密发现包。
-            if peer.folders_known && runtime.folders != peer.folders {
-                runtime.folders = peer.folders.clone();
-                changed = true;
-            }
-            // 发现报文里的版本只是线索（写死为 1），绝不能覆盖握手下
-            // 协商出的更高版本；只允许向上升级。
-            if peer.protocol > runtime.protocol {
-                runtime.protocol = peer.protocol;
-                changed = true;
-            }
-            runtime.last_seen = now;
-            (
-                runtime.name.clone(),
-                runtime.address.clone(),
-                runtime.port,
-                changed,
-            )
         };
+        if pubkey_conflict {
+            if self.should_log_security(&format!("pubkey-conflict:{}", peer.device_id)) {
+                self.log(
+                    "WARNING",
+                    &format!(
+                        "收到与已记录公钥不同的同名设备广播（来自 {candidate}），已忽略其公钥与地址更新以防冒充"
+                    ),
+                );
+            }
+            return;
+        }
         let _ = self.store.upsert_peer(
             &peer.device_id,
             &name,
@@ -4246,7 +4445,14 @@ impl SyncHost for Orchestrator {
 
     fn on_pair_request(&self, frame: &Value, address: &str) -> bool {
         let peer_id = get_str(frame, "device_id");
-        let pinned = self.cfg.read().unwrap().peer_keys.get(&peer_id).cloned();
+        let pinned = self
+            .cfg
+            .read()
+            .unwrap()
+            .peer_keys
+            .get(&peer_id)
+            .cloned()
+            .filter(|p| !p.is_empty());
         let pub_hex = if let Some(pubkey) = pinned {
             // 已绑定过公钥的设备必须用绑定公钥验签，不允许请求帧自带公钥兜底。
             pubkey
@@ -4258,14 +4464,10 @@ impl SyncHost for Orchestrator {
                 .map(|r| r.device_pub.clone())
                 .unwrap_or_default()
         };
-        if pub_hex.is_empty() {
-            // 发现广播可能丢失/迟到：首次配对允许请求自带公钥验签，仍须本端人工点「确定」。
-            self.log("INFO", &format!("收到配对请求（{}），暂未缓存对方公钥，改用请求自带公钥验签", address));
-        }
         let req = match pairing::parse_request(frame, &self.session_config(), &pub_hex, address) {
             Ok(req) => req,
             Err(err) => {
-                self.log("WARNING", &format!("拒绝无效配对请求（{}）：{err}", address));
+                self.log("WARNING", &format!("拒绝无效配对请求（{address}）：{err}"));
                 return false;
             }
         };
@@ -4275,19 +4477,55 @@ impl SyncHost for Orchestrator {
             state
                 .seen_pair_requests
                 .retain(|_, at| now - *at <= pairing::PAIR_REQUEST_TTL);
+            while state.seen_pair_requests.len() >= 512 {
+                let oldest = state
+                    .seen_pair_requests
+                    .iter()
+                    .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(key) => {
+                        state.seen_pair_requests.remove(&key);
+                    }
+                    None => break,
+                }
+            }
             if state.seen_pair_requests.contains_key(&req.request_id) {
                 return false;
             }
             state
                 .pair_requests
                 .retain(|r| now - r.created_at <= pairing::PAIR_REQUEST_TTL);
-            if state.pair_requests.len() >= 10 {
-                return false;
+            if let Some(pos) = state
+                .pair_requests
+                .iter()
+                .position(|r| r.device_id == req.device_id)
+            {
+                if !state.pair_requests[pos].device_pub.eq_ignore_ascii_case(&req.device_pub) {
+                    logging::warn(
+                        "lansync.pairing",
+                        &format!(
+                            "拒绝同一设备 ID 携带不同公钥的并发配对请求（来自 {address}），防止顶掉待确认卡片"
+                        ),
+                    );
+                    return false;
+                }
+                // 同一公钥再次发来新请求（如发起方重启后重试）：原位替换旧卡片，
+                // 不占新名额，同时防止 10 条队列被同一设备刷屏塞满。
+                state.pair_requests[pos] = req.clone();
+            } else {
+                if state.pair_requests.len() >= 10 {
+                    logging::warn(
+                        "lansync.pairing",
+                        &format!("待确认配对请求已达 10 条上限，忽略来自 {address} 的新请求"),
+                    );
+                    return false;
+                }
+                state.pair_requests.push(req.clone());
             }
             state
                 .seen_pair_requests
                 .insert(req.request_id.clone(), now);
-            state.pair_requests.push(req);
         }
         self.bus.publish(json!({"type": "pair_request"}));
         true
@@ -4295,7 +4533,7 @@ impl SyncHost for Orchestrator {
 
     fn on_pair_accept(&self, frame: &Value, address: &str) -> bool {
         let request_id = get_str(frame, "request_id");
-        let (sent, pub_hex) = {
+        let sent = {
             let state = self.state.lock().unwrap();
             let Some(sent) = state
                 .sent_pair_requests
@@ -4305,21 +4543,20 @@ impl SyncHost for Orchestrator {
             else {
                 return false;
             };
-            let pub_hex = state
-                .peers
-                .get(&sent.device_id)
-                .map(|r| r.device_pub.clone())
-                .unwrap_or_default();
-            (sent, pub_hex)
+            sent
         };
-        match pairing::parse_accept(frame, &sent.request_id, &pub_hex) {
-            Ok((id, name)) if id == sent.device_id => {
-                // 验签通过后才移除待确认请求，防止伪造确认帧把合法请求删掉。
-                self.state
-                    .lock()
-                    .unwrap()
-                    .sent_pair_requests
-                    .retain(|r| r.request_id != sent.request_id);
+        let local_id = self.cfg.read().unwrap().device_id.clone();
+        // 验签公钥只用发起时存入 SentPair 的快照公钥（sent.device_pub），
+        // 绝不重读可被广播/会话改写的 state.peers.device_pub，也绝不回退帧内 pub。
+        match pairing::parse_accept(
+            frame,
+            &sent.request_id,
+            &sent.request_hash,
+            &sent.device_id,
+            &local_id,
+            &sent.device_pub,
+        ) {
+            Ok((id, name)) => {
                 let peer_address = if sent.address.is_empty() {
                     address.to_string()
                 } else {
@@ -4327,34 +4564,30 @@ impl SyncHost for Orchestrator {
                 };
                 let mut port = sent.port;
                 if port <= 0 {
-                    port = self
-                        .state
-                        .lock()
-                        .unwrap()
-                        .peers
-                        .get(&id)
-                        .map(|r| r.port)
-                        .unwrap_or(0);
+                    port = self.cfg.read().unwrap().sync_port;
                 }
-                let device_pub = if !sent.device_pub.is_empty() {
-                    sent.device_pub.clone()
-                } else {
-                    get_str(frame, "pub")
-                };
+                // A 的群组口令保持不变：把 A 原口令再写一次（幂等），避免换口令顶掉其他设备。
+                let local_secret = self.cfg.read().unwrap().cluster_secret.clone();
                 if let Err(err) = self.apply_pair_secret(
-                    &sent.secret,
+                    &local_secret,
                     &id,
                     &peer_address,
                     port,
                     &name,
-                    &device_pub,
+                    &sent.device_pub,
                 ) {
                     self.log("WARNING", &format!("应用配对结果失败：{err}"));
                     return false;
                 }
+                // 写盘与应用全部成功后再移除待确认请求：若中途失败保留它，
+                // 对方修好原因后重试确认仍能成功。
+                self.state
+                    .lock()
+                    .unwrap()
+                    .sent_pair_requests
+                    .retain(|r| r.request_id != sent.request_id);
                 true
             }
-            Ok(_) => false,
             Err(err) => {
                 self.log("WARNING", &format!("拒绝无效配对确认：{err}"));
                 false
@@ -4362,27 +4595,55 @@ impl SyncHost for Orchestrator {
         }
     }
 
-    /// 对端点「忽略」：清理本机等待中的配对请求并通知界面，不再干等 5 分钟。
-    fn on_pair_reject(&self, frame: &Value) {
+    /// 对端点「忽略」：签名与 request_hash 验证通过后才清理等待请求；伪造拒绝直接忽略。
+    fn on_pair_reject(&self, frame: &Value, _address: &str) -> bool {
         let request_id = get_str(frame, "request_id");
-        let removed = {
-            let mut state = self.state.lock().unwrap();
+        let sent = {
+            let state = self.state.lock().unwrap();
             state
                 .sent_pair_requests
                 .iter()
-                .position(|r| r.request_id == request_id)
-                .map(|pos| state.sent_pair_requests.remove(pos))
+                .find(|r| r.request_id == request_id)
+                .cloned()
         };
-        if let Some(sent) = removed {
-            let name = if sent.device_name.is_empty() {
-                sent.device_id.clone()
-            } else {
-                sent.device_name.clone()
-            };
-            self.log("WARNING", &format!("对方未同意配对：{name}"));
-            self.bus
-                .publish(json!({"type": "pair_rejected", "device_name": name}));
+        let Some(sent) = sent else {
+            return false;
+        };
+        let local_id = self.cfg.read().unwrap().device_id.clone();
+        if let Err(err) = pairing::parse_reject(
+            frame,
+            &sent.request_id,
+            &sent.request_hash,
+            &sent.device_id,
+            &local_id,
+            &sent.device_pub,
+        ) {
+            self.log("DEBUG", &format!("忽略无效或伪造的配对拒绝帧：{err}"));
+            return false;
         }
+        self.state
+            .lock()
+            .unwrap()
+            .sent_pair_requests
+            .retain(|r| r.request_id != request_id);
+        let name = if sent.device_name.is_empty() {
+            sent.device_id.clone()
+        } else {
+            sent.device_name.clone()
+        };
+        self.log("WARNING", &format!("对方未同意配对：{name}"));
+        let reason = get_str(frame, "reason");
+        let message = if reason.is_empty() {
+            "对方未同意配对".to_string()
+        } else {
+            reason
+        };
+        self.bus.publish(json!({
+            "type": "pair_rejected",
+            "device_name": name,
+            "message": message,
+        }));
+        true
     }
 }
 
@@ -5059,6 +5320,275 @@ mod tests {
             0.0,
             "同步写盘造成的扫描变化必须清零，不能永远停在待同步"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_host(tag: &str) -> (std::path::PathBuf, std::sync::Arc<Orchestrator>) {
+        let dir = crate::testutil::test_dir(tag);
+        std::fs::create_dir_all(dir.join("shared")).unwrap();
+        let mut cfg = Config::new(dir.join("data"));
+        cfg.ensure_identity();
+        cfg.discovery_enabled = false;
+        cfg.sync_port = crate::util::free_tcp_port().unwrap() as i64;
+        cfg.add_folder(dir.join("shared").to_str().unwrap(), None, None)
+            .unwrap();
+        let host = Orchestrator::new(cfg, "test", false, Some(false), 5.0).unwrap();
+        (dir, host)
+    }
+
+    #[test]
+    fn discovery_cannot_overwrite_known_pubkey_or_redirect_address() {
+        let (dir, host) = make_test_host("pubkey-no-overwrite");
+        let priv1 = crate::device_key::generate_private_hex().unwrap();
+        let pub1 = crate::device_key::public_hex_from_private(&priv1).unwrap();
+        let priv2 = crate::device_key::generate_private_hex().unwrap();
+        let pub2 = crate::device_key::public_hex_from_private(&priv2).unwrap();
+        let base = PeerInfo {
+            device_id: "peer-stable".into(),
+            device_name: "真设备".into(),
+            device_pub: pub1.clone(),
+            address: "192.168.1.50".into(),
+            sync_port: 18788,
+            folders: Vec::new(),
+            digests: HashMap::new(),
+            bucket_digests: HashMap::new(),
+            protocol: crate::protocol::PROTOCOL_VERSION,
+            from_discovery: true,
+            folders_known: false,
+        };
+        host.note_peer(&base, Some("192.168.1.50"));
+        // 伪造 LS3：同 device_id、不同公钥、来源 IP 不同 → 公钥与主地址都必须保持原样。
+        let mut spoof = base.clone();
+        spoof.device_pub = pub2.clone();
+        spoof.device_name = "冒充设备".into();
+        spoof.address = "192.168.1.99".into();
+        host.note_peer(&spoof, Some("192.168.1.99"));
+        {
+            let state = host.state.lock().unwrap();
+            let rt = state.peers.get("peer-stable").unwrap();
+            assert_eq!(rt.device_pub, pub1, "未绑定公钥也不得被后续广播覆盖");
+            assert_eq!(rt.address, "192.168.1.50", "冲突公钥广播不得改走主地址");
+            assert_eq!(rt.name, "真设备");
+        }
+        // 无效公钥字符串也不写入运行时缓存。
+        let mut bad = base.clone();
+        bad.device_id = "peer-bad-pub".into();
+        bad.device_pub = "not-a-valid-key".into();
+        host.note_peer(&bad, Some("192.168.1.60"));
+        assert!(
+            host.state.lock().unwrap().peers["peer-bad-pub"].device_pub.is_empty(),
+            "非法公钥不得进入 device_pub"
+        );
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_snapshots_never_expose_incoming_sas_or_secret() {
+        let (dir, host) = make_test_host("pair-snapshot-leak");
+        {
+            let mut state = host.state.lock().unwrap();
+            state.pair_requests.push(crate::pairing::PairRequest {
+                request_id: "req-in-1".into(),
+                device_id: "peer-in".into(),
+                device_name: "发起方".into(),
+                secret: "top-secret-cluster-pass".into(),
+                created_at: now_secs(),
+                address: "127.0.0.1".into(),
+                sync_port: 18788,
+                device_pub: "ab".into(),
+                request_hash: "hash-in".into(),
+                sas: "482916".into(),
+                attempts: 0,
+            });
+            state.sent_pair_requests.push(SentPair {
+                request_id: "req-out-1".into(),
+                device_id: "peer-out".into(),
+                device_name: "接收方".into(),
+                created_at: now_secs(),
+                address: "127.0.0.1".into(),
+                port: 18789,
+                device_pub: "cd".into(),
+                request_hash: "hash-out".into(),
+                sas: "739104".into(),
+            });
+        }
+        let snap = host.snapshot();
+        let incoming = &snap["pair_requests"][0];
+        assert!(incoming.get("sas").is_none(), "B 端待确认列表绝不返回 6 位答案码");
+        assert!(incoming.get("secret").is_none(), "绝不返回群组口令");
+        assert!(incoming.get("request_hash").is_none());
+        let raw = serde_json::to_string(&snap).unwrap();
+        assert!(!raw.contains("top-secret-cluster-pass"));
+        // 6 位纯数字不做全 JSON 子串搜索（可能随机撞上 created_at 小数位造成 flaky），
+        // 严格断言结构字段不存在即可。
+        assert!(incoming.get("sas").is_none() && incoming.get("secret").is_none());
+        assert_eq!(snap["sent_pair_requests"][0]["sas"], "739104");
+        assert_eq!(
+            snap["sent_pair_requests"][0]["port"],
+            18789,
+            "sent_pair_requests 必须带 port 供手动行按 IP:端口 匹配"
+        );
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_pair_requests_resist_same_id_pubkey_swap() {
+        let (dir, host) = make_test_host("pair-queue-swap");
+        let host_id = host.cfg.read().unwrap().device_id.clone();
+        let host_pub = crate::device_key::public_hex_from_private(&host.cfg.read().unwrap().device_key).unwrap();
+        let make_attacker_session = |id: &str| {
+            let mut s = host.session_config();
+            s.device_id = id.to_string();
+            s.device_name = "同名设备".into();
+            s.device_key = crate::device_key::generate_private_hex().unwrap();
+            s
+        };
+        let s1 = make_attacker_session("same-victim-id");
+        let s2 = make_attacker_session("same-victim-id");
+        let f1 = pairing::build_request(&s1, &host_id, &host_pub, "secret-pass-1").unwrap();
+        let f2 = pairing::build_request(&s2, &host_id, &host_pub, "secret-pass-2").unwrap();
+        assert!(host.on_pair_request(&f1, "127.0.0.1"), "首个合法签名请求应入队");
+        assert!(
+            !host.on_pair_request(&f2, "127.0.0.1"),
+            "同 device_id 换公钥的并发请求必须被拒绝，不能顶掉第一张卡片"
+        );
+        // 同一公钥的新请求（如发起方重启重试）原位替换，不挤占队列名额。
+        let f1_new = pairing::build_request(&s1, &host_id, &host_pub, "secret-pass-1").unwrap();
+        assert!(host.on_pair_request(&f1_new, "127.0.0.1"));
+        {
+            let state = host.state.lock().unwrap();
+            assert_eq!(state.pair_requests.len(), 1);
+            assert_eq!(
+                state.pair_requests[0].request_id,
+                get_str(&f1_new, "request_id")
+            );
+            assert_ne!(state.pair_requests[0].device_pub, "");
+        }
+        // 旧 request_id 重放必须被拒绝。
+        assert!(!host.on_pair_request(&f1, "127.0.0.1"), "重放旧请求编号应拒绝");
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_accept_uses_sent_pubkey_and_reject_requires_signature() {
+        let (dir, host) = make_test_host("pair-toctou-and-forgery");
+        let local_id = host.cfg.read().unwrap().device_id.clone();
+        let a_secret = host.cfg.read().unwrap().cluster_secret.clone();
+
+        let b_priv = crate::device_key::generate_private_hex().unwrap();
+        let b_pub = crate::device_key::public_hex_from_private(&b_priv).unwrap();
+        let c_priv = crate::device_key::generate_private_hex().unwrap();
+        let c_pub = crate::device_key::public_hex_from_private(&c_priv).unwrap();
+        let att_priv = crate::device_key::generate_private_hex().unwrap();
+        let att_pub = crate::device_key::public_hex_from_private(&att_priv).unwrap();
+
+        let mut b_sess = host.session_config();
+        b_sess.device_id = "peer-b-real".into();
+        b_sess.device_key = b_priv.clone();
+        let mut c_sess = host.session_config();
+        c_sess.device_id = "peer-c-real".into();
+        c_sess.device_key = c_priv.clone();
+        let mut att_sess = host.session_config();
+        att_sess.device_id = "peer-c-real".into();
+        att_sess.device_key = att_priv.clone();
+
+        // 场景 1：B→A 的请求以 b_pub 发起；随后 state.peers 里的公钥被污染成攻击者 att_pub。
+        let req_b = pairing::build_request(&host.session_config(), "peer-b-real", &b_pub, &a_secret).unwrap();
+        let rid_b = get_str(&req_b, "request_id");
+        let rh_b = pairing::request_hash(&req_b);
+        {
+            let mut state = host.state.lock().unwrap();
+            state.sent_pair_requests.push(SentPair {
+                request_id: rid_b.clone(),
+                device_id: "peer-b-real".into(),
+                device_name: "B".into(),
+                created_at: now_secs(),
+                address: "127.0.0.1".into(),
+                port: 18788,
+                device_pub: b_pub.clone(),
+                request_hash: rh_b.clone(),
+                sas: pairing::sas_from_hash(&rh_b),
+            });
+            state.peers.insert(
+                "peer-b-real".into(),
+                PeerRuntime {
+                    device_id: "peer-b-real".into(),
+                    name: "B".into(),
+                    device_pub: att_pub.clone(),
+                    address: "127.0.0.1".into(),
+                    port: 18788,
+                    address_source: AddrSource::Discovery,
+                    alt_address: String::new(),
+                    alt_port: 0,
+                    alt_source: AddrSource::Discovery,
+                    folders: Vec::new(),
+                    last_seen: now_secs(),
+                    connected_at: 0.0,
+                    handshake_at: 0.0,
+                    protocol: crate::protocol::PROTOCOL_VERSION,
+                },
+            );
+        }
+        let accept_b = pairing::build_accept(&b_sess, &rid_b, &rh_b, &local_id).unwrap();
+        assert!(
+            host.on_pair_accept(&accept_b, "127.0.0.1"),
+            "真 B 用真私钥回签必须成功（不能被 state.peers 里被污染的公钥带偏）"
+        );
+        assert_eq!(
+            host.cfg.read().unwrap().peer_keys.get("peer-b-real").map(String::as_str),
+            Some(b_pub.as_str()),
+            "钉扎的必须是真 B 的公钥而不是被污染的内存公钥"
+        );
+        assert_eq!(
+            host.cfg.read().unwrap().cluster_secret,
+            a_secret,
+            "A 发起配对后自身群组口令必须保持不变"
+        );
+
+        // 场景 2：攻击者用自己的私钥签确认帧（含 `pub`=att_pub），不得通过 `sent.device_pub` 校验，
+        // 且不得把合法待确认请求删掉。
+        let req_c = pairing::build_request(&host.session_config(), "peer-c-real", &c_pub, &a_secret).unwrap();
+        let rid_c = get_str(&req_c, "request_id");
+        let rh_c = pairing::request_hash(&req_c);
+        host.state.lock().unwrap().sent_pair_requests.push(SentPair {
+            request_id: rid_c.clone(),
+            device_id: "peer-c-real".into(),
+            device_name: "C".into(),
+            created_at: now_secs(),
+            address: "127.0.0.1".into(),
+            port: 18789,
+            device_pub: c_pub.clone(),
+            request_hash: rh_c.clone(),
+            sas: pairing::sas_from_hash(&rh_c),
+        });
+        let forged_accept = pairing::build_accept(&att_sess, &rid_c, &rh_c, &local_id).unwrap();
+        assert!(
+            !host.on_pair_accept(&forged_accept, "127.0.0.1"),
+            "攻击者公钥不在 sent 快照里，确认帧必须验签失败"
+        );
+        assert!(!host.cfg.read().unwrap().peer_keys.contains_key("peer-c-real"));
+        assert!(
+            host.state.lock().unwrap().sent_pair_requests.iter().any(|r| r.request_id == rid_c),
+            "伪造确认失败不得删除合法待确认请求"
+        );
+
+        // 场景 3：无签名/攻击者签名的 pair_reject 不能清等待；真 C 签名的拒绝帧才生效。
+        let bare_rej = json!({"type": pairing::PAIR_REJECT, "request_id": rid_c});
+        assert!(!host.on_pair_reject(&bare_rej, "127.0.0.1"));
+        let attacker_rej = pairing::build_reject(&att_sess, &rid_c, &rh_c, &local_id, "假拒绝").unwrap();
+        assert!(
+            !host.on_pair_reject(&attacker_rej, "127.0.0.1"),
+            "攻击者私钥签的拒绝帧同样必须拒绝"
+        );
+        assert!(host.state.lock().unwrap().sent_pair_requests.iter().any(|r| r.request_id == rid_c));
+        let real_rej = pairing::build_reject(&c_sess, &rid_c, &rh_c, &local_id, "对方未同意配对").unwrap();
+        assert!(host.on_pair_reject(&real_rej, "127.0.0.1"), "真 C 私钥签名的拒绝帧生效");
+        assert!(!host.state.lock().unwrap().sent_pair_requests.iter().any(|r| r.request_id == rid_c));
+
+        drop(host);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

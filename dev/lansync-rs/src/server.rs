@@ -290,8 +290,13 @@ fn handle_connection(
     }
     if first_type == PAIR_REJECT {
         // 对方点了「忽略」：清理本机等待中的配对请求并通知界面，不再干等 TTL。
-        host.on_pair_reject(&first_frame);
-        let _ = writer.write_json(&serde_json::json!({"type": "pair_reject_ack"}), false);
+        let ok = host.on_pair_reject(&first_frame, &address);
+        let reply = if ok {
+            serde_json::json!({"type": "pair_reject_ack", "ok": true})
+        } else {
+            serde_json::json!({"type": "pair_reject_ack", "ok": false})
+        };
+        let _ = writer.write_json(&reply, false);
         return;
     }
     let digests: HashMap<String, String> = cfg

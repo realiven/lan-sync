@@ -592,27 +592,93 @@ pub fn system_tool(relative: &str, fallback: &str) -> PathBuf {
     }
 }
 
-/// 路径是否位于当前用户可写目录（用户配置/临时目录/公共目录），用于拒绝从中安装系统服务。
-pub fn is_user_writable_path(path: &Path) -> bool {
-    let resolved = resolve_path(path).to_string_lossy().to_ascii_lowercase();
-    for var in ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "PUBLIC"] {
-        let Ok(value) = std::env::var(var) else {
-            continue;
-        };
-        let root = resolve_path(Path::new(&value))
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        if root.is_empty() {
-            continue;
-        }
-        if resolved == root
+fn path_is_under_root(resolved: &str, root: &str) -> bool {
+    !root.is_empty()
+        && (resolved == root
             || resolved.starts_with(&format!("{root}\\"))
-            || resolved.starts_with(&format!("{root}/"))
-        {
+            || resolved.starts_with(&format!("{root}/")))
+}
+
+fn is_user_writable_in_roots(
+    resolved_lower: &str,
+    user_roots: &[String],
+    programdata_root: Option<&str>,
+) -> bool {
+    if user_roots
+        .iter()
+        .any(|root| path_is_under_root(resolved_lower, root))
+    {
+        return true;
+    }
+    // `C:\ProgramData` 根目录本身任何普通用户都可创建子项（可预置恶意目录）；
+    // 但其下的专属子目录（如 `C:\ProgramData\LanSync`）由管理员创建后是安全的，不能一刀切拒绝。
+    if let Some(pd) = programdata_root {
+        let pd = pd.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if !pd.is_empty() && resolved_lower == pd {
             return true;
         }
     }
     false
+}
+
+/// 路径是否位于当前用户可写目录（用户配置/临时目录/公共目录/ProgramData 根），用于拒绝从中安装系统服务。
+pub fn is_user_writable_path(path: &Path) -> bool {
+    let resolved = resolve_path(path).to_string_lossy().to_ascii_lowercase();
+    let mut roots = Vec::new();
+    for var in ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "PUBLIC"] {
+        let Ok(value) = std::env::var(var) else {
+            continue;
+        };
+        if value.trim().is_empty() {
+            continue;
+        }
+        let root = resolve_path(Path::new(&value))
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if !root.is_empty() {
+            roots.push(root);
+        }
+    }
+    let pd_root = std::env::var("ProgramData")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| resolve_path(Path::new(&v)).to_string_lossy().to_ascii_lowercase());
+    is_user_writable_in_roots(&resolved, &roots, pd_root.as_deref())
+}
+
+#[cfg(test)]
+mod writable_path_tests {
+    use super::{is_user_writable_in_roots, path_is_under_root};
+
+    #[test]
+    fn user_writable_rules_distinguish_programdata_root_from_lansync_subdir() {
+        let roots = vec![r"c:\users\alice".to_string()];
+        assert!(path_is_under_root(r"c:\users\alice\data", &roots[0]));
+        assert!(!path_is_under_root(r"c:\users\alice2\data", &roots[0]), "相邻前缀目录不算子路径");
+        assert!(is_user_writable_in_roots(
+            r"c:\users\alice\lan-sync",
+            &roots,
+            Some(r"c:\programdata")
+        ));
+        assert!(is_user_writable_in_roots(
+            r"c:\programdata",
+            &roots,
+            Some(r"c:\programdata")
+        ));
+        assert!(
+            !is_user_writable_in_roots(
+                r"c:\programdata\lansync",
+                &roots,
+                Some(r"c:\programdata")
+            ),
+            "C:\\ProgramData\\LanSync 是文档推荐的服务数据目录，不能被误拒"
+        );
+        assert!(!is_user_writable_in_roots(
+            r"c:\program files\lansync\data",
+            &roots,
+            Some(r"c:\programdata")
+        ));
+    }
 }
 
 /// 进程级单实例锁（沿用同一把 `lansync.lock`，多进程不会同时跑）。

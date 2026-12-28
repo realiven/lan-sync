@@ -77,7 +77,10 @@ function Step($pct, $phase, $detail, $done, $ok) {{
   try {{ $obj | ConvertTo-Json -Compress | Set-Content -LiteralPath (LongPath $statusFile) -Encoding utf8 -ErrorAction Stop }}
   catch {{ try {{ [System.IO.File]::WriteAllText((LongPath $statusFile), ($obj | ConvertTo-Json -Compress)) }} catch {{ }} }}
 }}
-function Finish($ok, $phase, $detail) {{ Step 100 $phase $detail $true $ok }}
+function Remove-ScriptSelf {{
+  try {{ if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction Stop }} }} catch {{ }}
+}}
+function Finish($ok, $phase, $detail) {{ Step 100 $phase $detail $true $ok; Remove-ScriptSelf }}
 Log '=== begin update ==='
 Step 96 '正在准备替换' '等待旧程序退出，释放 exe 文件' $false $false
 
@@ -106,10 +109,52 @@ $loaderBak = $loaderDst + '.old'
 $loaderBakL = LongPath $loaderBak
 
 function Restore-Loader {{
-  if ($newLoader -and (Test-Path -LiteralPath $loaderBakL)) {{
-    Copy-Item -LiteralPath $loaderBakL -Destination $loaderDstL -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $loaderBakL -Force -ErrorAction SilentlyContinue
+  if (-not $newLoader) {{ return $true }}
+  if (-not (Test-Path -LiteralPath $loaderBakL)) {{ return $true }}
+  try {{
+    Copy-Item -LiteralPath $loaderBakL -Destination $loaderDstL -Force -ErrorAction Stop
+    Remove-Item -LiteralPath $loaderBakL -Force -ErrorAction Stop
+    return $true
+  }} catch {{
+    Log ('restore loader failed: ' + $_.Exception.Message)
+    return $false
   }}
+}}
+
+function Restore-Exe {{
+  if (-not (Test-Path -LiteralPath $backupL)) {{ return $false }}
+  for ($i = 0; $i -lt 10; $i++) {{
+    try {{
+      Copy-Item -LiteralPath $backupL -Destination $targetL -Force -ErrorAction Stop
+      $same = ((Get-FileHash -LiteralPath $targetL -Algorithm SHA256 -ErrorAction Stop).Hash -eq (Get-FileHash -LiteralPath $backupL -Algorithm SHA256 -ErrorAction Stop).Hash)
+      if ($same) {{
+        if ($sibling) {{ Copy-Item -LiteralPath $targetL -Destination $siblingL -Force -ErrorAction Stop }}
+        Remove-Item -LiteralPath $backupL -Force -ErrorAction SilentlyContinue
+        return $true
+      }}
+    }} catch {{ Log ('restore exe retry ' + $i + ': ' + $_.Exception.Message) }}
+    Start-Sleep -Milliseconds 500
+  }}
+  return $false
+}}
+
+function Write-Sums {{
+  try {{
+    $sumsL = LongPath (Join-Path $workdir 'SHA256SUMS.txt')
+    $lines = @()
+    if (Test-Path -LiteralPath $targetL) {{
+      $h1 = (Get-FileHash -LiteralPath $targetL -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
+      $lines += ($h1 + '  ' + $targetName)
+    }}
+    if (Test-Path -LiteralPath $loaderDstL) {{
+      $h2 = (Get-FileHash -LiteralPath $loaderDstL -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
+      $lines += ($h2 + '  ' + [System.IO.Path]::GetFileName($loaderDst))
+    }}
+    if ($lines.Count -gt 0) {{
+      [System.IO.File]::WriteAllText($sumsL, (($lines -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
+      Log 'SHA256SUMS.txt updated'
+    }}
+  }} catch {{ Log ('write SHA256SUMS failed: ' + $_.Exception.Message) }}
 }}
 
 function Clean-Loader {{
@@ -252,9 +297,14 @@ if ($newLoader) {{
   }}
   if (-not $lcopied) {{
     Log 'copy loader failed, rolling back exe'
-    Restore-Loader
-    try {{ Copy-Item -LiteralPath $backupL -Destination $targetL -Force -ErrorAction Stop }} catch {{ }}
-    Finish $false '更新失败' '无法写入 WebView2Loader.dll（可能被安全软件锁定），已恢复旧版本'
+    $loaderOk = (Restore-Loader) -eq $true
+    $exeOk = (Restore-Exe) -eq $true
+    Write-Sums
+    if ($loaderOk -and $exeOk) {{
+      Finish $false '更新失败' '无法写入 WebView2Loader.dll（可能被安全软件锁定），已恢复旧版本'
+    }} else {{
+      Finish $false '更新失败' '无法写入 WebView2Loader.dll，且自动恢复旧版本未完全成功；请手动用便携包覆盖'
+    }}
     Restart-Old
     exit 1
   }}
@@ -268,6 +318,42 @@ if ($mode -eq 'service') {{
   Step 99 '正在启动后台服务' '正在重新启动 LanSync 服务' $false $false
   $svcOut = sc.exe start {service} 2>&1 | Out-String
   Log ('sc start -> ' + $svcOut.Trim())
+  # 慢盘/迁移时服务首次 HTTP 就绪可能超过 3 秒：轮询最多 18 秒再判失败。
+  $svcStarted = $false
+  for ($i = 0; $i -lt 12; $i++) {{
+    Step 99 '正在启动后台服务' ('第 ' + ($i + 1) + '/12 次确认新版本服务接口') $false $false
+    Start-Sleep -Milliseconds 1500
+    if (Test-NewApp) {{ $svcStarted = $true; break }}
+  }}
+  if ($svcStarted) {{
+    Log ('new version ' + $version + ' confirmed listening')
+    Remove-Item -LiteralPath $backupL -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
+    Clean-Loader
+    Write-Sums
+    Finish $true '更新完成' ('后台服务已启动，新版本 v' + $version + ' 运行中')
+  }} else {{
+    Log 'service start failed, rolling back'
+    # 回滚覆盖前必须先停掉可能已启动的新服务进程，否则文件被占用导致回滚失败。
+    $stopOut = sc.exe stop {service} 2>&1 | Out-String
+    Log ('sc stop before rollback -> ' + $stopOut.Trim())
+    for ($i = 0; $i -lt 20; $i++) {{
+      if (-not (Test-NewApp)) {{ break }}
+      Start-Sleep -Milliseconds 500
+    }}
+    Start-Sleep -Seconds 1
+    $loaderOk = (Restore-Loader) -eq $true
+    $exeOk = (Restore-Exe) -eq $true
+    Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
+    Write-Sums
+    $svcOut = sc.exe start {service} 2>&1 | Out-String
+    Log ('sc restart after rollback -> ' + $svcOut.Trim())
+    if ($loaderOk -and $exeOk) {{
+      Finish $false '启动失败' '服务未能启动新版本，已恢复并启动旧版本'
+    }} else {{
+      Finish $false '启动失败' '服务未能启动新版本，且自动恢复旧版本未完全成功；请手动用便携包覆盖'
+    }}
+  }}
 }} else {{
   Start-Sleep -Seconds 2
   for ($i = 0; $i -lt 6; $i++) {{
@@ -279,42 +365,25 @@ if ($mode -eq 'service') {{
       Remove-Item -LiteralPath $backupL -Force -ErrorAction SilentlyContinue
       Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
       Clean-Loader
+      Write-Sums
       Finish $true '更新完成' ('新版本 v' + $version + ' 已启动')
       exit 0
     }}
   }}
   Log 'new version failed to start, rolling back'
-  try {{
-    Stop-Started
-    Restore-Loader
-    Copy-Item -LiteralPath $backupL -Destination $targetL -Force -ErrorAction Stop
-    if ($sibling) {{ Copy-Item -LiteralPath $targetL -Destination $siblingL -Force -ErrorAction SilentlyContinue }}
-    Remove-Item -LiteralPath $backupL -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
-  }} catch {{ Log ('rollback failed: ' + $_.Exception.Message) }}
-  Finish $false '启动失败' '新版本未能自动启动，已恢复旧版本'
+  Stop-Started
+  Start-Sleep -Seconds 1
+  $loaderOk = (Restore-Loader) -eq $true
+  $exeOk = (Restore-Exe) -eq $true
+  Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
+  Write-Sums
+  if ($loaderOk -and $exeOk) {{
+    Finish $false '启动失败' '新版本未能自动启动，已恢复旧版本'
+  }} else {{
+    Finish $false '启动失败' '新版本未能自动启动，且自动恢复旧版本未完全成功；请手动用便携包覆盖'
+  }}
   Start-App
   exit 1
-}}
-Start-Sleep -Seconds 3
-if (Test-NewApp) {{
-  Log ('new version ' + $version + ' confirmed listening')
-  Remove-Item -LiteralPath $backupL -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
-  Clean-Loader
-  Finish $true '更新完成' ('后台服务已启动，新版本 v' + $version + ' 运行中')
-}} else {{
-  Log 'service start failed, rolling back'
-  try {{
-    Restore-Loader
-    Copy-Item -LiteralPath $backupL -Destination $targetL -Force -ErrorAction Stop
-    if ($sibling) {{ Copy-Item -LiteralPath $targetL -Destination $siblingL -Force -ErrorAction SilentlyContinue }}
-    Remove-Item -LiteralPath $backupL -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
-  }} catch {{ Log ('rollback failed: ' + $_.Exception.Message) }}
-  Finish $false '启动失败' '服务未能启动，已恢复旧版本'
-  $svcOut = sc.exe start {service} 2>&1 | Out-String
-  Log ('sc restart -> ' + $svcOut.Trim())
 }}
 Log '=== done ==='
 "#,
@@ -410,6 +479,11 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// 清理 update 目录里超过 24 小时的旧脚本/下载包/回滚残留，避免失败重试不断堆积；
 /// 只删我们自己的文件，且保留时间余量以免误删并发/刚重启的更新。
+/// 供启动后 5 秒与每 6 小时周期清理调用：删除更新目录里遗留的旧脚本与下载临时包。
+pub fn cleanup_stale_updates(data_dir: &Path) {
+    cleanup_stale(&data_dir.join("update"));
+}
+
 fn cleanup_stale(update_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(update_dir) else {
         return;
@@ -427,7 +501,9 @@ fn cleanup_stale(update_dir: &Path) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let is_script = name.starts_with("apply_update-") && name.ends_with(".ps1");
-        let is_package = name.starts_with("lan-sync-") || name.ends_with(".exe.old");
+        let is_package = name.starts_with("lan-sync-")
+            || (name.starts_with("WebView2Loader-") && name.ends_with(".dll"))
+            || name.ends_with(".exe.old");
         if !is_script && !is_package {
             continue;
         }
@@ -493,6 +569,66 @@ mod tests {
         assert!(script.contains("WebView2Loader.dll"));
         assert!(script.contains("Restore-Loader"));
         assert!(script.contains("Clean-Loader"));
+    }
+
+    #[test]
+    fn script_syncs_sums_honest_rollback_and_self_clean() {
+        let script = build_script(&sample());
+        assert!(script.contains("function Write-Sums"));
+        assert!(script.contains("function Restore-Exe"));
+        assert!(script.contains("function Remove-ScriptSelf"));
+        assert!(
+            script.matches("Write-Sums\n").count() >= 5,
+            "成功与回滚分支都应刷新 SHA256SUMS.txt，实际：\n{script}"
+        );
+        assert!(
+            script.contains("Get-FileHash -LiteralPath $targetL"),
+            "Restore-Exe 必须核对回滚后的 exe 哈希与备份一致才算成功"
+        );
+        assert!(script.contains("12; $i++") || script.contains("$i -lt 12"));
+        assert!(script.contains("sc stop before rollback"));
+        assert!(script.contains("自动恢复旧版本未完全成功"));
+        assert!(
+            !script.contains("Start-Sleep -Seconds 3\nif (Test-NewApp)"),
+            "服务分支不得再只等 3 秒单次检查"
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_handles_loader_temp_dlls_and_old_scripts() {
+        let root = crate::testutil::test_dir("appupdate-cleanup");
+        let dir = root.join("update");
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+        let old_script_t = now - Duration::from_secs(3600);
+        let old_pkg_t = now - Duration::from_secs(25 * 3600);
+        let cases: Vec<(&str, std::time::SystemTime, bool)> = vec![
+            ("apply_update-111-1.ps1", old_script_t, false),
+            ("apply_update-222-2.ps1", now, true),
+            ("lan-sync-2.0.1.exe", old_pkg_t, false),
+            ("WebView2Loader-2.0.1.dll", old_pkg_t, false),
+            ("WebView2Loader-2.0.2.dll", now, true),
+            ("lan-sync.exe.old", old_pkg_t, false),
+            ("WebView2Loader.dll", old_pkg_t, true),
+            ("apply.log", old_pkg_t, true),
+            ("apply-status.json", old_pkg_t, true),
+        ];
+        for (name, mtime, _) in &cases {
+            let p = dir.join(name);
+            std::fs::write(&p, b"test").unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(*mtime))
+                .unwrap();
+        }
+        cleanup_stale(&dir);
+        for (name, _, keep) in &cases {
+            assert_eq!(
+                dir.join(name).exists(),
+                *keep,
+                "文件 {name} 的保留/清理预期不符"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -582,8 +718,10 @@ mod tests {
         old_exits: bool,
         wait_seconds: u32,
     ) -> ApplyCaseResult {
+        use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let root = crate::testutil::test_dir(&format!("appupdate-e2e-{name}"));
         let data_dir = root.join("data");
@@ -592,6 +730,17 @@ mod tests {
         std::fs::copy(debug_exe, &target).unwrap();
         let new_exe = data_dir.join("update").join(format!("lan-sync-{}.exe", crate::VERSION));
         std::fs::copy(debug_exe, &new_exe).unwrap();
+        // WebView2Loader.dll 必须放真实 PE DLL：放不存在或放文本假文件会让进程加载阶段 0xC0000135 直接退出。
+        let real_loader = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("debug")
+            .join("WebView2Loader.dll");
+        assert!(real_loader.exists(), "先 cargo build 生成 target/debug/WebView2Loader.dll");
+        std::fs::copy(&real_loader, root.join("WebView2Loader.dll")).unwrap();
+        let new_loader = data_dir.join("update").join("WebView2Loader-e2e.dll");
+        std::fs::copy(&real_loader, &new_loader).unwrap();
+        let expected_loader_hash = crate::updater::sha256_file(&new_loader).unwrap();
+        let expected_exe_hash = crate::updater::sha256_file(&new_exe).unwrap();
         let original_hash = crate::updater::sha256_file(&target).unwrap();
 
         let ui_port = crate::util::free_tcp_port().unwrap() as i64;
@@ -625,8 +774,9 @@ mod tests {
                 "--no-browser",
                 "--no-discovery",
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(std::fs::File::create(root.join("old-stdout.log")).unwrap()))
+            .stderr(Stdio::from(std::fs::File::create(root.join("old-stderr.log")).unwrap()))
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
         let old_pid = old.id();
@@ -639,12 +789,15 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        assert!(hello.is_some(), "旧进程未能在 20 秒内启动");
+        if hello.is_none() {
+            let err_log = std::fs::read_to_string(root.join("old-stderr.log")).unwrap_or_default();
+            panic!("旧进程未能在 20 秒内启动；stderr={err_log}");
+        }
 
         let params = ApplyParams {
             target: target.clone(),
             new_exe,
-            new_loader: None,
+            new_loader: Some(new_loader.clone()),
             data_dir: data_dir.clone(),
             mode: "console".to_string(),
             restart_argv: vec![
@@ -688,6 +841,7 @@ mod tests {
         ))
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script_path)
+        .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -725,6 +879,31 @@ mod tests {
             None
         };
         let target_unchanged = crate::updater::sha256_file(&target).ok().as_deref() == Some(original_hash.as_str());
+        if old_exits
+            && status_value
+                .as_ref()
+                .and_then(|v| v.get("ok"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        {
+            let loader_now_hash = crate::updater::sha256_file(&root.join("WebView2Loader.dll")).unwrap();
+            assert_eq!(loader_now_hash, expected_loader_hash, "更新后 WebView2Loader.dll 应为新文件");
+            assert!(!new_loader.exists(), "临时下载的 loader 应被 Clean-Loader 清理");
+            assert!(!script_path.exists(), "更新完成后脚本应自删");
+            let sums = std::fs::read_to_string(root.join("SHA256SUMS.txt"))
+                .expect("更新后必须生成与当前文件匹配的 SHA256SUMS.txt");
+            let exe_hash = crate::updater::sha256_file(&target).unwrap();
+            assert_eq!(exe_hash, expected_exe_hash);
+            let loader_hash = loader_now_hash;
+            assert!(
+                sums.contains(&format!("{exe_hash}  lan-sync-test.exe")),
+                "SHA256SUMS 必须含新 exe 哈希：{sums}"
+            );
+            assert!(
+                sums.contains(&format!("{loader_hash}  WebView2Loader.dll")),
+                "SHA256SUMS 必须含新 DLL 哈希：{sums}"
+            );
+        }
 
         // 清理：旧进程（B 场景仍在）、以及脚本可能拉起的进程。
         if old.try_wait().ok().flatten().is_none() {

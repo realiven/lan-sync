@@ -33,8 +33,9 @@ use windows_sys::Win32::System::Services::{
     QueryServiceStatus, QUERY_SERVICE_CONFIGW,
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG,
+    SERVICE_NO_CHANGE,
     SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
     SERVICE_START_PENDING, SERVICE_STATUS,
     SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
@@ -371,22 +372,36 @@ fn quoted_arg(path: &Path) -> String {
     out
 }
 
-/// 系统服务安装目录的收紧 ACL：SYSTEM / Administrators 完全控制，普通用户只读执行，
-/// 禁用继承（防止从上级目录继承到可写权限导致 Service 加载被篡改的 exe/配置）。
-pub const SERVICE_DIR_SDDL: &str =
+/// 程序目录收紧 ACL：SYSTEM / Administrators 完全控制，普通用户只读执行，
+/// 禁用继承（防止普通用户替换 exe/DLL 提权）。程序目录不含私钥/口令。
+pub const SERVICE_PROGRAM_DIR_SDDL: &str =
     "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+/// 数据目录收紧 ACL：只给 SYSTEM / Administrators 完全控制，**绝不给普通用户读权限**。
+/// `config.json` 明文保存设备私钥、群组口令和 `ui_token`；若普通用户可读，
+/// 同机非管理员即可读取私钥冒充设备，或拿 `ui_token` 调 LocalSystem 的本地接口提权。
+pub const SERVICE_DATA_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// 兼容旧引用的程序目录模板；数据目录必须使用 `SERVICE_DATA_DIR_SDDL`。
+pub const SERVICE_DIR_SDDL: &str = SERVICE_PROGRAM_DIR_SDDL;
 
-/// 对服务程序/数据目录应用显式收紧 ACL（含已存在的子目录与文件）。
+const ACL_MAX_DEPTH: u32 = 8;
+const ACL_BACKUP_FILE: &str = "service-acl-backup.json";
+const ACL_BACKUP_TMP: &str = "service-acl-backup.json.tmp";
+
+/// 按程序目录模板收紧 ACL（程序文件使用）；数据目录必须走
+/// `prepare_and_tighten_tree(..., SERVICE_DATA_DIR_SDDL, ...)`。
 pub fn tighten_directory_acl(path: &Path) -> Result<()> {
-    tighten_one_acl(path)?;
-    // DACL 的 OICI 继承只对新建项生效；安装前已存在的文件/子目录要递归收紧，
-    // 否则普通用户仍可改写旧的 config.json / 日志等。
-    tighten_existing_children(path, 0);
+    tighten_tree_items(&collect_tree_items(path, None), SERVICE_PROGRAM_DIR_SDDL)
+}
+
+fn tighten_tree_items(items: &[PathBuf], sddl_text: &str) -> Result<()> {
+    for path in items {
+        tighten_one_acl(path, sddl_text)?;
+    }
     Ok(())
 }
 
-fn tighten_one_acl(path: &Path) -> Result<()> {
-    let sddl = wide(SERVICE_DIR_SDDL);
+fn tighten_one_acl(path: &Path, sddl_text: &str) -> Result<()> {
+    let sddl = wide(sddl_text);
     let path_wide = wide(&path.to_string_lossy());
     unsafe {
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -432,14 +447,26 @@ fn tighten_one_acl(path: &Path) -> Result<()> {
 }
 
 /// 递归收紧目录下已存在的子项 ACL；跳过符号链接（避免递归到外部/成环），限制深度。
-fn tighten_existing_children(dir: &Path, depth: u32) {
-    if depth > 8 {
+/// 收集「根目录自身 + 将被收紧的所有子项」，备份和收紧共用同一列表与同一排除规则，
+/// 保证被改过的每一个子文件/子目录都在备份清单里（跳过符号链接、备份文件、排除子树）。
+fn collect_tree_items(root: &Path, exclude: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = vec![root.to_path_buf()];
+    collect_tree_children(root, 0, exclude, &mut out);
+    out
+}
+
+fn collect_tree_children(dir: &Path, depth: u32, exclude: Option<&Path>, out: &mut Vec<PathBuf>) {
+    if depth >= ACL_MAX_DEPTH {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
+        let name = entry.file_name();
+        if name == ACL_BACKUP_FILE || name == ACL_BACKUP_TMP {
+            continue;
+        }
         let p = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
@@ -447,42 +474,33 @@ fn tighten_existing_children(dir: &Path, depth: u32) {
         if meta.file_type().is_symlink() {
             continue;
         }
-        if let Err(e) = tighten_one_acl(&p) {
-            crate::logging::warn(
-                "lansync.service",
-                &format!("收紧 {} 权限失败: {e}", p.display()),
-            );
+        if let Some(ex) = exclude {
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if canon == ex || canon.starts_with(ex) {
+                continue;
+            }
         }
-        if meta.is_dir() {
-            tighten_existing_children(&p, depth + 1);
+        let is_dir = meta.is_dir();
+        out.push(p.clone());
+        if is_dir {
+            collect_tree_children(&p, depth + 1, exclude, out);
         }
     }
 }
 
-
-/// 判断目录是否过宽或属于系统目录（不应被重新收紧 ACL，避免破坏系统/其他程序权限）。
+/// 判断目录是否本身就是过宽的系统根目录（Windows / Program Files / ProgramData 根本身）。
+/// 注意：只匹配根目录本身，**不包含其子目录**（如 `C:\Program Files\LanSync` 与它的 `data`
+/// 必须照常收紧，否则数据目录会继承 Program Files 的“普通用户可读”权限泄露私钥）。
 fn is_broad_or_system_dir(path: &Path) -> bool {
     if path.parent().is_none() {
         return true;
     }
     let norm = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    // Windows / Program Files 及其子目录由系统管理，跳过 ACL 收紧。
-    for key in ["WINDIR", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot"] {
+    for key in ["WINDIR", "ProgramFiles", "ProgramFiles(x86)", "SystemRoot", "ProgramData"] {
         if let Ok(value) = std::env::var(key) {
             if value.trim().is_empty() {
                 continue;
             }
-            let root = PathBuf::from(value);
-            let root = std::fs::canonicalize(&root).unwrap_or(root);
-            if norm == root || norm.starts_with(&root) {
-                return true;
-            }
-        }
-    }
-    // ProgramData 只有根目录本身过宽；C:\ProgramData\LanSync 这类子目录必须照常收紧 ACL，
-    // 否则普通用户可在服务数据目录里预置/替换配置。
-    if let Ok(value) = std::env::var("ProgramData") {
-        if !value.trim().is_empty() {
             let root = PathBuf::from(value);
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             if norm == root {
@@ -493,17 +511,38 @@ fn is_broad_or_system_dir(path: &Path) -> bool {
     false
 }
 
+/// 纯路径布局校验（不触碰 SCM）：防止数据目录与程序目录重叠导致递归 ACL 互相覆盖，
+/// 以及防止对 `ProgramData` 等系统根目录本身施加仅 SYSTEM/Admins 的私有权限。
+fn validate_service_data_dir_layout(
+    data_dir_canon: &Path,
+    exe_canon: &Path,
+    broad_system_root: bool,
+) -> Result<()> {
+    if exe_canon.starts_with(data_dir_canon) {
+        return Err(anyhow!(
+            "数据目录不能与程序目录相同或作为程序文件的上级目录（{}）；请使用独立子目录（默认 程序目录\\data）",
+            data_dir_canon.display()
+        ));
+    }
+    if broad_system_root || data_dir_canon.parent().is_none() {
+        return Err(anyhow!(
+            "数据目录不能是系统根目录本身（{}），请指定 LanSync 专属子目录（如 C:\\ProgramData\\LanSync）",
+            data_dir_canon.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn install(data_dir: &Path) -> Result<()> {
     if !is_admin() {
         return Err(anyhow!("注册 Windows 服务需要管理员权限，请右键以管理员身份运行"));
     }
-    // 服务安装会把目录 ACL 收紧成“普通用户只读”。普通用户目录（便携版常见布局）
-    // 不接受这种不可逆改动：要么用户改到受保护目录，要么明确知情再继续。
+    // 服务安装会收紧目录权限。普通用户目录（便携版常见布局）不接受这种不可逆改动：
+    // 要么用户改到受保护目录，要么改用 install --user 登录自启。
     if crate::util::is_user_writable_path(data_dir) {
         return Err(anyhow!(
             "服务安装会收紧目录权限，数据目录不能放在当前用户可写目录（{}）。\n\
-             请把程序与数据目录放到受保护目录（如 C:\\ProgramData\\LanSync 或 \
-             C:\\Program Files\\LanSync），或改用 install --user 登录自启。",
+             请把数据目录放到受保护目录（如 C:\\ProgramData\\LanSync），或改用 install --user 登录自启。",
             data_dir.display()
         ));
     }
@@ -515,36 +554,35 @@ pub fn install(data_dir: &Path) -> Result<()> {
         ));
     }
     std::fs::create_dir_all(data_dir)?;
-    // 显式收紧数据目录与程序目录权限：Service 以 LocalSystem 运行，目录不能被
-    // 普通用户写入，否则同机用户可替换 exe/配置提权。系统目录/盘根已有系统 ACL，
-    // 不重复收紧，避免误伤系统权限。
-    // 收紧前把原 DACL 记录到 `service-acl-backup.json`，安装失败/卸载时恢复。
+    let data_dir_canon = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let exe_canon = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+    validate_service_data_dir_layout(
+        &data_dir_canon,
+        &exe_canon,
+        is_broad_or_system_dir(&data_dir_canon),
+    )?;
+    // 数据目录只给 SYSTEM/Administrators（防普通用户读取私钥/口令/ui_token）；
+    // 程序目录给 SYSTEM/Administrators 完全控制 + 普通用户只读执行，并排除嵌套的数据目录子树，
+    // 避免程序目录递归把 data\ 重新改回普通用户可读。
     let mut snapshots: Vec<PathBuf> = Vec::new();
-    if is_broad_or_system_dir(data_dir) {
-        logging::warn(
-            "lansync.service",
-            &format!("数据目录位于系统目录，沿用系统 ACL: {}", data_dir.display()),
-        );
-    } else {
-        backup_directory_acl(data_dir);
-        snapshots.push(data_dir.to_path_buf());
-        if let Err(err) = tighten_directory_acl(data_dir) {
-            return Err(err);
-        }
-    }
-    if let Some(dir) = exe.parent() {
+    prepare_and_tighten_tree(&data_dir_canon, SERVICE_DATA_DIR_SDDL, None)?;
+    snapshots.push(data_dir_canon.clone());
+    if let Some(dir) = exe_canon.parent() {
         if is_broad_or_system_dir(dir) {
             logging::warn(
                 "lansync.service",
-                &format!("程序目录位于系统目录，沿用系统 ACL: {}", dir.display()),
+                &format!("程序目录位于系统根目录，程序目录沿用原 ACL（数据目录已单独收紧）: {}", dir.display()),
             );
         } else {
-            backup_directory_acl(dir);
-            snapshots.push(dir.to_path_buf());
-            if let Err(err) = tighten_directory_acl(dir) {
-                restore_install_acls(&snapshots);
-                return Err(err);
+            let exclude = if data_dir_canon.starts_with(dir) {
+                Some(data_dir_canon.as_path())
+            } else {
+                None
+            };
+            if let Err(err) = prepare_and_tighten_tree(dir, SERVICE_PROGRAM_DIR_SDDL, exclude) {
+                return Err(rollback_acl_error(err, &snapshots));
             }
+            snapshots.push(dir.to_path_buf());
         }
     }
     // 位置命令 `service`（旧版 `--service` 仍兼容）确保入口进入服务分发。
@@ -563,7 +601,10 @@ pub fn install(data_dir: &Path) -> Result<()> {
             SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT,
         );
         if scm.is_null() {
-            return Err(anyhow!("打开服务管理器失败（需要管理员权限）"));
+            return Err(rollback_acl_error(
+                anyhow!("打开服务管理器失败（需要管理员权限）"),
+                &snapshots,
+            ));
         }
         let mut service = CreateServiceW(
             scm,
@@ -584,15 +625,19 @@ pub fn install(data_dir: &Path) -> Result<()> {
             let code = GetLastError();
             if code != ERROR_SERVICE_EXISTS {
                 CloseServiceHandle(scm);
-                restore_install_acls(&snapshots);
-                return Err(anyhow!("创建服务失败（错误码 {code}）"));
+                return Err(rollback_acl_error(
+                    anyhow!("创建服务失败（错误码 {code}）"),
+                    &snapshots,
+                ));
             }
             service = OpenServiceW(scm, name.as_ptr(), SERVICE_ALL_ACCESS);
             if service.is_null() {
                 let code = GetLastError();
                 CloseServiceHandle(scm);
-                restore_install_acls(&snapshots);
-                return Err(anyhow!("打开已存在服务失败（错误码 {code}）"));
+                return Err(rollback_acl_error(
+                    anyhow!("打开已存在服务失败（错误码 {code}）"),
+                    &snapshots,
+                ));
             }
             if ChangeServiceConfigW(
                 service,
@@ -611,8 +656,10 @@ pub fn install(data_dir: &Path) -> Result<()> {
                 let code = GetLastError();
                 CloseServiceHandle(service);
                 CloseServiceHandle(scm);
-                restore_install_acls(&snapshots);
-                return Err(anyhow!("更新服务配置失败（错误码 {code}）"));
+                return Err(rollback_acl_error(
+                    anyhow!("更新服务配置失败（错误码 {code}）"),
+                    &snapshots,
+                ));
             }
         }
         let description = wide(SERVICE_DESCRIPTION);
@@ -645,11 +692,35 @@ pub fn install(data_dir: &Path) -> Result<()> {
             cActions: actions.len() as u32,
             lpsaActions: actions.as_mut_ptr(),
         };
-        let _ = ChangeServiceConfig2W(
+        if ChangeServiceConfig2W(
             service,
             SERVICE_CONFIG_FAILURE_ACTIONS,
             &mut failure as *mut _ as *const c_void,
-        );
+        ) == 0
+        {
+            let code = GetLastError();
+            logging::warn(
+                "lansync.service",
+                &format!("配置服务失败恢复动作失败（错误码 {code}）"),
+            );
+        }
+        // 必须打开此标志：服务线程 panic/异常退出时 SCM 报的是非 0 的“非崩溃失败”，
+        // 不开这个标志上面配置的 5/30/60 秒重启动作不会执行。
+        let mut failure_flag = SERVICE_FAILURE_ACTIONS_FLAG {
+            fFailureActionsOnNonCrashFailures: 1,
+        };
+        if ChangeServiceConfig2W(
+            service,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            &mut failure_flag as *mut _ as *const c_void,
+        ) == 0
+        {
+            let code = GetLastError();
+            logging::warn(
+                "lansync.service",
+                &format!("开启非崩溃失败重启标志失败（错误码 {code}）"),
+            );
+        }
         CloseServiceHandle(service);
         CloseServiceHandle(scm);
     }
@@ -658,10 +729,9 @@ pub fn install(data_dir: &Path) -> Result<()> {
     // "RUNNING"——那必然对不上，会把“安装成功且正在运行”误报成“启动失败”。
     if let Err(err) = start_service() {
         // 服务注册成功但启动失败：删除刚注册的服务并恢复原目录权限，
-        // 避免留下半安装状态和不可写的用户目录。
+        // 避免留下半安装状态和权限被改过的目录。
         let _ = uninstall_quiet();
-        restore_install_acls(&snapshots);
-        return Err(err);
+        return Err(rollback_acl_error(err, &snapshots));
     }
     Ok(())
 }
@@ -709,8 +779,8 @@ pub fn uninstall() -> Result<()> {
     if !is_admin() {
         return Err(anyhow!("卸载 Windows 服务需要管理员权限"));
     }
-    // 卸载后恢复安装前的目录权限：安装时把用户目录收紧成“普通用户只读”，
-    // 卸载不移交权限会让用户自己无法再写入配置/日志。
+    // 卸载后恢复安装前的目录权限（含所有被递归收紧的子文件/子目录），
+    // 避免卸载后用户仍无法写入自己的文件。
     // 必须在删除服务之前读取服务配置：恢复目标按服务实际安装目录与数据目录收集，
     // 而不是只看当前 exe 所在目录（从其他路径执行卸载时也要恢复到位）。
     let bin_path = service_bin_path();
@@ -739,7 +809,7 @@ pub fn uninstall() -> Result<()> {
                 // 不能直接返回导致目录永远停在“普通用户只读”。
                 let _ = crate::shortcut::remove();
                 remove_user_autostart();
-                restore_install_acls(&restore_targets);
+                restore_install_acls(&restore_targets)?;
                 return Ok(());
             }
             return Err(anyhow!("打开服务失败（错误码 {code}）"));
@@ -778,32 +848,249 @@ pub fn uninstall() -> Result<()> {
     }
     let _ = crate::shortcut::remove();
     remove_user_autostart();
-    restore_install_acls(&restore_targets);
+    restore_install_acls(&restore_targets)?;
     Ok(())
 }
 
-/// 记录目录当前 DACL 到 `service-acl-backup.json`（只在本程序自己管理的
-/// 数据目录里写；程序目录通常不是我们的数据目录，失败只告警）。
-fn backup_directory_acl(dir: &Path) {
-    let Ok(dacl_text) = read_directory_dacl(dir) else {
-        logging::warn(
-            "lansync.service",
-            &format!("读取目录权限快照失败：{}", dir.display()),
-        );
-        return;
-    };
-    let backup = dir.join("service-acl-backup.json");
-    let text = serde_json::json!({
-        "version": 1,
-        "dacl": dacl_text,
+fn rollback_acl_error(orig: anyhow::Error, targets: &[PathBuf]) -> anyhow::Error {
+    match restore_install_acls(targets) {
+        Ok(()) => orig,
+        Err(rerr) => anyhow!("{orig:#}；同时自动恢复目录权限未完全成功：{rerr:#}"),
+    }
+}
+
+/// SDDL 的 `D:` 与第一个 `(` 之间是 DACL 控制位标志，含 `P` 表示禁用继承（protected）。
+fn sddl_dacl_is_protected(sddl_text: &str) -> bool {
+    sddl_text
+        .strip_prefix("D:")
+        .unwrap_or("")
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .contains('P')
+}
+
+fn relative_slash_path(root: &Path, path: &Path) -> Result<String> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| anyhow!("子项不在权限根目录内：{}", path.display()))?;
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            _ => return Err(anyhow!("子项路径包含非普通组件：{}", path.display())),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+/// 只接受普通文件/目录名组成的相对路径，拒绝 `..`、绝对路径、盘符与反斜杠拼接绕过。
+fn safe_relative_path(rel: &str) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    if rel.is_empty() {
+        return Ok(out);
+    }
+    for part in rel.split('/') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains('\\')
+            || part.contains(':')
+        {
+            return Err(anyhow!("权限备份含非法相对路径：{rel}"));
+        }
+        out.push(part);
+    }
+    Ok(out)
+}
+
+/// 先完整备份根目录及全部待收紧子项的 DACL 并落盘校验，再收紧权限。
+/// 备份失败时绝不改任何 ACL；收紧中途失败时立即用刚写入的备份回滚。
+fn prepare_and_tighten_tree(root: &Path, sddl_text: &str, exclude: Option<&Path>) -> Result<()> {
+    use std::io::Write;
+    let backup = root.join(ACL_BACKUP_FILE);
+    if backup.exists() {
+        // 上次安装异常中断留下的旧备份记录的是更早的原始权限：先按它还原，绝不拿
+        // 已经收紧过的 ACL 覆盖原始备份（否则永远还原不到最初状态）。
+        restore_one_tree(root)?;
+    }
+    let items = collect_tree_items(root, exclude);
+    let mut entries = Vec::with_capacity(items.len());
+    for p in &items {
+        let sddl = read_directory_dacl(p)?;
+        let protected = sddl_dacl_is_protected(&sddl);
+        let rel = relative_slash_path(root, p)?;
+        entries.push(serde_json::json!({
+            "rel": rel,
+            "sddl": sddl,
+            "protected": protected,
+        }));
+    }
+    let doc = serde_json::json!({
+        "version": 2,
         "created_at": crate::util::now_secs(),
+        "entries": entries,
     })
     .to_string();
-    if let Err(err) = std::fs::write(&backup, text) {
-        logging::warn(
-            "lansync.service",
-            &format!("写入权限备份失败（{}）：{err}", backup.display()),
+    let tmp = root.join(ACL_BACKUP_TMP);
+    let write_result = (|| -> Result<()> {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|err| anyhow!("创建权限备份临时文件失败（{}）：{err}", tmp.display()))?;
+        file.write_all(doc.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &backup)
+            .map_err(|err| anyhow!("写入权限备份失败（{}）：{err}", backup.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow!("未修改任何权限，因权限备份失败而中止安装：{err:#}"));
+    }
+    let verified = std::fs::read_to_string(&backup)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("entries").and_then(|e| e.as_array()).map(|a| a.len()));
+    if verified != Some(items.len()) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(anyhow!("权限备份校验不一致，未修改任何权限而中止安装"));
+    }
+    if let Err(err) = tighten_tree_items(&items, sddl_text) {
+        let roots = [root.to_path_buf()];
+        return Err(rollback_acl_error(err, &roots));
+    }
+    Ok(())
+}
+
+fn apply_one_dacl(path: &Path, sddl_text: &str, protected: bool) -> Result<()> {
+    let path_w = wide_path(path);
+    let sddl = wide(sddl_text);
+    unsafe {
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(anyhow!("解析权限备份 SDDL 失败（错误码 {}）", GetLastError()));
+        }
+        let mut present = 0i32;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut defaulted = 0i32;
+        let ok = GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
+        if ok == 0 || (present != 0 && dacl.is_null()) {
+            let code = GetLastError();
+            LocalFree(descriptor);
+            return Err(anyhow!("读取权限备份 DACL 失败（错误码 {code}）"));
+        }
+        let flags = DACL_SECURITY_INFORMATION
+            | if protected {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+        let result = SetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            flags,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
         );
+        LocalFree(descriptor);
+        if result != 0 {
+            return Err(anyhow!("恢复权限失败（错误码 {result}）：{}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// 还原单个目录树：子项先于根目录恢复，保留原 protected/inherit 标志；
+/// 全部成功才删除备份文件，任何一项失败都保留备份并返回错误。
+fn restore_one_tree(root: &Path) -> Result<()> {
+    let backup = root.join(ACL_BACKUP_FILE);
+    if !backup.exists() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&backup)
+        .map_err(|err| anyhow!("读取权限备份失败（{}）：{err}", backup.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|err| anyhow!("权限备份损坏（{}）：{err}，已保留备份文件", backup.display()))?;
+    let mut items: Vec<(PathBuf, String, bool)> = Vec::new();
+    if let Some(arr) = value.get("entries").and_then(|e| e.as_array()) {
+        if arr.is_empty() {
+            return Err(anyhow!("权限备份 entries 为空（{}），已保留备份文件", backup.display()));
+        }
+        for item in arr {
+            let rel = item
+                .get("rel")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("权限备份缺少 rel 字段，已保留备份文件"))?;
+            let sddl = item
+                .get("sddl")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("权限备份缺少 sddl 字段，已保留备份文件"))?
+                .to_string();
+            let protected = item
+                .get("protected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| sddl_dacl_is_protected(&sddl));
+            let target = if rel.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(safe_relative_path(rel)?)
+            };
+            items.push((target, sddl, protected));
+        }
+    } else if let Some(dacl) = value.get("dacl").and_then(|v| v.as_str()) {
+        // 兼容 v1.0.12 写的 version=1 单根目录备份。
+        let protected = sddl_dacl_is_protected(dacl);
+        items.push((root.to_path_buf(), dacl.to_string(), protected));
+    } else {
+        return Err(anyhow!("权限备份格式无法识别（{}），已保留备份文件", backup.display()));
+    }
+
+    // 深路径（子文件/子目录）先恢复，根目录最后恢复，避免根目录设置影响后续项。
+    items.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.components().count()));
+    let mut errors = Vec::new();
+    for (p, sddl, protected) in &items {
+        if let Err(err) = apply_one_dacl(p, sddl, *protected) {
+            errors.push(format!("{err:#}"));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(anyhow!(
+            "{} 项权限恢复失败（备份已保留在 {}，可修复原因后重试）：{}",
+            errors.len(),
+            backup.display(),
+            errors.iter().take(4).cloned().collect::<Vec<_>>().join("；")
+        ));
+    }
+    std::fs::remove_file(&backup)
+        .map_err(|err| anyhow!("权限已恢复，但删除备份 {} 失败：{err}", backup.display()))?;
+    Ok(())
+}
+
+/// 恢复安装前记录的目录权限（根目录与全部已备份子项；owner 不落盘）。
+/// 没有备份文件的候选目录视为未改过 ACL 直接跳过；有备份但恢复失败则汇总报错。
+fn restore_install_acls(targets: &[PathBuf]) -> Result<()> {
+    let mut errors = Vec::new();
+    for dir in targets {
+        if let Err(err) = restore_one_tree(dir) {
+            errors.push(format!("{err:#}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "共 {} 个目录权限未完全恢复：{}",
+            errors.len(),
+            errors.join(" | ")
+        ))
     }
 }
 
@@ -814,7 +1101,7 @@ fn wide_path(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// 读取目录 DACL 的 SDDL 文本（仅 DACL，不含 owner）。
+/// 读取文件或目录 DACL 的 SDDL 文本（仅 DACL，不含 owner）。
 fn read_directory_dacl(path: &Path) -> Result<String> {
     let path_w = wide_path(path);
     unsafe {
@@ -830,7 +1117,7 @@ fn read_directory_dacl(path: &Path) -> Result<String> {
             &mut descriptor,
         );
         if err != 0 || descriptor.is_null() {
-            return Err(anyhow!("读取目录 DACL 失败（错误码 {err}）"));
+            return Err(anyhow!("读取路径 DACL 失败（错误码 {err}）"));
         }
         let mut text_ptr: windows_sys::core::PWSTR = std::ptr::null_mut();
         let mut text_len = 0u32;
@@ -855,59 +1142,9 @@ fn read_directory_dacl(path: &Path) -> Result<String> {
         }
         LocalFree(descriptor);
         if text.is_empty() {
-            return Err(anyhow!("目录 DACL 为空"));
+            return Err(anyhow!("路径 DACL 为空"));
         }
         Ok(text)
-    }
-}
-
-/// 恢复安装前记录的目录权限（DACL SDDL 文本；owner 不落盘）。
-/// 卸载或安装失败回滚时读回并应用。文件缺失表示该目录未改过 ACL。
-fn restore_install_acls(targets: &[PathBuf]) {
-    for dir in targets {
-        let backup = dir.join("service-acl-backup.json");
-        let Ok(text) = std::fs::read_to_string(&backup) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            continue;
-        };
-        let Some(sddl_text) = value.get("dacl").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let path_w = wide_path(dir);
-        let sddl = wide(sddl_text);
-        unsafe {
-            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                std::ptr::null_mut(),
-            ) == 0
-            {
-                continue;
-            }
-            let mut present = 0i32;
-            let mut dacl: *mut ACL = std::ptr::null_mut();
-            let mut defaulted = 0i32;
-            if GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) != 0
-                && present != 0
-                && !dacl.is_null()
-            {
-                SetNamedSecurityInfoW(
-                    path_w.as_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    dacl,
-                    std::ptr::null_mut(),
-                );
-            }
-            LocalFree(descriptor);
-        }
-        let _ = std::fs::remove_file(&backup);
     }
 }
 
@@ -1019,7 +1256,7 @@ unsafe extern "system" fn service_main(
     let stop_event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
     if stop_event.is_null() {
         record_service_error(&data_dir, "服务启动失败：创建停机事件失败");
-        set_status(status_handle, SERVICE_STOPPED, 0, 0, 0);
+        set_stopped_status(status_handle, false);
         return;
     }
     STOP_EVENT.store(stop_event as isize, Ordering::SeqCst);
@@ -1033,16 +1270,19 @@ unsafe extern "system" fn service_main(
     let worker = match std::thread::Builder::new()
         .name("lansync-service".into())
         .spawn(move || {
-            let result = run_service_worker(worker_data_dir, stop_event_isize, ready_tx.clone());
-            if let Err(err) = &result {
-                logging::error("lansync.service", &format!("服务运行失败：{err:#}"));
+            match run_service_worker(worker_data_dir, stop_event_isize, ready_tx.clone()) {
+                Ok(()) => true,
+                Err(err) => {
+                    logging::error("lansync.service", &format!("服务运行失败：{err:#}"));
+                    false
+                }
             }
         }) {
         Ok(handle) => handle,
         Err(err) => {
             let message = format!("服务启动失败：无法创建工作线程：{err}");
             record_service_error(&data_dir, &message);
-            set_status(status_handle, SERVICE_STOPPED, 99, 0, 0);
+            set_stopped_status(status_handle, false);
             return;
         }
     };
@@ -1056,8 +1296,16 @@ unsafe extern "system" fn service_main(
                 0,
                 SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
             );
-            let _ = worker.join();
-            set_status(status_handle, SERVICE_STOPPED, 0, 0, 0);
+            // worker 返回 Err 或 panic（join 为 Err）都必须按失败退出（非零退出码），
+            // 不能向 SCM 谎报“正常退出(0)”导致失败恢复策略不触发、用户也看不到故障。
+            let ok = worker_join_ok(worker.join());
+            if !ok {
+                record_service_error(
+                    &data_dir,
+                    "服务运行异常结束（非用户请求的正常停止），将由服务失败恢复策略处理",
+                );
+            }
+            set_stopped_status(status_handle, ok);
         }
         Ok(Err(err)) => {
             let message = format!("服务启动失败：{err}");
@@ -1067,7 +1315,7 @@ unsafe extern "system" fn service_main(
                 SetEvent(stop_event);
             }
             let _ = worker.join();
-            set_status(status_handle, SERVICE_STOPPED, 99, 0, 0);
+            set_stopped_status(status_handle, false);
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             let message = "服务启动失败：服务工作线程在工作前意外退出";
@@ -1077,7 +1325,7 @@ unsafe extern "system" fn service_main(
                 SetEvent(stop_event);
             }
             let _ = worker.join();
-            set_status(status_handle, SERVICE_STOPPED, 99, 0, 0);
+            set_stopped_status(status_handle, false);
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             let message = "服务启动失败：30 秒内未完成初始化";
@@ -1087,7 +1335,7 @@ unsafe extern "system" fn service_main(
                 SetEvent(stop_event);
             }
             let _ = worker.join();
-            set_status(status_handle, SERVICE_STOPPED, 99, 0, 0);
+            set_stopped_status(status_handle, false);
         }
     }
 }
@@ -1110,6 +1358,34 @@ unsafe extern "system" fn control_handler(
     0
 }
 
+fn worker_join_ok(result: std::thread::Result<bool>) -> bool {
+    result.unwrap_or(false)
+}
+
+fn stopped_status_codes(ok: bool) -> (u32, u32) {
+    if ok {
+        (NO_ERROR, 0)
+    } else {
+        (ERROR_SERVICE_SPECIFIC_ERROR, 1)
+    }
+}
+
+fn set_stopped_status(handle: SERVICE_STATUS_HANDLE, ok: bool) {
+    let (win32_code, specific_code) = stopped_status_codes(ok);
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: SERVICE_STOPPED,
+        dwControlsAccepted: 0,
+        dwWin32ExitCode: win32_code,
+        dwServiceSpecificExitCode: specific_code,
+        dwCheckPoint: 0,
+        dwWaitHint: 0,
+    };
+    unsafe {
+        SetServiceStatus(handle, &status);
+    }
+}
+
 fn set_status(
     handle: SERVICE_STATUS_HANDLE,
     state: u32,
@@ -1121,12 +1397,8 @@ fn set_status(
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: accepted,
-        dwWin32ExitCode: if state == SERVICE_STOPPED && checkpoint == 99 {
-            ERROR_SERVICE_SPECIFIC_ERROR
-        } else {
-            NO_ERROR
-        },
-        dwServiceSpecificExitCode: if checkpoint == 99 { 1 } else { 0 },
+        dwWin32ExitCode: NO_ERROR,
+        dwServiceSpecificExitCode: 0,
         dwCheckPoint: checkpoint,
         dwWaitHint: wait_hint,
     };
@@ -1154,6 +1426,7 @@ fn run_service_worker(
         logging::init(&cfg.log_dir(), false);
         let host = Orchestrator::new(cfg, "service", true, None, 5.0)?;
         host.start()?;
+        crate::memguard::start(std::sync::Arc::clone(&host));
         let web = match WebUI::start(std::sync::Arc::clone(&host)) {
             Ok(web) => Some(web),
             Err(err) => {
@@ -1329,11 +1602,11 @@ mod tests {
         let dir = crate::testutil::test_dir("acl-restore");
         std::fs::create_dir_all(&dir).unwrap();
         let before = read_dacl_sddl(&dir).expect("读取初始 DACL");
-        backup_directory_acl(&dir);
-        tighten_directory_acl(&dir).expect("收紧目录 ACL");
+        prepare_and_tighten_tree(&dir, SERVICE_DATA_DIR_SDDL, None).expect("备份并收紧目录 ACL");
         let tightened = read_dacl_sddl(&dir).expect("读取收紧后 DACL");
         assert!(tightened.starts_with("D:PA"), "收紧后应为受保护 DACL：{tightened}");
-        restore_install_acls(&[dir.clone()]);
+        assert!(!tightened.contains(";;;BU)"), "数据目录收紧后普通用户不可读：{tightened}");
+        restore_install_acls(&[dir.clone()]).expect("恢复目录权限");
         assert!(
             !dir.join("service-acl-backup.json").exists(),
             "恢复后应删除权限备份文件"
@@ -1349,24 +1622,35 @@ mod tests {
 
     #[test]
     fn service_dir_sddl_is_valid_and_locked_down() {
-        assert!(SERVICE_DIR_SDDL.starts_with("D:P("), "必须是受保护（禁用继承）的 DACL");
-        assert!(SERVICE_DIR_SDDL.contains(";;;SY)"));
-        assert!(SERVICE_DIR_SDDL.contains(";;;BA)"));
-        assert!(!SERVICE_DIR_SDDL.contains(";;;WD)"), "不能给 Everyone 写权限");
-        let sddl = wide(SERVICE_DIR_SDDL);
-        unsafe {
-            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-            let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                std::ptr::null_mut(),
-            );
-            assert_ne!(ok, 0, "SDDL 模板必须能被系统解析");
-            if !descriptor.is_null() {
-                LocalFree(descriptor);
+        assert_eq!(SERVICE_DIR_SDDL, SERVICE_PROGRAM_DIR_SDDL);
+        for template in [SERVICE_PROGRAM_DIR_SDDL, SERVICE_DATA_DIR_SDDL] {
+            assert!(template.starts_with("D:P("), "必须是受保护（禁用继承）的 DACL");
+            assert!(template.contains(";;;SY)"));
+            assert!(template.contains(";;;BA)"));
+            assert!(!template.contains(";;;WD)"), "不能给 Everyone 权限");
+            let sddl = wide(template);
+            unsafe {
+                let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+                let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                );
+                assert_ne!(ok, 0, "SDDL 模板必须能被系统解析");
+                if !descriptor.is_null() {
+                    LocalFree(descriptor);
+                }
             }
         }
+        assert!(SERVICE_PROGRAM_DIR_SDDL.contains(";;;BU)"), "程序目录允许普通用户只读执行");
+        assert!(
+            !SERVICE_DATA_DIR_SDDL.contains(";;;BU)"),
+            "数据目录严禁给普通用户（含只读）权限，防止私钥/ui_token 泄露"
+        );
+        assert!(!sddl_dacl_is_protected("D:AI(A;OICI;FA;;;SY)"));
+        assert!(sddl_dacl_is_protected("D:PAI(A;OICI;FA;;;SY)"));
+        assert!(sddl_dacl_is_protected("D:P(A;OICI;FA;;;SY)"));
     }
 
     fn read_dacl_sddl(path: &Path) -> std::result::Result<String, String> {
@@ -1493,5 +1777,196 @@ mod tests {
         )
         .expect("恢复测试目录权限");
         std::fs::remove_dir_all(&dir).expect("清理测试目录");
+    }
+
+    #[test]
+    fn data_tree_nested_in_program_tree_stays_private_and_restores_children() {
+        let root = crate::testutil::test_dir("acl-nested-program-data");
+        let prog = root.join("prog");
+        let data = prog.join("data");
+        std::fs::create_dir_all(data.join("sub")).unwrap();
+        std::fs::create_dir_all(data.join("logs")).unwrap();
+        std::fs::write(prog.join("lan-sync.exe.dummy"), b"exe").unwrap();
+        std::fs::write(data.join("config.json"), b"private-key-material").unwrap();
+        std::fs::write(data.join("sub").join("inner.txt"), b"inner").unwrap();
+        // 预置一个本来就是 protected DACL 的子目录，测试 protected 标志也按原样恢复。
+        let protected_sub_sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)";
+        apply_dacl_sddl(&data.join("sub"), protected_sub_sddl).unwrap();
+
+        let prog_canon = std::fs::canonicalize(&prog).unwrap();
+        let data_canon = std::fs::canonicalize(&data).unwrap();
+        let before_config = read_dacl_sddl(&data.join("config.json")).unwrap();
+        let before_sub = read_dacl_sddl(&data.join("sub")).unwrap();
+        let before_inner = read_dacl_sddl(&data.join("sub").join("inner.txt")).unwrap();
+        let before_prog_file = read_dacl_sddl(&prog.join("lan-sync.exe.dummy")).unwrap();
+
+        // 与 install() 完全相同的顺序与排除参数：先收紧 data，再收紧 prog 并排除 data。
+        prepare_and_tighten_tree(&data_canon, SERVICE_DATA_DIR_SDDL, None).unwrap();
+        prepare_and_tighten_tree(
+            &prog_canon,
+            SERVICE_PROGRAM_DIR_SDDL,
+            Some(data_canon.as_path()),
+        )
+        .unwrap();
+
+        for private_path in [
+            data_canon.clone(),
+            data_canon.join("config.json"),
+            data_canon.join("sub"),
+            data_canon.join("sub").join("inner.txt"),
+            data_canon.join("logs"),
+        ] {
+            let sddl = read_dacl_sddl(&private_path).unwrap();
+            assert!(!sddl.contains(";;;BU)"), "数据子项出现普通用户读权限：{private_path:?} -> {sddl}");
+            assert!(!sddl.contains(";;;WD)"), "数据子项出现 Everyone 权限：{private_path:?}");
+            assert!(sddl.contains(";;;SY)") && sddl.contains(";;;BA)"));
+        }
+        let prog_file_sddl = read_dacl_sddl(&prog_canon.join("lan-sync.exe.dummy")).unwrap();
+        assert!(prog_file_sddl.contains(";;;BU)"), "程序文件仍允许普通用户读取执行");
+        assert!(data_canon.join("service-acl-backup.json").exists());
+        assert!(prog_canon.join("service-acl-backup.json").exists());
+
+        // 卸载恢复（先程序目录后数据目录，与 collect_restore_targets 顺序一致）。
+        restore_install_acls(&[prog_canon.clone(), data_canon.clone()]).expect("递归恢复权限");
+        assert!(!data_canon.join("service-acl-backup.json").exists());
+        assert!(!prog_canon.join("service-acl-backup.json").exists());
+        assert_eq!(
+            read_dacl_sddl(&data_canon.join("config.json")).unwrap(),
+            before_config,
+            "config.json 子项 DACL 必须还原"
+        );
+        assert_eq!(
+            read_dacl_sddl(&data.join("sub")).unwrap(),
+            before_sub,
+            "原本 protected 的子目录连 protected 标志一起还原"
+        );
+        assert_eq!(
+            read_dacl_sddl(&data.join("sub").join("inner.txt")).unwrap(),
+            before_inner,
+            "继承型子文件恢复后不应残留 D:P 禁继承标志"
+        );
+        assert_eq!(
+            read_dacl_sddl(&prog.join("lan-sync.exe.dummy")).unwrap(),
+            before_prog_file
+        );
+        // 功能级验证：当前普通属主确实能重新写入/删除子目录里的文件（不再被永久锁死）。
+        let probe = data.join("sub").join("write-after-restore.txt");
+        std::fs::write(&probe, b"ok").expect("恢复后可写入子目录");
+        std::fs::remove_file(&probe).expect("恢复后可删除子目录文件");
+        std::fs::remove_dir_all(&root).expect("清理测试目录");
+    }
+
+    #[test]
+    fn repeated_tighten_never_overwrites_original_backup_with_tightened_acl() {
+        let dir = crate::testutil::test_dir("acl-double-prepare");
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("secret.txt");
+        std::fs::write(&child, b"x").unwrap();
+        let before_child = read_dacl_sddl(&child).unwrap();
+        prepare_and_tighten_tree(&dir, SERVICE_DATA_DIR_SDDL, None).unwrap();
+        // 模拟上次未卸载又跑一次安装：不能把已经收紧的 ACL 当成“原始权限”写进备份。
+        prepare_and_tighten_tree(&dir, SERVICE_DATA_DIR_SDDL, None).unwrap();
+        restore_install_acls(&[dir.clone()]).unwrap();
+        assert_eq!(read_dacl_sddl(&child).unwrap(), before_child);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_failure_or_unsafe_path_keeps_backup_and_reports_error() {
+        let dir = crate::testutil::test_dir("acl-restore-fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        prepare_and_tighten_tree(&canon, SERVICE_DATA_DIR_SDDL, None).unwrap();
+        let backup = canon.join(ACL_BACKUP_FILE);
+        let good_text = std::fs::read_to_string(&backup).unwrap();
+        let good_json: serde_json::Value = serde_json::from_str(&good_text).unwrap();
+
+        // 场景 1：合法相对路径但目标不存在 → SetNamedSecurityInfoW 必须返回非 0 并被我们捕获。
+        let mut missing_target = good_json.clone();
+        let arr = missing_target["entries"].as_array_mut().unwrap();
+        let child_entry = arr.iter_mut().find(|e| e["rel"] == "a.txt").unwrap();
+        child_entry["rel"] = serde_json::json!("missing-subdir/nonexistent.txt");
+        std::fs::write(&backup, serde_json::to_string(&missing_target).unwrap()).unwrap();
+        let err = restore_install_acls(&[canon.clone()]).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(backup.exists(), "部分恢复失败时必须保留备份文件，不能假装成功");
+
+        // 场景 2：路径穿越条目 `../x` 直接拒绝且保留备份。
+        let mut traversal = good_json.clone();
+        let arr2 = traversal["entries"].as_array_mut().unwrap();
+        let child_entry2 = arr2.iter_mut().find(|e| e["rel"] == "a.txt").unwrap();
+        child_entry2["rel"] = serde_json::json!("../outside.txt");
+        std::fs::write(&backup, serde_json::to_string(&traversal).unwrap()).unwrap();
+        assert!(restore_install_acls(&[canon.clone()]).is_err());
+        assert!(backup.exists(), "非法路径报错时同样保留备份");
+
+        // 场景 3：备份损坏（非 JSON）也不静默删文件。
+        std::fs::write(&backup, "{not json").unwrap();
+        assert!(restore_install_acls(&[canon.clone()]).is_err());
+        assert!(backup.exists(), "损坏备份不得被静默删除");
+
+        // 恢复正确备份后可正常还原并消费备份。
+        std::fs::write(&backup, &good_text).unwrap();
+        restore_install_acls(&[canon.clone()]).unwrap();
+        assert!(!backup.exists());
+        std::fs::remove_dir_all(&dir).expect("清理测试目录");
+    }
+
+    #[test]
+    fn layout_guard_and_broad_root_rules_block_dangerous_service_dirs() {
+        let exe = Path::new(r"C:\Program Files\LanSync\lan-sync.exe");
+        let normal_data = Path::new(r"C:\Program Files\LanSync\data");
+        assert!(validate_service_data_dir_layout(normal_data, exe, false).is_ok());
+        assert!(
+            validate_service_data_dir_layout(
+                Path::new(r"C:\Program Files\LanSync"),
+                exe,
+                false
+            )
+            .is_err(),
+            "数据目录等于程序目录必须拒绝"
+        );
+        assert!(
+            validate_service_data_dir_layout(
+                Path::new(r"C:\Program Files"),
+                exe,
+                true
+            )
+            .is_err(),
+            "数据目录是程序目录上级必须拒绝"
+        );
+        assert!(validate_service_data_dir_layout(
+            Path::new(r"C:\ProgramData"),
+            Path::new(r"D:\app\lan-sync.exe"),
+            true
+        )
+        .is_err());
+
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let root = PathBuf::from(&pf);
+            assert!(is_broad_or_system_dir(&root), "Program Files 根本身属于系统根");
+            let sub = root.join("LanSync-nonexistent-subdir-for-unit-test");
+            assert!(
+                !is_broad_or_system_dir(&sub),
+                "Program Files 下的 LanSync 子目录不能算系统根而跳过数据 ACL 收紧"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_panic_and_error_report_nonzero_service_exit_code() {
+        assert_eq!(stopped_status_codes(true), (NO_ERROR, 0));
+        let (win32, specific) = stopped_status_codes(false);
+        assert_ne!(win32, NO_ERROR, "失败/崩溃绝不能向 SCM 报 NO_ERROR(0)");
+        assert_eq!(win32, ERROR_SERVICE_SPECIFIC_ERROR);
+        assert_eq!(specific, 1);
+
+        let ok_thread = std::thread::spawn(|| true).join();
+        assert!(worker_join_ok(ok_thread));
+        let err_thread = std::thread::spawn(|| false).join();
+        assert!(!worker_join_ok(err_thread));
+        let panic_thread = std::thread::spawn(|| -> bool { panic!("模拟服务 worker panic") }).join();
+        assert!(!worker_join_ok(panic_thread), "join 返回 Err(panic) 必须判失败");
     }
 }

@@ -403,6 +403,7 @@ pub fn run_headless(data_dir: &str, duration: f64) -> Result<()> {
     logging::init(&cfg.log_dir(), false);
     let host = Orchestrator::new(cfg, "testbed", false, Some(false), 0.5)?;
     host.start()?;
+    crate::memguard::start(std::sync::Arc::clone(&host));
     let deadline = std::time::Instant::now() + Duration::from_secs_f64(duration.max(1.0));
     while std::time::Instant::now() < deadline && !host.should_quit() {
         std::thread::sleep(Duration::from_millis(200));

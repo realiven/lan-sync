@@ -14,7 +14,7 @@
   var updateUi = { checking: false, resultHtml: '', applyHidden: true, checkTask: null };
   var modalCtx = {};
   var authWarned = false; // 401 只提示一次，避免 SSE 刷新刷屏
-  var trashSeq = 0, conflictsSeq = 0; // 异步页面请求序号，避免 SSE 刷新竞态
+  var trashSeq = 0; // 异步页面请求序号，避免 SSE 刷新竞态
   var settingsShown = false; // 设置页渲染后 SSE 刷新不再重建，避免清空正在编辑的输入
   var histState = { dir: 'all', folder: '', q: '', records: [], lastLoad: 0, seq: 0, total: 0, limit: 500, shown: 100 }; // 同步记录筛选与缓存
 
@@ -231,6 +231,7 @@
       updateUi.checkTask = null;
     }
     if (p === 'settings' && page !== 'settings') settingsShown = false;
+    if (p === 'conflicts' && page !== 'conflicts' && typeof confState !== 'undefined') confState.loaded = false;
     page = p;
     $$('.nav-item').forEach(function (b) { b.classList.toggle('active', b.dataset.page === p); });
     $('#pageTitle').textContent = pageTitles[p] || p;
@@ -446,19 +447,48 @@
   }
 
   // ---------- 设备与共享 ----------
+  function sentPairHtml(s) {
+    var sas = s && s.sas ? String(s.sas) : '';
+    return '<div style="text-align:right"><span class="pill warn">等待对方确定</span>' +
+      (sas
+        ? '<div class="sas-code" data-sas-code="' + esc(sas) + '" style="font-size:20px;font-weight:700;letter-spacing:3px;font-family:monospace;margin-top:4px">' + esc(sas) + '</div>' +
+          '<div class="row-meta">把 6 位配对码告诉对方</div>'
+        : '') + '</div>';
+  }
+  // sent_pair_requests 的 address 是纯 IP、port 单独下发；手动行的 address 可能是 IP:端口。
+  // 按 device_id 或规范化后的「IP:端口」匹配，避免一边有端口一边没端口导致永远匹配不上。
+  function sentMatches(s, deviceId, base, addr, entryRaw) {
+    if (!s) return false;
+    if (s.device_id && deviceId && s.device_id === deviceId) return true;
+    var sa = String(s.address || '');
+    var sp = Number(s.port || 0);
+    var saHost = sa.replace(/:\d+$/, '');
+    var list = [base, addr, entryRaw];
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if (!c) continue;
+      if (sa && c === sa) return true;
+      if (sp > 0 && saHost && c === (saHost + ':' + sp)) return true;
+    }
+    return !!(entryRaw && s.device_name && s.device_name === entryRaw);
+  }
   function renderDevices() {
     var peers = state.peers || [], offers = state.share_offers || [], cfg = state.config || {};
     var incoming = state.pair_requests || [], sent = state.sent_pair_requests || [];
     var html = '';
 
-    // 别人发来的配对请求排在最前：必须亲眼核对设备名后手动点「确定」才生效。
+    // 别人发来的配对请求排在最前：必须输入对方屏幕上的 6 位配对码后点确定才生效。
     if (incoming.length) {
-      html += '<div class="card"><div class="card-title">配对请求 <span class="card-sub">核对设备名后点确定，授权由程序自动加密协商</span></div><div class="list">' +
+      html += '<div class="card"><div class="card-title">配对请求 <span class="card-sub">输入对方屏幕上的 6 位配对码，一致才能配对</span></div><div class="list">' +
         incoming.map(function (r) {
-          return '<div class="row"><div class="row-main"><div class="row-title">' + esc(r.device_name) + ' 请求配对</div>' +
+          var shortId = String(r.device_id || '').slice(0, 8);
+          return '<div class="row"><div class="row-main"><div class="row-title">' + esc(r.device_name) + ' 请求加入同步群组' +
+            (shortId ? ' <span class="rec-meta">#' + esc(shortId) + '</span>' : '') + '</div>' +
             '<div class="row-meta">' + esc(r.address) + ' · ' + fmtTime(r.created_at) + '</div></div>' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+            '<input class="input pair-sas-input" data-pair-code="' + esc(r.request_id) + '" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6位配对码" style="width:112px">' +
             '<button class="btn btn-sm btn-primary" data-accept-pair="' + esc(r.request_id) + '">确定</button>' +
-            '<button class="btn btn-sm" data-reject-pair="' + esc(r.request_id) + '">忽略</button></div>';
+            '<button class="btn btn-sm" data-reject-pair="' + esc(r.request_id) + '">忽略</button></div></div>';
         }).join('') + '</div></div>';
     }
 
@@ -468,7 +498,6 @@
     else {
       html += '<div class="list">';
       peers.forEach(function (p) {
-        var err = p.last_error ? '<div class="row-meta" style="color:var(--danger)">' + esc(p.last_error) + '</div>' : '';
         // 后端 address 可能已含端口（如 127.0.0.1:18788），不要重复拼 port。
         var base = p.address || '';
         var addr = base.indexOf(':') >= 0 ? base : (base + ':' + (p.port || ''));
@@ -476,17 +505,23 @@
         // 只做精确匹配，不用子串匹配，避免 10.26.0.5 误伤 10.26.0.50。
         var manualEntry = null;
         manual.forEach(function (m) { if (!manualEntry && (m === base || m === addr)) manualEntry = m; });
-        var waiting = sent.some(function (s) {
-          return (s.device_id && s.device_id === p.device_id) || (s.address && (s.address === base || s.address === addr));
+        var sentReq = null;
+        sent.forEach(function (s) {
+          if (!sentReq && sentMatches(s, p.device_id, base, addr, '')) sentReq = s;
         });
+        var waiting = !!sentReq;
+        // 配对等待期间预配对握手失败（口令尚未协商一致）属正常过渡态，不挂红字误导用户；
+        // 手动占位行优先显示刚 TCP 核验到的对方设备名，而不是泛泛的「手动设备」。
+        var err = (p.last_error && !waiting) ? '<div class="row-meta" style="color:var(--danger)">' + esc(p.last_error) + '</div>' : '';
+        var rowTitle = (waiting && sentReq && sentReq.device_name) ? sentReq.device_name : (p.name || p.device_id);
         var action = '';
         if (p.manual && !p.device_id) {
           action = waiting
-            ? '<span class="pill warn">等待对方确定</span>'
+            ? sentPairHtml(sentReq)
             : '<button class="btn btn-sm btn-primary" data-pair-addr="' + esc(addr) + '">一键配对</button>';
         } else if (p.device_id && !p.paired) {
           action = waiting
-            ? '<span class="pill warn">等待对方确定</span>'
+            ? sentPairHtml(sentReq)
             : '<button class="btn btn-sm btn-primary" data-pair="' + esc(p.device_id) + '">配对</button>';
         } else if (p.paired) {
           action = '<span class="pill ok"><span class="dot"></span>' + (p.online ? '在线' : '已配对') + '</span>';
@@ -505,7 +540,7 @@
               (p.alt_port ? ':' + p.alt_port : '')
             : '') + '</div>';
         lines += '<div class="row-meta">' + fmtTime(p.last_seen) + '</div>';
-        html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(p.name || p.device_id) +
+        html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(rowTitle) +
           (shortId ? ' <span class="rec-meta">#' + esc(shortId) + '</span>' : '') + '</div>' +
           lines + err + '</div>' +
           action +
@@ -522,11 +557,13 @@
           var a = b.indexOf(':') >= 0 ? b : (b + ':' + (p.port || ''));
           return b === m || a === m;
         })) return;
-        var mWait = sent.some(function (s) { return s.address === m || s.device_name === m; });
+        var mSent = null;
+        sent.forEach(function (s) { if (!mSent && sentMatches(s, '', m, m, m)) mSent = s; });
+        var mWait = !!mSent;
         html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(m) + ' <span class="pill info">远程</span></div>' +
           '<div class="row-meta">手动添加 · 等待握手</div></div>' +
           (mWait
-            ? '<span class="pill warn">等待对方确定</span>'
+            ? sentPairHtml(mSent)
             : '<button class="btn btn-sm btn-primary" data-pair-addr="' + esc(m) + '">一键配对</button>') +
           '<button class="btn btn-sm btn-danger" data-delpeer="' + esc(m) + '">移除</button></div>';
       });
@@ -544,24 +581,55 @@
     }).join('') + '</div>';
     html += '</div>';
 
+    // SSE 会周期性重建本页：保留正在输入的 6 位配对码与焦点，绝不把输入清空。
+    var savedCodes = {}, focusedCodeId = null, focusedPos = null;
+    $$('#pageBody [data-pair-code]').forEach(function (el) {
+      var rid = el.getAttribute('data-pair-code');
+      savedCodes[rid] = el.value;
+      if (document.activeElement === el) {
+        focusedCodeId = rid;
+        try { focusedPos = el.selectionStart; } catch (_) { focusedPos = null; }
+      }
+    });
     $('#pageBody').innerHTML = html;
+    $$('#pageBody [data-pair-code]').forEach(function (el) {
+      var rid = el.getAttribute('data-pair-code');
+      if (Object.prototype.hasOwnProperty.call(savedCodes, rid)) el.value = savedCodes[rid];
+      if (focusedCodeId !== null && rid === focusedCodeId) {
+        el.focus();
+        try { if (focusedPos !== null) el.setSelectionRange(focusedPos, focusedPos); } catch (_) {}
+      }
+    });
 
     $$('[data-pair]').forEach(function (b) { b.onclick = run(function () {
-      var btn = this; btn.disabled = true; btn.textContent = '发送中…';
+      var btn = b; btn.disabled = true; btn.textContent = '核验中…';
       return api('/api/pair/request', { device_id: b.dataset.pair }).then(function () {
-        showToast('已发送配对请求，请对方在「设备与共享」点确定', 'ok'); loadState();
+        loadState();
       }).finally(function () { btn.disabled = false; btn.textContent = '配对'; });
     }); });
     $$('[data-pair-addr]').forEach(function (b) { b.onclick = run(function () {
-      var btn = this; btn.disabled = true; btn.textContent = '连接中…';
+      var btn = b; btn.disabled = true; btn.textContent = '连接中…';
       return api('/api/pair/request', { address: b.dataset.pairAddr }).then(function () {
-        showToast('已发送配对请求，请对方在「设备与共享」点确定', 'ok'); loadState();
+        loadState();
       }).finally(function () { btn.disabled = false; btn.textContent = '一键配对'; });
     }); });
     $$('[data-accept-pair]').forEach(function (b) { b.onclick = run(function () {
-      var btn = this; btn.disabled = true; btn.textContent = '确认中…';
-      return api('/api/pair/accept', { request_id: b.dataset.acceptPair }).then(function () {
+      var rid = b.dataset.acceptPair;
+      var input = null;
+      $$('#pageBody [data-pair-code]').forEach(function (el) { if (el.getAttribute('data-pair-code') === rid) input = el; });
+      var code = input ? input.value.trim() : '';
+      if (!/^\d{6}$/.test(code)) {
+        showToast('请输入对方屏幕上显示的 6 位配对码', 'warn');
+        if (input) input.focus();
+        return;
+      }
+      var btn = b; btn.disabled = true; btn.textContent = '确认中…';
+      return api('/api/pair/accept', { request_id: rid, code: code }).then(function () {
         showToast('配对成功，可在「共享文件夹」勾选设备授权同步', 'ok'); loadState();
+      }).catch(function (e) {
+        showToast('配对未完成：' + e.message, 'err');
+        if (e.message && e.message.indexOf('作废') >= 0) loadState();
+        else if (input) input.focus();
       }).finally(function () { btn.disabled = false; btn.textContent = '确定'; });
     }); });
     $$('[data-reject-pair]').forEach(function (b) { b.onclick = run(function () {
@@ -671,35 +739,83 @@
   }
 
   // ---------- 冲突副本 ----------
-  function renderConflicts() {
-    var seq = ++conflictsSeq;
-    api('/api/conflicts').then(function (j) {
-      if (seq !== conflictsSeq || page !== 'conflicts') return; // 忽略过期响应/切页后的回调
-      var conflicts = j.conflicts || [];
-      var html = '<div class="card"><div class="card-title">冲突副本 <span class="card-sub">双方同时修改同一文件时保留的副本，内容不会丢</span></div>';
-      if (!conflicts.length) html += empty('没有冲突副本', '两端同时改同一文件时才会产生');
-      else {
-        html += '<div class="list">' + conflicts.map(function (c) {
-          var meta = [];
-          if (c.conflict_path) meta.push('副本：' + c.conflict_path);
-          if (c.created_at) meta.push('时间：' + fmtTime(c.created_at));
-          if (c.peer_device) meta.push('来源：' + c.peer_device);
-          return '<div class="row"><div class="row-main"><div class="row-title">' + esc(c.relpath || c.path || c.name) + '</div>' +
-            '<div class="row-meta addr-line">' + esc(folderName(c.folder_id)) + (meta.length ? ' · ' + esc(meta.join(' · ')) : '') + '</div></div>' +
-            '<button class="btn btn-sm" data-resolve="' + esc(c.id) + '">标记已处理</button></div>';
-        }).join('') + '</div>';
-      }
-      html += '</div>';
-      $('#pageBody').innerHTML = html;
-      $$('[data-resolve]').forEach(function (b) { b.onclick = run(function () {
-        return api('/api/conflicts/resolve', { id: parseInt(b.dataset.resolve, 10) }).then(function () {
-          showToast('已标记处理', 'ok'); renderConflicts(); loadState();
-        });
-      }); });
-    }).catch(function (e) {
-      if (seq !== conflictsSeq || page !== 'conflicts') return;
-      $('#pageBody').innerHTML = empty('加载失败：' + e.message);
+  var confState = { rows: [], total: 0, loaded: false, loading: false, seq: 0 };
+  function loadConflicts(append) {
+    if (confState.loading) return Promise.resolve();
+    confState.loading = true;
+    var limit = append ? 100 : Math.min(5000, Math.max(100, confState.rows.length || 100));
+    var offset = append ? confState.rows.length : 0;
+    var seq = ++confState.seq;
+    return api('/api/conflicts?limit=' + limit + '&offset=' + offset).then(function (j) {
+      if (seq !== confState.seq) return;
+      var batch = j.conflicts || [];
+      confState.rows = append ? confState.rows.concat(batch) : batch;
+      confState.total = j.total != null ? Number(j.total) : confState.rows.length;
+      confState.loaded = true;
+    }).finally(function () {
+      if (seq === confState.seq) confState.loading = false;
     });
+  }
+  function confListHtml() {
+    var rows = confState.rows || [];
+    var html = '<div class="rec-meta" style="margin-bottom:8px">共 ' + confState.total + ' 条' +
+      (rows.length < confState.total ? '，已显示 ' + rows.length + ' 条' : '') + '</div>';
+    if (!rows.length) {
+      html += empty('没有冲突副本', '两端同时改同一文件时才会产生');
+    } else {
+      html += '<div class="list">' + rows.map(function (c) {
+        var meta = [];
+        if (c.conflict_path) meta.push('副本：' + c.conflict_path);
+        if (c.created_at) meta.push('时间：' + fmtTime(c.created_at));
+        if (c.peer_device) meta.push('来源：' + c.peer_device);
+        return '<div class="row"><div class="row-main"><div class="row-title">' + esc(c.relpath || c.path || c.name) + '</div>' +
+          '<div class="row-meta addr-line">' + esc(folderName(c.folder_id)) + (meta.length ? ' · ' + esc(meta.join(' · ')) : '') + '</div></div>' +
+          '<button class="btn btn-sm" data-resolve="' + esc(c.id) + '">标记已处理</button></div>';
+      }).join('') + '</div>';
+    }
+    if (rows.length < confState.total) {
+      html += '<div class="form-actions"><button class="btn btn-sm" id="btnConfMore">加载更多（已显示 ' + rows.length + ' / 共 ' + confState.total + ' 条）</button></div>';
+    }
+    return html;
+  }
+  function bindConflictActions() {
+    var more = $('#btnConfMore');
+    if (more) more.onclick = function () {
+      var btn = more; btn.disabled = true; btn.textContent = '加载中…';
+      loadConflicts(true).then(function () { if (page === 'conflicts') renderConflicts(); })
+        .catch(function (e) { showToast('加载失败：' + e.message, 'err'); })
+        .finally(function () { btn.disabled = false; });
+    };
+    $$('[data-resolve]').forEach(function (b) { b.onclick = run(function () {
+      return api('/api/conflicts/resolve', { id: parseInt(b.dataset.resolve, 10) }).then(function () {
+        showToast('已标记处理', 'ok'); loadState();
+        return loadConflicts(false).then(function () { if (page === 'conflicts') renderConflicts(); });
+      });
+    }); });
+  }
+  function renderConflicts() {
+    // SSE 刷新不闪「正在加载」骨架：复用列表容器，仅在总数变化或首次进入时重新拉取。
+    if (!$('#confCard')) {
+      $('#pageBody').innerHTML = '<div class="card" id="confCard"><div class="card-title">冲突副本 <span class="card-sub">双方同时修改同一文件时保留的副本，内容不会丢</span></div>' +
+        '<div id="confListWrap">' + (confState.loaded ? confListHtml() : empty('正在加载冲突副本…', '')) + '</div></div>';
+    }
+    if (confState.loaded) {
+      var w = $('#confListWrap');
+      if (w) w.innerHTML = confListHtml();
+      bindConflictActions();
+    }
+    var badgeTotal = state && state.conflict_total != null ? Number(state.conflict_total) : null;
+    var needLoad = !confState.loaded || (badgeTotal !== null && badgeTotal !== confState.total);
+    if (needLoad && !confState.loading) {
+      loadConflicts(false).then(function () {
+        if (page !== 'conflicts') return;
+        var box = $('#confListWrap');
+        if (box) box.innerHTML = confListHtml();
+        bindConflictActions();
+      }).catch(function (e) {
+        if (page === 'conflicts' && $('#confListWrap')) $('#confListWrap').innerHTML = empty('加载失败：' + e.message);
+      });
+    }
   }
 
   // ---------- 同步记录 ----------
@@ -811,7 +927,8 @@
       statCard('上传', count('up'), '次', '') +
       statCard('下载', count('down'), '次', '') +
       statCard('删除 / 恢复', count('delete') + ' / ' + count('restore'), '', '') +
-      '</div>' +
+      '</div>';
+    html = '<div id="histStatsWrap">' + html + '</div>' +
       '<div class="card" style="margin-top:16px">' +
       '<div class="card-title">同步记录 <span class="card-sub">每次上传、下载、删除、恢复都有明细，最多保留最近 5000 条</span></div>' +
       '<div class="chips">' + chips.map(function (c) {
@@ -851,6 +968,8 @@
       bindHistMore();
     };
     // 搜索只更新表格区域，不重建输入框：否则中文输入法组词会被打断。
+    var hFolder = $('#histFolder');
+    hFolder.dataset.foldersSig = JSON.stringify(folders.map(function (f) { return f.id; }));
     $('#histSearch').oninput = function () {
       histState.q = this.value;
       $('#histTableWrap').innerHTML = histTableHtml();
@@ -878,6 +997,41 @@
       setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
       showToast('已导出 ' + rows.length + ' 条记录', 'ok');
     };
+    bindHistMore();
+  }
+
+  // SSE 刷新已打开的历史页：只更新统计卡/类型按钮计数/表格区，绝不重建搜索框与下拉框，
+  // 否则正在聚焦搜索或中文输入法组词时 DOM 被换节点，组词直接被打断。
+  function refreshHistoryDynamic() {
+    var all = histState.records || [];
+    var count = function (d) {
+      return all.filter(function (r) { return d === 'all' || r.direction === d; }).length;
+    };
+    var sw = document.getElementById('histStatsWrap');
+    if (sw) sw.innerHTML = '<div class="grid grid-4">' +
+      statCard('记录总数', histState.total, '条', '') +
+      statCard('上传', count('up'), '次', '') +
+      statCard('下载', count('down'), '次', '') +
+      statCard('删除 / 恢复', count('delete') + ' / ' + count('restore'), '', '') +
+      '</div>';
+    var names = { all: '全部', up: '↑ 上传', down: '↓ 下载', delete: '✕ 删除', restore: '↺ 恢复' };
+    $$('[data-hdir]').forEach(function (el) {
+      var k = el.dataset.hdir;
+      if (names[k] !== undefined) el.textContent = names[k] + ' ' + count(k);
+    });
+    var folders = state.folders || [];
+    var fs = document.getElementById('histFolder');
+    var tw = document.getElementById('histTableWrap');
+    if (fs && document.activeElement !== fs) {
+      var sig = JSON.stringify(folders.map(function (f) { return f.id; }));
+      if (fs.dataset.foldersSig !== sig) {
+        if (histState.folder && !folders.some(function (f) { return f.id === histState.folder; })) histState.folder = '';
+        fs.innerHTML = '<option value="">全部文件夹</option>' +
+          folders.map(function (f) { return option(f.id, f.name || f.path, histState.folder); }).join('');
+        fs.dataset.foldersSig = sig;
+      }
+    }
+    if (tw) { tw.innerHTML = histTableHtml(); }
     bindHistMore();
   }
 
@@ -1075,6 +1229,12 @@
   // ---------- 渲染分发 ----------
   function render() {
     if (!state) return;
+    if (page === 'history' && document.getElementById('histSearch') && document.getElementById('histTableWrap')) {
+      // 历史页已渲染时 SSE 只走增量刷新，绝不换搜索框 DOM（保护焦点与输入法组词）。
+      refreshHistoryDynamic();
+      updateBadges();
+      return;
+    }
     if (page === 'settings' && settingsShown) {
       // 设置页渲染后 SSE 刷新不再重建 DOM，避免清空正在编辑的输入框。
       updateBadges();
@@ -1165,7 +1325,13 @@
       });
       // 配对/共享邀请到达时给出明显提醒（导航也有角标），失败/拒绝也提示原因。
       events.addEventListener('pair_request', function () {
-        showToast('收到新的配对请求，请到「设备与共享」确认', 'info');
+        showToast('收到配对请求：请到「设备与共享」输入对方屏幕上的 6 位配对码', 'info');
+      });
+      events.addEventListener('pair_request_sent', function (e) {
+        try {
+          var d = JSON.parse(e.data || '{}');
+          if (d.sas) showToast('本机配对码 ' + d.sas + '，请告诉对方输入（也可在「设备与共享」查看）', 'info');
+        } catch (_) {}
       });
       events.addEventListener('share_offer', function () {
         showToast('收到共享文件夹邀请，请到「设备与共享」查看', 'info');
@@ -1173,7 +1339,7 @@
       events.addEventListener('pair_rejected', function (e) {
         try {
           var d = JSON.parse(e.data || '{}');
-          showToast((d.device_name || '对方') + ' 未同意配对', 'warn');
+          showToast((d.device_name || '对方') + '：' + (d.message || '未同意配对'), 'warn');
         } catch (_) { showToast('对方未同意配对', 'warn'); }
       });
       events.addEventListener('paired', function (e) {

@@ -1225,18 +1225,38 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
         folder_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<Conflict>> {
+        self.list_conflicts_page(folder_id, limit, 0)
+    }
+
+    /// 冲突分页：按 id 倒序（最新在前）跳过 `offset` 条；`folder_id` 为 None 或空串时不筛选。
+    pub fn list_conflicts_page(
+        &self,
+        folder_id: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Conflict>> {
+        let folder_id = folder_id.filter(|s| !s.is_empty());
+        let limit = limit.max(1);
+        let offset = offset.max(0);
         let db = self.lock();
         let sql = if folder_id.is_some() {
             "SELECT id, folder_id, relpath, conflict_path, peer_device, created_at
-             FROM conflicts WHERE folder_id=? ORDER BY id DESC LIMIT ?"
+             FROM conflicts WHERE folder_id=? ORDER BY id DESC LIMIT ? OFFSET ?"
         } else {
             "SELECT id, folder_id, relpath, conflict_path, peer_device, created_at
-             FROM conflicts ORDER BY id DESC LIMIT ?"
+             FROM conflicts ORDER BY id DESC LIMIT ? OFFSET ?"
         };
         let mut stmt = db.prepare(sql)?;
         match folder_id {
-            Some(id) => stmt.bind_all(&[Value::Text(id.to_string()), Value::Integer(limit)])?,
-            None => stmt.bind_all(&[Value::Integer(limit)])?,
+            Some(id) => stmt.bind_all(&[
+                Value::Text(id.to_string()),
+                Value::Integer(limit),
+                Value::Integer(offset),
+            ])?,
+            None => stmt.bind_all(&[
+                Value::Integer(limit),
+                Value::Integer(offset),
+            ])?,
         }
         let mut out = Vec::new();
         while stmt.step()? {
@@ -1335,6 +1355,14 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
             Ok(stmt.column_i64(0))
         } else {
             Ok(0)
+        }
+    }
+
+    /// 按可选文件夹统计冲突总数（与列表的 `folder_id` 筛选保持一致口径）。
+    pub fn count_conflicts_filtered(&self, folder_id: Option<&str>) -> Result<i64> {
+        match folder_id.filter(|s| !s.is_empty()) {
+            Some(id) => self.count_conflicts(id),
+            None => self.count_all_conflicts(),
         }
     }
 
@@ -1695,6 +1723,50 @@ mod tests {
         assert_eq!(store.count_conflicts("f").unwrap(), 1);
         store.remove_conflict(rows[0].id).unwrap();
         assert_eq!(store.count_conflicts("f").unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_pagination_and_folder_totals_are_consistent() {
+        let (dir, store) = temp_store("store-conflict-page");
+        for i in 0..125 {
+            store
+                .add_conflict(
+                    "f1",
+                    &format!("a{i:03}.txt"),
+                    &format!("a{i:03} (冲突副本 P).txt"),
+                    "peer",
+                )
+                .unwrap();
+        }
+        for i in 0..7 {
+            store
+                .add_conflict("f2", &format!("b{i}.txt"), &format!("b{i} (冲突副本 P).txt"), "peer")
+                .unwrap();
+        }
+        assert_eq!(store.count_all_conflicts().unwrap(), 132);
+        assert_eq!(store.count_conflicts_filtered(None).unwrap(), 132);
+        assert_eq!(store.count_conflicts_filtered(Some("")).unwrap(), 132);
+        assert_eq!(store.count_conflicts_filtered(Some("f1")).unwrap(), 125);
+        assert_eq!(store.count_conflicts_filtered(Some("f2")).unwrap(), 7);
+        assert_eq!(store.count_conflicts_filtered(Some("missing")).unwrap(), 0);
+        let p1 = store.list_conflicts_page(None, 100, 0).unwrap();
+        let p2 = store.list_conflicts_page(None, 100, 100).unwrap();
+        assert_eq!(p1.len(), 100);
+        assert_eq!(p2.len(), 32);
+        assert_eq!(p1[0].relpath, "b6.txt", "最新插入的记录应排在最前");
+        assert!(
+            p1.iter().all(|a| p2.iter().all(|b| a.id != b.id)),
+            "不同分页之间不能出现重复记录"
+        );
+        let f1_p2 = store.list_conflicts_page(Some("f1"), 100, 100).unwrap();
+        assert_eq!(f1_p2.len(), 25, "按文件夹筛选时 offset=100 应跳过前 100 条 f1");
+        assert!(f1_p2.iter().all(|r| r.folder_id == "f1"));
+        assert_eq!(
+            store.list_conflicts(Some("f2"), 100).unwrap().len(),
+            7,
+            "旧 list_conflicts 包装保持 offset=0 兼容"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

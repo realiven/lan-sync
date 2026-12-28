@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde_json::json;
 
+use crate::engine::SyncHost;
 use crate::testbed::{
     add_shared_folder, authorize_folder, build_pair, build_trio, tree_hashes, wait_for, write_file,
     Node,
@@ -125,6 +126,7 @@ pub fn run(base: &Path) -> Result<i32> {
     a.stop();
     b.stop();
     checks?;
+    run_pairing_cluster_checks(&root, &mut report);
 
     println!();
     println!("日志：{}", root.join("logs").join("lansync.log").display());
@@ -1093,6 +1095,274 @@ fn run_checks(a: &mut Node, b: &mut Node, report: &mut Report) -> Result<()> {
     b.stop();
 
     Ok(())
+}
+
+fn peer_is_online_view(host: &std::sync::Arc<crate::orchestrator::Orchestrator>, id: &str) -> bool {
+    host.snapshot()["peers"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .any(|p| p["device_id"].as_str() == Some(id) && p["online"] == json!(true))
+        })
+        .unwrap_or(false)
+}
+
+fn run_pairing_cluster_checks(base: &Path, report: &mut Report) {
+    println!("\n[附加] 多机一键配对与配对安全（三台不同初始口令、无预置地址、真实 TCP）");
+    if let Err(err) = run_pairing_cluster_inner(base, report) {
+        report.check("多机一键配对测试流程完整执行", false, &format!("{err:#}"));
+    }
+}
+
+fn run_pairing_cluster_inner(base: &Path, report: &mut Report) -> Result<()> {
+    let root = base.join(format!(
+        "pair-cluster-{}-{}",
+        std::process::id(),
+        crate::util::now_ns()
+    ));
+    std::fs::create_dir_all(&root)?;
+    let id_a = "1".repeat(32);
+    let id_b = "2".repeat(32);
+    let id_c = "3".repeat(32);
+    let mut na = crate::testbed::make_node(
+        "pa",
+        &root,
+        &id_a,
+        "pair-a",
+        "init-secret-A-only",
+        crate::util::free_tcp_port()? as i64,
+        1.0,
+    )?;
+    let mut nb = crate::testbed::make_node(
+        "pb",
+        &root,
+        &id_b,
+        "pair-b",
+        "init-secret-B-only",
+        crate::util::free_tcp_port()? as i64,
+        1.0,
+    )?;
+    let mut nc = crate::testbed::make_node(
+        "pc",
+        &root,
+        &id_c,
+        "pair-c",
+        "init-secret-C-only",
+        crate::util::free_tcp_port()? as i64,
+        1.0,
+    )?;
+    // 共享文件夹按现有「勾选设备授权」规则预先互认；口令初始各不相同且 manual_peers 为空，
+    // 配对前无法握手——只靠一键配对把 B、C 拉进 A 所在的群组。
+    na.cfg.folders[0].peers = vec![id_b.clone(), id_c.clone()];
+    nb.cfg.folders[0].peers = vec![id_a.clone(), id_c.clone()];
+    nc.cfg.folders[0].peers = vec![id_a.clone(), id_b.clone()];
+    na.cfg.save()?;
+    nb.cfg.save()?;
+    nc.cfg.save()?;
+    na.start(0.5)?;
+    nb.start(0.5)?;
+    nc.start(0.5)?;
+    let secret_a_init = na.orch.as_ref().unwrap().session_config().cluster_secret;
+    let secret_b_init = nb.orch.as_ref().unwrap().session_config().cluster_secret;
+
+    let body = (|| -> Result<()> {
+        let oa = na.orch.as_ref().unwrap();
+        let ob = nb.orch.as_ref().unwrap();
+        let oc = nc.orch.as_ref().unwrap();
+        let addr_b = format!("127.0.0.1:{}", nb.cfg.sync_port);
+        let addr_c = format!("127.0.0.1:{}", nc.cfg.sync_port);
+
+        let do_pair = |from: &std::sync::Arc<crate::orchestrator::Orchestrator>,
+                       to: &std::sync::Arc<crate::orchestrator::Orchestrator>,
+                       addr: &str,
+                       to_id: &str|
+         -> Result<(String, String)> {
+            let res = from.request_pair_at(to_id, Some(addr))?;
+            let rid = res["request_id"].as_str().unwrap_or("").to_string();
+            let sas = res["sas"].as_str().unwrap_or("").to_string();
+            let arrived = wait_for(
+                || {
+                    to.snapshot()["pair_requests"]
+                        .as_array()
+                        .map(|arr| arr.iter().any(|r| r["request_id"].as_str() == Some(&rid)))
+                        .unwrap_or(false)
+                },
+                Duration::from_secs(10),
+            );
+            if !arrived {
+                return Err(anyhow::anyhow!("目标节点未收到配对请求"));
+            }
+            Ok((rid, sas))
+        };
+
+        write_file(&na.shared.join("pre-pair.txt"), b"pre-pair", None)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        let isolated = !nb.shared.join("pre-pair.txt").exists()
+            && !nc.shared.join("pre-pair.txt").exists()
+            && secret_a_init != secret_b_init
+            && secret_a_init != "init-secret-C-only";
+        report.check(
+            "一键配对前三台不同口令设备互不同步",
+            isolated,
+            "未配对设备发生了文件同步或初始口令相同",
+        );
+
+        // 1) A 向 B 发起。
+        let (rid1, sas1) = do_pair(oa, ob, &addr_b, &id_b)?;
+        let a_sent_has_sas = oa.snapshot()["sent_pair_requests"]
+            .as_array()
+            .map(|arr| arr.iter().any(|r| r["sas"].as_str() == Some(&sas1)))
+            .unwrap_or(false);
+        let b_item_ok = ob.snapshot()["pair_requests"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|r| r["request_id"].as_str() == Some(&rid1)).cloned())
+            .map(|r| r.get("sas").is_none() && r.get("secret").is_none())
+            .unwrap_or(false);
+        report.check(
+            "A 发起配对显示 6 位码，B 收到请求且不泄露答案码与口令",
+            sas1.len() == 6 && a_sent_has_sas && b_item_ok,
+            &format!("sas_len={} a_view={a_sent_has_sas} b_clean={b_item_ok}", sas1.len()),
+        );
+
+        // 2) 输错 1 次不改口令。
+        let wrong = if sas1 == "000000" { "111111" } else { "000000" };
+        let wrong_res = ob.accept_pair(&rid1, wrong);
+        let wrong_kept = ob.session_config().cluster_secret == secret_b_init
+            && oa.session_config().cluster_secret == secret_a_init
+            && ob.snapshot()["pair_requests"]
+                .as_array()
+                .map(|a| a.len() == 1)
+                .unwrap_or(false);
+        report.check(
+            "B 输入错误配对码被拒绝且双方口令不变",
+            wrong_res.is_err() && wrong_kept,
+            "错误配对码被放行或改动了口令",
+        );
+
+        // 3) 再错 4 次达到 5 次上限 → 作废请求并由签名拒绝帧通知 A 清等待。
+        for _ in 0..4 {
+            let _ = ob.accept_pair(&rid1, wrong);
+        }
+        let b_cleared = ob.snapshot()["pair_requests"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(false);
+        let a_cleared = wait_for(
+            || {
+                oa.snapshot()["sent_pair_requests"]
+                    .as_array()
+                    .map(|arr| arr.iter().all(|r| r["request_id"].as_str() != Some(&rid1)))
+                    .unwrap_or(false)
+            },
+            Duration::from_secs(10),
+        );
+        let still_unpaired = oa.snapshot()["peers"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|p| p["device_id"].as_str() == Some(&id_b)).cloned())
+            .map(|p| p["paired"] != json!(true))
+            .unwrap_or(true);
+        report.check(
+            "B 错码满 5 次作废请求，签名拒绝通知让 A 自动结束等待",
+            b_cleared && a_cleared && still_unpaired && ob.session_config().cluster_secret == secret_b_init,
+            &format!("b_cleared={b_cleared} a_cleared={a_cleared} still_unpaired={still_unpaired}"),
+        );
+
+        // 4) A 重新发起，B 输入正确码 → B 加入 A 群组并签名握手上线。
+        let (rid2, sas2) = do_pair(oa, ob, &addr_b, &id_b)?;
+        let acc_b = ob.accept_pair(&rid2, &sas2);
+        let ab_online = wait_for(
+            || peer_is_online_view(oa, &id_b) && peer_is_online_view(ob, &id_a),
+            Duration::from_secs(20),
+        );
+        report.check(
+            "B 输入正确 6 位码后配对成功，加入 A 群组并签名握手上线",
+            acc_b.is_ok()
+                && rid2 != rid1
+                && ab_online
+                && oa.session_config().cluster_secret == secret_a_init
+                && ob.session_config().cluster_secret == secret_a_init,
+            &format!("acc={:?} ab_online={ab_online}", acc_b.as_ref().err().map(|e| e.to_string())),
+        );
+
+        // 5) A 再与第三台 C 一键配对 → 三端口令一致，A/B 原有配对不被顶掉。
+        let (rid_c, sas_c) = do_pair(oa, oc, &addr_c, &id_c)?;
+        let acc_c = oc.accept_pair(&rid_c, &sas_c);
+        let ac_online = wait_for(
+            || peer_is_online_view(oa, &id_c) && peer_is_online_view(oc, &id_a),
+            Duration::from_secs(20),
+        );
+        let mut ab_stays = true;
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(500));
+            if !(peer_is_online_view(oa, &id_b) && peer_is_online_view(ob, &id_a)) {
+                ab_stays = false;
+            }
+        }
+        report.check(
+            "A 再配对第三台 C 后三端口令一致，A 与 B 不被顶掉线",
+            acc_c.is_ok()
+                && ac_online
+                && ab_stays
+                && oa.session_config().cluster_secret == secret_a_init
+                && ob.session_config().cluster_secret == secret_a_init
+                && oc.session_config().cluster_secret == secret_a_init,
+            &format!("acc_c={:?} ac_online={ac_online} ab_stays={ab_stays}", acc_c.as_ref().err().map(|e| e.to_string())),
+        );
+
+        // 6) 真实文件收敛：A→B、A→C、B→A（A-C 配对后 B 仍能回传 A）。
+        write_file(&na.shared.join("hub-from-a.txt"), b"from-hub-a", None)?;
+        write_file(&nb.shared.join("from-b-after-c.txt"), b"from-b-after-c", None)?;
+        let sync_ok = wait_for(
+            || {
+                read(&nb.shared.join("hub-from-a.txt")).as_deref() == Some(b"from-hub-a")
+                    && read(&nc.shared.join("hub-from-a.txt")).as_deref() == Some(b"from-hub-a")
+                    && read(&na.shared.join("from-b-after-c.txt")).as_deref() == Some(b"from-b-after-c")
+            },
+            Duration::from_secs(45),
+        );
+        report.check(
+            "多机配对后 A→B、A→C 与 B→A 文件真实同步收敛",
+            sync_ok,
+            "配对后文件未在预期节点到位",
+        );
+
+        // 7) 冲突分页查询与按文件夹总数口径。
+        for i in 0..125 {
+            oa.store
+                .add_conflict(crate::testbed::SHARED_ID, &format!("c{i:03}.txt"), &format!("c{i:03} (冲突副本 X).txt"), "peer")
+                .unwrap();
+        }
+        for i in 0..5 {
+            oa.store
+                .add_conflict("other-folder", &format!("d{i}.txt"), &format!("d{i} (冲突副本 X).txt"), "peer")
+                .unwrap();
+        }
+        let p1 = oa.store.list_conflicts_page(Some(crate::testbed::SHARED_ID), 100, 0).unwrap_or_default();
+        let p2 = oa.store.list_conflicts_page(Some(crate::testbed::SHARED_ID), 100, 100).unwrap_or_default();
+        let count_ok = oa.store.count_conflicts_filtered(Some(crate::testbed::SHARED_ID)).unwrap_or(0) == 125
+            && oa.store.count_conflicts_filtered(Some("other-folder")).unwrap_or(0) == 5
+            && oa.store.count_conflicts_filtered(None).unwrap_or(0) == 130
+            && p1.len() == 100
+            && p2.len() == 25;
+        for row in p1.iter().chain(p2.iter()) {
+            let _ = oa.store.remove_conflict(row.id);
+        }
+        for row in oa.store.list_conflicts(Some("other-folder"), 100).unwrap_or_default() {
+            let _ = oa.store.remove_conflict(row.id);
+        }
+        report.check(
+            "冲突台账分页与按文件夹总数口径一致（125+5 条）",
+            count_ok,
+            "分页长度、offset 或筛选后 total 不符",
+        );
+
+        Ok(())
+    })();
+
+    na.stop();
+    nb.stop();
+    nc.stop();
+    body
 }
 
 fn find_files(root: &Path, needle: &str) -> Vec<PathBuf> {

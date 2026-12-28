@@ -636,19 +636,38 @@ fn handle_request(
         return;
     }
     if method == Method::Get && path == "/api/conflicts" {
-        let folder = query.get("folder_id").and_then(|v| v.first()).cloned();
-        match host.store.list_conflicts(folder.as_deref(), 100) {
-            Ok(rows) => {
+        let folder = query
+            .get("folder_id")
+            .and_then(|v| v.first())
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let limit = query
+            .get("limit")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(100)
+            .clamp(1, 5000);
+        let offset = query
+            .get("offset")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        match (
+            host.store
+                .list_conflicts_page(folder.as_deref(), limit, offset),
+            host.store.count_conflicts_filtered(folder.as_deref()),
+        ) {
+            (Ok(rows), Ok(total)) => {
                 let rows = serde_json::to_value(rows).unwrap_or(Value::Array(Vec::new()));
-                let total = host.store.count_all_conflicts().unwrap_or(0);
                 respond_json(
                     request,
                     200,
-                    &json!({"ok": true, "conflicts": rows, "total": total}),
+                    &json!({"ok": true, "conflicts": rows, "total": total, "limit": limit, "offset": offset}),
                     cookie.as_deref(),
                 );
             }
-            Err(err) => respond_json(
+            (Err(err), _) | (_, Err(err)) => respond_json(
                 request,
                 500,
                 &json!({"ok": false, "error": format!("读取冲突列表失败: {err}")}),
@@ -1213,7 +1232,7 @@ fn handle_request(
         return;
     }
 
-    // 免配对码一键配对：A 发起 → B 点确定 → 双方自动协商同一个配对码。
+    // 一键配对：A 发起并显示 6 位配对码 → B 输入该码且点确定 → B 加入 A 所在的同步群组。
     if method == Method::Post && path == "/api/pair/request" {
         let body = match read_body(&mut request) {
             Ok(v) => v,
@@ -1244,7 +1263,8 @@ fn handle_request(
             }
         };
         let request_id = body.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
-        match host.accept_pair(request_id) {
+        let code = body.get("code").and_then(|v| v.as_str()).unwrap_or("");
+        match host.accept_pair(request_id, code) {
             Ok(result) => respond_json(request, 200, &result, cookie.as_deref()),
             Err(err) => respond_json(
                 request,

@@ -240,8 +240,8 @@ pub trait SyncHost: Send + Sync {
     fn on_pair_request(&self, frame: &Value, address: &str) -> bool;
     /// 收到配对确认帧：验签后把协商出的配对码写入配置。
     fn on_pair_accept(&self, frame: &Value, address: &str) -> bool;
-    /// 收到对方「忽略」配对请求的回执：清理等待中的请求并通知界面。
-    fn on_pair_reject(&self, frame: &Value);
+    /// 收到对方「忽略」配对请求的回执：验签通过后才清理等待中的请求并返回 true。
+    fn on_pair_reject(&self, frame: &Value, address: &str) -> bool;
 }
 
 pub fn choose_winner(local: &EntryView, remote: &EntryView, now_ns: i64) -> &'static str {

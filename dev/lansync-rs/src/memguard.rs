@@ -8,7 +8,7 @@
 //! 空闲判据：LanSync 没有独立的 idle_secs，用「连续多次采样都没有活跃同步项」
 //! 近似（每次检查间隔 5 分钟，累计 3 次即 15 分钟）。
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,9 +17,21 @@ const IDLE_SAMPLES: u32 = 3; // 3 × 5 分钟 = 15 分钟
 const TRIM_THRESHOLD_MB: usize = 200;
 const REPORT_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// 启动内存守护后台线程。返回即表示已在后台运行。
+/// 进程内只启动一个内存守护线程：普通窗口、Windows 服务、headless 三个入口都会调用。
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+fn try_claim_start(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::SeqCst)
+}
+
+/// 启动内存守护后台线程（幂等：重复调用不会起多个守护线程）。
 pub fn start(host: Arc<crate::orchestrator::Orchestrator>) {
-    std::thread::spawn(move || {
+    if !try_claim_start(&STARTED) {
+        return;
+    }
+    let spawn = std::thread::Builder::new()
+        .name("lansync-memguard".into())
+        .spawn(move || {
         let idle_samples: AtomicU32 = AtomicU32::new(0);
         let mut last_report = Instant::now();
         loop {
@@ -73,7 +85,11 @@ pub fn start(host: Arc<crate::orchestrator::Orchestrator>) {
                 last_report = Instant::now();
             }
         }
-    });
+        });
+    if let Err(err) = spawn {
+        STARTED.store(false, Ordering::SeqCst);
+        crate::logging::warn("lansync.memguard", &format!("启动内存守护线程失败：{err}"));
+    }
 }
 
 /// 当前进程内存：(工作集, 私有提交)。
@@ -101,4 +117,18 @@ fn trim_working_set() -> Option<(usize, usize)> {
     }
     let after = memory_snapshot().map(|x| x.0).unwrap_or(before);
     Some((before, after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::try_claim_start;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn start_claim_is_idempotent() {
+        let flag = AtomicBool::new(false);
+        assert!(try_claim_start(&flag), "第一次启动必须被放行");
+        assert!(!try_claim_start(&flag), "第二次调用不得再起线程");
+        assert!(!try_claim_start(&flag), "第三次调用同样幂等");
+    }
 }

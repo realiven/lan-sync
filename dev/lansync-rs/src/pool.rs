@@ -29,7 +29,11 @@ impl WorkerPool {
                     // 只在取任务时短暂持锁，任务执行期间不占锁。
                     let job = receiver.lock().unwrap().recv();
                     match job {
-                        Ok(job) => job(),
+                        Ok(job) => {
+                            // 单个任务 panic 不应永久杀死 worker：否则池子会越跑越慢直至停摆。
+                            // 锁守卫在上一句取任务后已释放，这里捕获 panic 不影响队列锁。
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        }
                         Err(_) => break,
                     }
                 });
@@ -99,5 +103,25 @@ mod tests {
         assert!(pool.threads() >= 1);
         // Drop 会关闭通道并 join 所有线程；能返回即说明没有泄漏。
         drop(pool);
+    }
+
+    #[test]
+    fn single_worker_survives_panicking_job() {
+        // 只有 1 个 worker：如果任务 panic 没被捕获，worker 会死，后续任务永远完不成。
+        let pool = WorkerPool::new("pool-panic-one", 1);
+        pool.spawn(|| panic!("模拟单个任务 panic"));
+        let done = Arc::new(AtomicUsize::new(0));
+        for _ in 0..5 {
+            let done = Arc::clone(&done);
+            pool.spawn(move || {
+                done.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        let mut waited = 0;
+        while done.load(Ordering::Relaxed) < 5 && waited < 200 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            waited += 1;
+        }
+        assert_eq!(done.load(Ordering::Relaxed), 5, "panic 后唯一 worker 必须继续干活");
     }
 }

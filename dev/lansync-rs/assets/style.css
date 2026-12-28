@@ -380,3 +380,4 @@ button { cursor: pointer; }
   .page-body { padding: 18px; }
   .topbar { padding: 14px 18px; }
 }
+.pair-sas-input { font-family: ui-monospace, Consolas, monospace; letter-spacing: 2px; }
