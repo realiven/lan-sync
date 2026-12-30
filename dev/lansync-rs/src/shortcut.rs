@@ -98,14 +98,31 @@ pub fn create() -> Result<PathBuf> {
 /// 有标记就不再自动写桌面：用户手动删掉图标后，下次启动不会又冒出来。
 const SHORTCUT_MARKER: &str = ".shortcut-created";
 
+/// 数据目录里快捷方式引用的图标文件（由 `write_icon` 写入）。
+const SHORTCUT_ICON: &str = "lansync-shortcut.ico";
+
+/// 覆盖升级后内嵌图标可能已变化：快捷方式标记命中、不再重建时，
+/// 仍要把数据目录里的图标文件刷新成当前版本，否则桌面一直显示旧图标。
+/// 只在图标文件已存在时刷新（没有快捷方式引用就不凭空创建）；内容一致不写盘。
+fn refresh_icon(data_dir: &Path) -> bool {
+    let path = data_dir.join(SHORTCUT_ICON);
+    match std::fs::read(&path) {
+        Ok(old) if old != crate::assets::ICON_ICO => write_icon(data_dir).is_ok(),
+        _ => false,
+    }
+}
+
 /// 每个数据目录首次启动时自检桌面快捷方式一次。
 ///
 /// - 全新安装：桌面没有图标时创建一个；
 /// - 覆盖升级换了程序目录：旧 `LanSync.lnk` 仍指向旧 exe，这里重写成当前 exe；
+/// - 覆盖升级后内嵌图标变化：标记命中也会把数据目录里的图标文件刷新成当前版本；
 /// - 成功后写标记，之后不再自动改动桌面。
 ///
 /// 仅在用户交互模式调用；服务/后台启动不碰桌面。
 pub fn ensure_on_start(data_dir: &Path) -> Result<Option<PathBuf>> {
+    // 图标文件先跟当前版本对齐：不重建快捷方式时桌面也要换上新图标。
+    refresh_icon(data_dir);
     let marker = data_dir.join(SHORTCUT_MARKER);
     let exe = std::env::current_exe()?;
     if let Ok(saved) = std::fs::read_to_string(&marker) {
@@ -135,7 +152,7 @@ pub fn create_with_icon(data_dir: &Path) -> Result<PathBuf> {
 
 fn write_icon(data_dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(data_dir)?;
-    let path = data_dir.join("lansync-shortcut.ico");
+    let path = data_dir.join(SHORTCUT_ICON);
     std::fs::write(&path, crate::assets::ICON_ICO)?;
     Ok(path)
 }
@@ -260,6 +277,26 @@ mod tests {
         let dir = crate::testutil::test_dir("shortcut-marker");
         std::fs::write(dir.join(SHORTCUT_MARKER), b"1\n").unwrap();
         assert!(ensure_on_start(&dir).unwrap().is_none());
+    }
+
+    #[test]
+    fn ensure_on_start_refreshes_stale_icon_when_marker_exists() {
+        // 覆盖升级后内嵌图标变了：标记命中不重建快捷方式，但数据目录里的图标文件要刷新。
+        let dir = crate::testutil::test_dir("shortcut-icon-refresh");
+        std::fs::write(dir.join(SHORTCUT_MARKER), b"1\n").unwrap();
+        // 没有图标文件时不凭空创建。
+        assert!(ensure_on_start(&dir).unwrap().is_none());
+        assert!(!dir.join(SHORTCUT_ICON).exists());
+        // 旧版本留下的图标文件 → 刷新为当前内嵌图标。
+        std::fs::write(dir.join(SHORTCUT_ICON), b"old-blue-icon").unwrap();
+        assert!(ensure_on_start(&dir).unwrap().is_none());
+        assert_eq!(
+            std::fs::read(dir.join(SHORTCUT_ICON)).unwrap(),
+            crate::assets::ICON_ICO
+        );
+        // 已是最新时不再写盘。
+        assert!(!refresh_icon(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

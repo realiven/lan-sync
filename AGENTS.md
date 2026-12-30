@@ -2,7 +2,7 @@
 
 ## 项目经验与历史笔记
 
-- 当前版本与规则以本文件为准（现 v1.0.13）。项目专属记忆已统一迁到 `D:\Backup\Documents\agent-workspace\记忆总库\03-项目记忆\02-lan-sync-dev\`：先按 `目录.md` 定位，再搜索 `01-笔记/` 并现读命中正文；DSH 不会自动把记忆目录注入上下文。
+- 当前版本与规则以本文件为准（现 v1.0.14）。项目专属记忆已统一迁到 `D:\Backup\Documents\agent-workspace\记忆总库\03-项目记忆\02-lan-sync-dev\`：先按 `目录.md` 定位，再搜索 `01-笔记/` 并现读命中正文；DSH 不会自动把记忆目录注入上下文。
 - 跨项目通用规则在全局 `C:\Users\impc\.dsh\AGENTS.md` 与记忆总库 `02-全局记忆/目录.md`；本项目目录只放项目专属笔记，不放全局副本。ZCode 原目录是只读迁移来源，不再作为日常入口。
 - 2026-12-18 从 Claude Code 迁入的旧快照已归档到 `D:\Backup\Documents\agent-workspace\记忆总库\03-项目记忆\02-lan-sync-dev\02-归档\旧版资料-20261228.zip`（仅查历史，不作当前依据）。
 - 接手进行中任务先看最新 `.runtime/runs/<最新>/HANDOFF.md`（若存在）；历史审计报告均在 `.runtime/runs/` 下。
@@ -14,6 +14,7 @@
 - exe: `lan-sync.exe`
 - dev_exe: `lan-sync-dev.exe`（需要独立开发版入口时使用；日常直接运行 `target/debug/lan-sync.exe`）
 - repo: `realiven/lan-sync`
+- gitee 镜像仓: `realiven/lan-sync`（更新备用通道，`https://gitee.com/realiven/lan-sync`；见记忆《Gitee备用更新通道》）
 - package_name: `lansync`（Rust crate 名；受标识符规则限制不能用连字符）
 - conversation: `lan-sync vX.Y.Z`
 
@@ -49,14 +50,14 @@
 | 轻量模式 | 默认开启：关窗 drop WebView2（6 子进程退出、释放约 390MB），点托盘经 `EventLoopProxy` 重建；设置页 `lightweight_mode=false` 可关掉退回「关窗仅隐藏」。实测开窗 435MB→关窗 48MB→唤回 456MB（2026-12-20 历史实测；旧报告/脚本已清理）。离屏验证用 debug 钩子 `LANSYNC_TEST_KEEP_TRAY=1` 模拟托盘驻留，因隐藏桌面无 explorer 托盘会创建失败；按隐藏桌面 + 进程树采样验证 |
 | 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
 | 重点用例 | P0-01…P0-27（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
-| 项目基线 | 版本 `1.0.13`（2026-12-29 发布，tag `v1.0.13`，Release 标题 `LanSync v1.0.13`，四资产：便携 zip + 裸 `lan-sync.exe` + `WebView2Loader.dll` + `SHA256SUMS.txt`）。主要变更：一键配对协议 `pv=2`（发起方共享群组口令不轮换、3 台以上不互顶、TCP 直连核公钥且 LS3 不覆盖已记录公钥、6 位配对码服务端核对错 5 次作废并签名通知、`request_hash` 绑定、确认只用 `sent.device_pub` 验签、拒绝帧签名、整数秒 `ts` 修浮点 JSON 往返验签漂移；`pv=2` 与旧版配对不互通，已互配同口令设备升级后无需重配）、服务数据目录 ACL 仅 `SY/BA`（普通用户不可读私钥/口令/令牌）与全子项递归权限还原、服务 worker 非零退出与失败重启标志、`memguard` 三模式幂等、线程池单任务 panic 隔离、冲突接口/页面分页与筛选 total、历史搜索 SSE 不重建输入框、手动行配对码匹配显示、自动更新刷新本地 `SHA256SUMS.txt`/脚本自删/临时包清理与回滚核对。发布产物（`dist/` 实测）：裸 `lan-sync.exe` 4,016,128 字节 SHA256 `1e4db0345b8ce8bc381181d569e1e44f77fa6c80caa7acd50c436173ea195bbf`；DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`；便携 zip `lan-sync-portable-1.0.13.zip` 1,949,687 字节 SHA256 `665caace6cfeb301889d857fb06e7e4acb6a826c44900cb23d9637c4245972e2`；`SHA256SUMS.txt` 164 字节。发版实测：单测 **238 通过（lib 236 + bin 2）/ 0 失败 / 3 ignored**（本地 PowerShell 更新 E2E ignored 已单独跑通，2 项真实网络 ignored 未跑）、`selftest` **69/69**、`clippy --release` **0 error**（lib 60 / bin 1 既有风格 warning）、`demo` 45s 24MB 通过、`dist/` 与 zip 冒烟 **23/23**、v1.0.13 离屏 `PrintWindow` UI **19/19**（18 张全尺寸截图）；报告与原始日志 `.runtime/runs/20261229-v1013-release/`（全修前期回归 `.runtime/runs/20261229-audit-fixes/`）。上一正式版 v1.0.12 报告：`.runtime/runs/20261223-full-audit2/`、`.runtime/runs/20261223-v1012-release/`；旧版原生界面归档 `D:\Backup\lan-sync-archive-20261221\` |
+| 项目基线 | 版本 `1.0.14`（2026-12-30 发布，tag `v1.0.14`，Release 标题 `LanSync v1.0.14`，四资产：便携 zip + 裸 `lan-sync.exe` + `WebView2Loader.dll` + `SHA256SUMS.txt`）。主要变更：图标底色由纯蓝 `#2f6fe4` 改为 ITM 同款橙红垂直渐变（顶部 `rgb(252,120,83)` → 底部 `rgb(227,65,31)`，白色双层文件夹/圆角/透明边缘保留；新增 `scripts/make_icon.py` 幂等生成；favicon/logo 加 `?v=2` 版本参数；快捷方式图标启动时刷新）；更新器加 Gitee 备用通道（`DEFAULT_GITEE_REPO = "realiven/lan-sync"`，`LANSYNC_GITEE_REPO` 可覆盖/`off` 关闭；GitHub 优先，失败走 Gitee API→网页跳转兜底；`resolve_assets` 用 Gitee API 与同版本 `SHA256SUMS.txt`；下载源在拿到官方 SHA256 时追加同版本 Gitee 镜像并参与测速；GitHub Accept 头只对 GitHub 发）；新增 `scripts/sync_gitee_release.py`。发布产物（`dist/` 实测）：裸 `lan-sync.exe` 4,027,392 字节 SHA256 `23224d99cdeab7059073e9fef5807f04601494d3db90cc0d4ff9bc1a2206af81`；DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`；便携 zip `lan-sync-portable-1.0.14.zip` 1,953,684 字节 SHA256 `2be134eada3e0353295ba2bf6b5371a958189a38ddff89968afdff878633c492`；`SHA256SUMS.txt` 164 字节 SHA256 `6e48b76a371478007621a9664bef2808a4eaefc08c93987ae1c0c13cd20471ea`。发版实测：单测 **244 通过（lib 242 + bin 2）/ 0 失败 / 5 ignored**（2 项 Gitee 联网 ignored 单独跑通、本地 PowerShell 更新 E2E ignored 单独跑通；其余 2 项旧联网 ignored 未跑）、`selftest` **69/69**、`clippy --release` **0 error**（lib 60 项既有风格 warning）、`demo --duration 45` 双向与 24MB 通过、`dist/` 与 zip 冒烟 **23/23**、v1.0.14 离屏 `PrintWindow` UI **19/19**（18 张全尺寸截图）；报告与原始日志 `.runtime/runs/20261230-1822-v1014-release/`。上一正式版 v1.0.13 报告：`.runtime/runs/20261229-v1013-release/`（全修前期回归 `.runtime/runs/20261229-audit-fixes/`）；旧版原生界面归档 `D:\Backup\lan-sync-archive-20261221\` |
 
 ### 项目事实
 
 | 项 | 值 |
 |---|---|
 | 源码 | `dev/lansync-rs/src/`（Rust 2021，crate `lansync`）；界面为 WebView2：`webui.rs`（窗口壳 + 轻量模式：关窗 drop WebView2、托盘经 EventLoopProxy 重建）、`assets/index.html|style.css|app.js`（前端，内嵌进 exe）、`web.rs` 静态路由 + 31 个 API、`memguard.rs`（内存守护）；后端同步内核/协议/更新器原样保留 |
-| 单测 | `cargo test`（内联 `#[cfg(test)] mod tests`，当前 v1.0.13 基线 238 项通过 + 3 ignored：lib 236 通过 / 3 ignored + bin 2；另有 1 项本地更新 E2E ignored 可单独显式运行，已实测通过） |
+| 单测 | `cargo test`（内联 `#[cfg(test)] mod tests`，当前 v1.0.14 基线 244 项通过 + 5 ignored：lib 242 通过 / 5 ignored + bin 2；ignored 里 2 项 Gitee 联网用例与本地更新 E2E 已单独跑通，其余 2 项旧联网用例未跑） |
 | 构建 | `dev/lansync-rs/scripts/build.ps1` → `dist/lan-sync.exe`、`dist/WebView2Loader.dll`、`dist/SHA256SUMS.txt`（两行）、`dist/lan-sync-portable-<版本>.zip`（含 exe+DLL+校验）；`build.rs` 自动把 `assets/WebView2Loader.dll` 复制到 exe 同目录；**binutils 依赖 mingw 运行库**：`as.exe`/`dlltool.exe` 需要 `libintl-8.dll`、`libzstd.dll`、`libiconv-2.dll`，缺了在链接阶段报 `0xC0000135`，可从 `C:\Program Files\Git\ucrt64\bin` 复制进 `~/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained/` |
 | 工具链 | 仅 `x86_64-pc-windows-gnu`；无 MSVC、无 NSIS；SQLite 动态加载 `winsqlite3.dll`，不需要 C 编译器；WebView2 用 `wry 0.37 + tao 0.26`（本机缓存已验证可离线编译，导入库预生成无需 dlltool 动态生成） |
 | 端口 | 产品 `127.0.0.1:8787`、同步 `8788`、发现 `8789`；测试用 `18787/18788/18789` |
@@ -111,7 +112,7 @@ exe 冒烟：拷贝 exe 与 `WebView2Loader.dll` → `.runtime/cache/exe-smoke/l
 |---|---|---|
 | P0-01 | 产物完整性 | `lan-sync.exe` + `SHA256SUMS.txt` 齐全且匹配；便携 zip 可解压 |
 | P0-02 | 版本一致 | `Cargo.toml` / `CHANGELOG.md` / `/api/state` 三处一致 |
-| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 238 通过 + 3 ignored：lib 236 通过 / 3 ignored + bin 2） |
+| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 244 通过 + 5 ignored：lib 242 通过 / 5 ignored + bin 2） |
 | P0-04 | 端到端自检 | `selftest` 全 PASS、退出码 0（当前 69 项，在原 61 项基础上增加三台不同初始口令无预置地址的一键配对多机组群、SAS 防泄露、错码拒绝、5 次锁死与签名清等待、正确码上线、加第三台不顶掉前机、真实文件收敛、冲突分页与筛选总数） |
 | P0-05 | exe 冒烟 | 版本、`/api/state` 401/401/200、静态资源带令牌/`?t=` Cookie 200（无令牌静态 HTML/JS/CSS 401 属安全设计）、favicon 200、单实例第二实例退出码 0、真实 `/api/quit` 优雅退出码 0、副本哈希不变 |
 | P0-06 | 双节点演示 | `demo --duration 45`：A/B 双向同步；24MB 文件进度到 100% |
@@ -147,7 +148,7 @@ P2-01 托盘（需桌面会话）· P2-02 桌面图标只建一次 · P2-03 6 �
 
 > 无桌面会话或涉及系统级注册时标「未覆盖」，不能算通过。
 
-### 已知缺陷与限制（v1.0.13）
+### 已知缺陷与限制（v1.0.14）
 
 - 目录删除/重命名通过协议 v2 的目录清单传播；非空目录仍不会被删（文件先同步、空目录后清）。
 - 多设备并发按文件夹会话串行（协议 v3+），所有现行对端均支持；同步会话占用文件夹期间后台扫描会跳过后在会话结束时补扫。
@@ -165,6 +166,7 @@ P2-01 托盘（需桌面会话）· P2-02 桌面图标只建一次 · P2-03 6 �
 - 主题在「设置」里选择跟随系统/浅色/深色，保存后立即生效；跟随系统时运行中切换系统深浅色会即时刷新。弹窗里的滚动条/系统消息框仍是 Windows 原生样式。
 - 界面为 WebView2 内嵌窗口（现代 Web 前端）：左侧导航 + 卡片布局 + 深浅色主题 + 实时进度；窗口关闭/最小化进托盘（轻量模式关窗销毁 WebView2 释放约 390MB，点托盘重建）。界面测试钩子：`LANSYNC_TEST_THEME=dark|light`、`LANSYNC_TEST_PAGE`、`LANSYNC_TEST_KEEP_TRAY=1`、`LANSYNC_TEST_DIR`（JS 注入框架），均仅 debug 构建启用。
 - 自动更新：旧进程在收到退出请求时投递 WM_CLOSE；即使弹窗打开，退出请求也会传回主消息循环，不再产生无窗口僵尸进程。更新脚本等待旧进程真正退出（最多 90 秒），超时则取消且不修改任何程序文件；同时替换 `WebView2Loader.dll`（失败一并回滚）；新版本启动后用 `/api/hello` 校验版本、设备标识后才报成功并清理 `lan-sync.exe.old`，失败自动回滚旧版（回滚先停已启动的新进程，核对 exe 与备份哈希一致且 loader 恢复成功才报「已恢复旧版本」，否则如实报回滚未完全成功）；成功后刷新与当前 exe+DLL 匹配的两行 `SHA256SUMS.txt`（服务分支同样如此，服务启动轮询最多 18 秒而非固定 3 秒），`Finish` 时自删更新脚本 `.ps1`；启动后 5 秒与每 6 小时周期调用 `cleanup_stale_updates` 清理超期脚本（10 分钟）、下载包与 `WebView2Loader-*.dll` 临时包（24 小时）。失败原因在重启后的实例告知（一次性消费 `apply-status.json`）。
+- 更新通道：GitHub 为主、Gitee 备用（`realiven/lan-sync`，`LANSYNC_GITEE_REPO` 可覆盖或 `off` 关闭）。Gitee 免费配额单附件 ≤100MB、全仓附件 ≤1GB；附件 CDN 忽略 Range、不支持断点续传/分段（整包下载）；Gitee API 匿名约 60 次/小时/IP，限流/失败时用 `/releases/latest` 网页跳转解析版本。Gitee 资产没有 digest/size，校验值一律取同版本 `SHA256SUMS.txt`，下载后必须 SHA256 一致才采用。
 - 服务：`sc stop`/更新脚本停止服务现在经 HandlerEx 的 `dwControl` 正确触发优雅退出（并接受关机控制）；服务启动早期失败写入 `data\logs\bootstrap.log` 与 `data\logs\service-start-error.txt`，`start` 命令报错会附带该原因。真实服务注册仍需管理员手动执行。
 - 界面与接口细节：`/api/conflicts` 支持 `limit`（默认 100，上限 5000）与 `offset`，`total` 与 `folder_id` 筛选口径一致；冲突页显示真实总数并支持「加载更多（100 条）」与标记处理后保持当前已加载条数刷新；历史页已打开时 SSE 只增量更新统计/计数/表格容器，不重建 `#histSearch`（保护焦点与输入法组词）；`sent_pair_requests` 视图含 `sas` 与 `port`，手动占位行按 IP:端口 或 device_id 匹配，等待期间显示对方已核验设备名与大号 6 位配对码并隐藏预配对握手报错。自动更新器本身不会给便携目录回填 v1.0.8 遗留的旧 `SHA256SUMS.txt`（新版更新成功后才会刷新）。
 - 显示与会话安全限制：进程只声明 system-DPI-aware（无 Per-Monitor V2 / `WM_DPICHANGED`），混合 DPI 多显示器下拖到非主屏时窗口整体位图缩放；会话密钥由配对码（长期 PSK）+ 握手 nonce 经 HKDF 派生，不使用临时 DH，无前向保密（配对码泄露可解密历史录制的流量）。
@@ -176,8 +178,9 @@ P2-01 托盘（需桌面会话）· P2-02 桌面图标只建一次 · P2-03 6 �
 ## 构建与发版
 
 - 构建：`dev\lansync-rs\scripts\build.ps1` → `dist\lan-sync.exe`、`dist\WebView2Loader.dll`、两行 `dist\SHA256SUMS.txt`、`dist\lan-sync-portable-<版本>.zip`（含 exe+DLL+校验）。
-- 发版（每步先经用户确认，见全局 `AGENTS.md`）：升 `Cargo.toml` 版本 → 同步 `CHANGELOG.md` / `README.md` / `AGENTS.md` → 构建 → 提交/tag/push → GitHub Release 上传产物。
+- 发版（每步先经用户确认，见全局 `AGENTS.md`）：升 `Cargo.toml` 版本 → 同步 `CHANGELOG.md` / `README.md` / `AGENTS.md` → 构建 → 提交/tag/push（`origin` 与 `gitee` 两个远端）→ GitHub Release 上传产物 → 跑 `scripts/sync_gitee_release.py --version <版本> --token-file <仓库外令牌文件>` 同步 Gitee 发行版（脚本会做匿名 SHA-256 核验）。
 - Release 资产：便携 zip + **裸 `lan-sync.exe`** + **`WebView2Loader.dll`** + `SHA256SUMS.txt`（四资产）。
+- Gitee 备用仓：`https://gitee.com/realiven/lan-sync`；本地远端 `gitee = git@gitee.com:realiven/lan-sync.git`；发版时 `git push gitee main --tags`，再 `python scripts/sync_gitee_release.py --repo realiven/lan-sync --version <版本> --token-file D:\Backup\Documents\agent-workspace\gitee_token.txt`。令牌只在仓库外文件，不入库、不进日志。
   裸 exe 是自动更新所必需（`updater::resolve_assets` 按 `.exe` 资产名查找，zip 不认）；`WebView2Loader.dll` 随 exe 一并解析/下载/替换；
   zip 供新用户下载。缺裸 exe 时老版本永远检测不到新版本。
 - 发版后把当前对话改名为 `lan-sync v<版本>`。

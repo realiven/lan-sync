@@ -40,6 +40,86 @@ const MIRRORS: [(&str, &str); 3] = [
     ("ghproxy.net", "https://ghproxy.net/"),
 ];
 
+/// Gitee 备用更新仓库（owner/repo）。GitHub 为主通道：GitHub 检查失败时用 Gitee 查版本、
+/// 取发行版资产与下载；下载阶段只要拿到官方 SHA256，也会把同版本的 Gitee 地址一起测速。
+/// 可用环境变量 `LANSYNC_GITEE_REPO` 覆盖（owner/repo 或 https://gitee.com/owner/repo）；
+/// 设为空或 off 可关闭备用通道。
+pub const DEFAULT_GITEE_REPO: &str = "realiven/lan-sync";
+
+/// 把「owner/repo」或 Gitee 仓库地址规范化成 owner/repo；无效返回 None。
+fn parse_gitee_repo_text(text: &str) -> Option<String> {
+    let t = text.trim();
+    let rest = if let Some(idx) = t.find("gitee.com/") {
+        &t[idx + "gitee.com/".len()..]
+    } else {
+        t
+    };
+    let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() != 2 {
+        return None;
+    }
+    let repo = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
+    let full = format!("{}/{}", segs[0], repo);
+    if repo_is_valid(&full) {
+        Some(full)
+    } else {
+        None
+    }
+}
+
+/// 当前生效的 Gitee 备用仓库（owner/repo）；显式关闭时返回 None。
+fn gitee_repo() -> Option<String> {
+    if let Ok(value) = std::env::var("LANSYNC_GITEE_REPO") {
+        let t = value.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        if let Some(repo) = parse_gitee_repo_text(t) {
+            return Some(repo);
+        }
+    }
+    parse_gitee_repo_text(DEFAULT_GITEE_REPO)
+}
+
+/// 把 GitHub 发布附件地址换成同版本、同文件名的 Gitee 备用仓地址。
+/// 只认 https://github.com/{owner}/{repo}/releases/download/{tag}/{file} 形式。
+fn gitee_mirror_url(gitee_repo: &str, github_url: &str) -> Option<String> {
+    let rest = github_url.strip_prefix("https://github.com/")?;
+    let mut parts = rest.splitn(5, '/');
+    parts.next()?; // owner
+    parts.next()?; // repo
+    if parts.next()? != "releases" || parts.next()? != "download" {
+        return None;
+    }
+    let tail = parts.next()?;
+    let (tag, file) = tail.split_once('/')?;
+    if tag.is_empty() || file.is_empty() || file.contains('/') {
+        return None;
+    }
+    Some(format!(
+        "https://gitee.com/{gitee_repo}/releases/download/{tag}/{file}"
+    ))
+}
+
+/// 从 Gitee /releases/latest 的最终地址里解析 tag：会先跳到 /releases/tag/<tag>，
+/// 再跳到 /repository/archive/<tag> 或 /repository/blazearchive/<tag>.zip。
+fn gitee_tag_from_url(final_url: &str) -> Option<String> {
+    for marker in [
+        "/releases/tag/",
+        "/repository/archive/",
+        "/repository/blazearchive/",
+    ] {
+        if let Some(rest) = final_url.split(marker).nth(1) {
+            let raw = rest.split(['?', '#', '/']).next().unwrap_or("");
+            let tag = raw.strip_suffix(".zip").unwrap_or(raw).trim_end_matches('/');
+            if valid_version_label(tag) {
+                return Some(tag.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UpdateInfo {
     pub current: String,
@@ -359,14 +439,19 @@ fn curl_args(url: &str, proxy: Option<&str>, max_secs: u64) -> Vec<String> {
         "6".into(),
         "--max-time".into(),
         max_secs.max(1).to_string(),
-        "-H".into(),
-        "Accept: application/vnd.github+json".into(),
-        "-H".into(),
-        "User-Agent: LanSync-updater".into(),
-        // 正文之后追加最终地址，用来解析 /releases/latest 的重定向。
-        "-w".into(),
-        "\n__LANSYNC_URL__%{url_effective}".into(),
     ];
+    // GitHub 的 Accept 头只发给 GitHub：Gitee 页面/接口收到它会被当成别的请求而 404。
+    if url.starts_with("https://api.github.com/") || url.starts_with("https://github.com/") {
+        args.push("-H".into());
+        args.push("Accept: application/vnd.github+json".into());
+    }
+    args.extend([
+        "-H".to_string(),
+        "User-Agent: LanSync-updater".to_string(),
+        // 正文之后追加最终地址，用来解析 /releases/latest 的重定向。
+        "-w".to_string(),
+        "\n__LANSYNC_URL__%{url_effective}".to_string(),
+    ]);
     push_proxy_args(&mut args, proxy);
     args.push(url.to_string());
     args
@@ -537,10 +622,148 @@ fn fetch_release(
             Err(err) => last_error = err.to_string(),
         }
     }
-    if let Some(n) = notify {
-        n("✗ 所有通道都失败，检查更新未完成");
+    Err(anyhow!(last_error))
+}
+
+/// Gitee 发行版 JSON 统一成与 GitHub 相同的形状：补 html_url / published_at。
+fn normalize_gitee_release(gitee_repo: &str, mut value: serde_json::Value) -> serde_json::Value {
+    let tag = value
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let has_url = value
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
+    if !has_url {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "html_url".into(),
+                serde_json::Value::String(format!(
+                    "https://gitee.com/{gitee_repo}/releases/tag/{tag}"
+                )),
+            );
+        }
+    }
+    let has_published = value
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
+    if !has_published {
+        if let Some(created) = value
+            .get("created_at")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+        {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("published_at".into(), serde_json::Value::String(created));
+            }
+        }
+    }
+    value
+}
+
+/// Gitee 最新发行版：先 API，失败再跟随网页 /releases/latest 跳转解析 tag。
+fn fetch_gitee_release_once(
+    gitee_repo: &str,
+    timeout: Duration,
+    notify: Option<&CheckNotifier>,
+) -> Result<(serde_json::Value, String)> {
+    let note = |msg: &str| {
+        if let Some(n) = notify {
+            n(msg);
+        }
+    };
+    let api = format!("https://gitee.com/api/v5/repos/{gitee_repo}/releases/latest");
+    note("▸ 正在连接 Gitee 国内镜像…");
+    if let Ok((text, _)) = http_text(&api, timeout) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if value
+                .get("tag_name")
+                .and_then(|v| v.as_str())
+                .is_some_and(valid_version_label)
+            {
+                note("✓ 已从 Gitee 获取最新版本信息");
+                return Ok((
+                    normalize_gitee_release(gitee_repo, value),
+                    "gitee-api".to_string(),
+                ));
+            }
+        }
+    }
+    note("▸ Gitee 接口未返回有效版本，正在试 releases/latest 跳转…");
+    let latest = format!("https://gitee.com/{gitee_repo}/releases/latest");
+    let Ok((text, final_url)) = http_text(&latest, timeout) else {
+        return Err(anyhow!("无法解析 Gitee 最新版本号"));
+    };
+    let tag = gitee_tag_from_url(&final_url).or_else(|| {
+        text.split("/releases/tag/")
+            .nth(1)
+            .map(|tail| {
+                tail.split(['?', '#', '/', '"', '\'', '<', ' '])
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .filter(|tag| valid_version_label(tag))
+    });
+    if let Some(tag) = tag {
+        note("✓ 已从 Gitee 获取最新版本信息");
+        return Ok((
+            serde_json::json!({
+                "tag_name": tag,
+                "html_url": format!("https://gitee.com/{gitee_repo}/releases/tag/{tag}"),
+                "body": "",
+                "assets": [],
+            }),
+            "gitee-redirect".to_string(),
+        ));
+    }
+    Err(anyhow!("无法解析 Gitee 最新版本号"))
+}
+
+/// 与 GitHub 通道一样整轮重试两次，间隔 900ms。
+fn fetch_gitee_release(
+    gitee_repo: &str,
+    timeout: Duration,
+    notify: Option<&CheckNotifier>,
+) -> Result<(serde_json::Value, String)> {
+    let mut last_error = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            if let Some(n) = notify {
+                n("▸ 第 2 轮尝试（等待网络恢复后重试）…");
+            }
+            std::thread::sleep(Duration::from_millis(900));
+        }
+        match fetch_gitee_release_once(gitee_repo, timeout, notify) {
+            Ok(value) => return Ok(value),
+            Err(err) => last_error = err.to_string(),
+        }
     }
     Err(anyhow!(last_error))
+}
+
+/// 取 Gitee 上指定版本的发行版（GitHub API 不可用时给 resolve_assets 用）。
+fn fetch_gitee_release_by_tag(
+    gitee_repo: &str,
+    version: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    let tag = format!("v{}", version.trim_start_matches(['v', 'V']));
+    let api = format!("https://gitee.com/api/v5/repos/{gitee_repo}/releases/tags/{tag}");
+    let (text, _) = http_text(&api, timeout)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| anyhow!("Gitee 返回内容无法解析"))?;
+    let tag_name = value
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !valid_version_label(tag_name) {
+        return Err(anyhow!("Gitee 上没有该版本的发行版"));
+    }
+    Ok(normalize_gitee_release(gitee_repo, value))
 }
 
 pub fn check_for_update(repo: &str, current: &str, fresh: bool) -> UpdateInfo {
@@ -576,7 +799,26 @@ pub fn check_for_update_with(
             }
         }
     }
-    match fetch_release(repo, Duration::from_secs(10), notify.as_ref()) {
+    // 主通道 GitHub；失败时自动改用 Gitee 备用仓（可用 LANSYNC_GITEE_REPO 覆盖或关闭）。
+    let result = match fetch_release(repo, Duration::from_secs(10), notify.as_ref()) {
+        Ok(value) => Ok(value),
+        Err(gh_err) => match gitee_repo() {
+            Some(gitee) => {
+                if let Some(n) = notify.as_ref() {
+                    n("▸ GitHub 通道未成功，正在改用 Gitee 国内镜像…");
+                }
+                fetch_gitee_release(&gitee, Duration::from_secs(10), notify.as_ref()).map_err(
+                    |gitee_err| {
+                        anyhow!(
+                            "GitHub 通道失败（{gh_err}）；Gitee 通道失败（{gitee_err}）"
+                        )
+                    },
+                )
+            }
+            None => Err(gh_err),
+        },
+    };
+    match result {
         Ok((data, channel)) => {
             let tag = data
                 .get("tag_name")
@@ -626,6 +868,9 @@ pub fn check_for_update_with(
             }
         }
         Err(err) => {
+            if let Some(n) = notify.as_ref() {
+                n("✗ 所有通道都失败，检查更新未完成");
+            }
             info.error = friendly_error(&err.to_string());
         }
     }
@@ -648,7 +893,7 @@ fn friendly_error(message: &str) -> String {
     if lower.contains("404") || lower.contains("not found") {
         "检查更新失败：没有找到该仓库的 Release".to_string()
     } else if lower.contains("403") || lower.contains("rate limit") {
-        "检查更新失败：GitHub 访问受限（稍后重试）".to_string()
+        "检查更新失败：更新源访问受限（稍后重试）".to_string()
     } else if lower.contains("timeout") || lower.contains("timed out") {
         "检查更新失败：网络超时（已尝试直连和代理）".to_string()
     } else {
@@ -662,6 +907,7 @@ fn safe_url(url: &str) -> String {
         || url.starts_with("https://objects.githubusercontent.com/")
         || url.starts_with("https://github-releases.githubusercontent.com/")
         || url.starts_with("https://release-assets.githubusercontent.com/")
+        || url.starts_with("https://gitee.com/")
     {
         url.to_string()
     } else {
@@ -679,6 +925,15 @@ fn asset_url_for_repo(repo: &str, raw: &str) -> String {
         && !url.starts_with(&format!("https://github.com/{repo}/releases/"))
     {
         return String::new();
+    }
+    // Gitee 资产必须属于当前配置的 Gitee 备用仓库 releases 路径。
+    if url.starts_with("https://gitee.com/") {
+        let ours = gitee_repo()
+            .map(|g| url.starts_with(&format!("https://gitee.com/{g}/releases/")))
+            .unwrap_or(false);
+        if !ours {
+            return String::new();
+        }
     }
     url
 }
@@ -699,6 +954,7 @@ pub fn is_download_host(url: &str) -> bool {
             | "objects.githubusercontent.com"
             | "github-releases.githubusercontent.com"
             | "release-assets.githubusercontent.com"
+            | "gitee.com"
     )
 }
 
@@ -733,6 +989,18 @@ pub fn fetch_checksums(repo: &str, version: &str) -> HashMap<String, String> {
     }
 }
 
+/// 从 Gitee 备用仓同版本附件取 SHA256SUMS.txt（与 GitHub 上是同一份官方清单）。
+fn fetch_gitee_checksums(gitee_repo: &str, version: &str) -> HashMap<String, String> {
+    let url = format!("https://gitee.com/{gitee_repo}/releases/download/v{version}/SHA256SUMS.txt");
+    if !is_download_host(&url) {
+        return HashMap::new();
+    }
+    match http_text(&url, Duration::from_secs(8)) {
+        Ok((text, _)) => parse_checksums(&text),
+        Err(_) => HashMap::new(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Asset {
     pub name: String,
@@ -753,6 +1021,135 @@ pub struct ResolvedAssets {
 /// 发布包里 WebView2 loader DLL 的资产名。
 pub const LOADER_DLL: &str = "WebView2Loader.dll";
 
+/// 从 GitHub 发行版 JSON 整理出可下载资产：URL 限定本仓库 releases 路径；
+/// digest 取 API 的 sha256，缺失时用同版本 SHA256SUMS.txt。
+fn assets_from_github_release(
+    repo: &str,
+    version: &str,
+    data: &serde_json::Value,
+    checksums: &HashMap<String, String>,
+) -> Option<Vec<Asset>> {
+    let tag = data
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_start_matches(['v', 'V']);
+    if !tag.eq_ignore_ascii_case(version.trim_start_matches(['v', 'V'])) {
+        return None;
+    }
+    let assets = data.get("assets").and_then(|v| v.as_array())?;
+    let mut out = Vec::new();
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let url = asset_url_for_repo(
+            repo,
+            asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        );
+        if url.is_empty() {
+            continue;
+        }
+        let mut digest = asset
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if let Some(rest) = digest.strip_prefix("sha256:") {
+            digest = rest.to_string();
+        }
+        if !valid_digest(&digest) {
+            digest = checksums
+                .get(&name.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default();
+        }
+        out.push(Asset {
+            name: name.to_string(),
+            url,
+            digest,
+            size: asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+        });
+    }
+    Some(out)
+}
+
+/// Gitee 发行版 JSON 的资产：接口不给 digest/size（size 可能为 null），
+/// 校验值一律来自同版本 SHA256SUMS.txt；URL 限定当前配置的 Gitee 仓库 releases 路径。
+fn assets_from_gitee_release(
+    gitee_repo: &str,
+    version: &str,
+    data: &serde_json::Value,
+    checksums: &HashMap<String, String>,
+) -> Option<Vec<Asset>> {
+    let tag = data
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_start_matches(['v', 'V']);
+    if !tag.eq_ignore_ascii_case(version.trim_start_matches(['v', 'V'])) {
+        return None;
+    }
+    let assets = data.get("assets").and_then(|v| v.as_array())?;
+    let prefix = format!("https://gitee.com/{gitee_repo}/releases/");
+    let mut out = Vec::new();
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let raw = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !raw.starts_with(&prefix) {
+            continue;
+        }
+        out.push(Asset {
+            name: name.to_string(),
+            url: raw.to_string(),
+            digest: checksums
+                .get(&name.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default(),
+            size: asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+        });
+    }
+    Some(out)
+}
+
+/// 从候选资产里挑 exe 与 loader：exe 必须带 64 位官方 SHA256，否则拒绝自动更新；
+/// WebView2 版发布包含 WebView2Loader.dll，有校验值才一起更新。
+fn pick_assets(assets: &[Asset], preferred: &[String], version: &str) -> Result<ResolvedAssets> {
+    let find = |wanted: &str| -> Option<&Asset> {
+        assets.iter().find(|a| a.name.eq_ignore_ascii_case(wanted))
+    };
+    let exe = preferred.iter().find_map(|name| find(name)).or_else(|| {
+        assets.iter().find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            // 只接受 LanSync 自己的 exe，避免 Release 里别的工具 exe 被误选。
+            lower.ends_with(".exe") && (lower.contains("lan-sync") || lower.contains("lansync"))
+        })
+    });
+    let Some(exe) = exe else {
+        return Err(anyhow!("找不到对应版本的安装包"));
+    };
+    if !valid_digest(&exe.digest) {
+        return Err(anyhow!(
+            "发布包缺少官方 SHA256 校验值，已拒绝自动更新（请手动下载发布页文件）"
+        ));
+    }
+    let loader = find(LOADER_DLL).filter(|a| valid_digest(&a.digest)).cloned();
+    Ok(ResolvedAssets {
+        version: version.to_string(),
+        exe: exe.clone(),
+        loader,
+    })
+}
+
 pub fn resolve_assets(repo: &str, version: &str, exe_name: &str) -> Result<ResolvedAssets> {
     if !valid_version_label(version) {
         return Err(anyhow!("版本号不合法，已拒绝更新：{version}"));
@@ -761,156 +1158,85 @@ pub fn resolve_assets(repo: &str, version: &str, exe_name: &str) -> Result<Resol
         return Err(anyhow!("更新仓库格式不合法：{repo}"));
     }
     let preferred = exe_name_candidates(exe_name);
-    let checksums = fetch_checksums(repo, version);
+    let gitee = gitee_repo();
+    // 校验值：GitHub 的 SHA256SUMS.txt 优先；拿不到时用 Gitee 同版本附件（同一份官方清单）。
+    let mut checksums = fetch_checksums(repo, version);
+    if checksums.is_empty() {
+        if let Some(g) = gitee.as_deref() {
+            checksums = fetch_gitee_checksums(g, version);
+        }
+    }
+    let mut missing_digest = false;
+    // 1) GitHub Release API（主通道）
     if let Ok((data, _)) = fetch_release(repo, Duration::from_secs(10), None) {
-        let tag = data
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim_start_matches(['v', 'V'])
-            .to_string();
-        if tag.eq_ignore_ascii_case(version.trim_start_matches(['v', 'V'])) {
-            let assets = data
-                .get("assets")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let find = |wanted: &str| -> Option<Asset> {
-                assets.iter().find_map(|asset| {
-                    let name = asset.get("name").and_then(|v| v.as_str())?;
-                    if !name.eq_ignore_ascii_case(wanted) {
-                        return None;
-                    }
-                    let url = asset_url_for_repo(
-                        repo,
-                        asset
-                            .get("browser_download_url")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(""),
-                    );
-                    if url.is_empty() {
-                        return None;
-                    }
-                    let mut digest = asset
-                        .get("digest")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase();
-                    if let Some(rest) = digest.strip_prefix("sha256:") {
-                        digest = rest.to_string();
-                    }
-                    if digest.len() != 64 {
-                        digest = checksums
-                            .get(&name.to_ascii_lowercase())
-                            .cloned()
-                            .unwrap_or_default();
-                    }
-                    Some(Asset {
-                        name: name.to_string(),
-                        url,
-                        digest,
-                        size: asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
-                    })
-                })
-            };
-            let exe = preferred
-                .iter()
-                .find_map(|name| find(name))
-                .or_else(|| {
-                    assets.iter().find_map(|asset| {
-                        let name = asset.get("name").and_then(|v| v.as_str())?;
-                        let lower = name.to_ascii_lowercase();
-                        // 只接受 LanSync 自己的 exe，避免 Release 里别的工具 exe 被误选。
-                        if !lower.ends_with(".exe")
-                            || !(lower.contains("lan-sync") || lower.contains("lansync"))
-                        {
-                            return None;
-                        }
-                        // 兜底分支同样要求 URL 属于该仓库的 releases 路径，
-                        // 不能只校验域名（避免接受 github.com 上任意路径的资产）。
-                        let url = asset_url_for_repo(
-                            repo,
-                            asset
-                                .get("browser_download_url")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(""),
-                        );
-                        if url.is_empty() {
-                            return None;
-                        }
-                        Some(Asset {
-                            name: name.to_string(),
-                            url,
-                            digest: checksums
-                                .get(&name.to_ascii_lowercase())
-                                .cloned()
-                                .unwrap_or_default(),
-                            size: asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
-                        })
-                    })
-                });
-            if let Some(exe) = exe {
-                if !valid_digest(&exe.digest) {
-                    return Err(anyhow!(
-                        "发布包缺少官方 SHA256 校验值，已拒绝自动更新（请手动下载发布页文件）"
-                    ));
-                }
-                // WebView2 版发布包含 WebView2Loader.dll；有校验值才一起更新。
-                let loader = find(LOADER_DLL).filter(|a| valid_digest(&a.digest));
-                return Ok(ResolvedAssets {
-                    version: version.to_string(),
-                    exe,
-                    loader,
-                });
+        if let Some(assets) = assets_from_github_release(repo, version, &data, &checksums) {
+            match pick_assets(&assets, &preferred, version) {
+                Ok(resolved) => return Ok(resolved),
+                Err(err) => missing_digest |= err.to_string().contains("SHA256"),
             }
         }
     }
-    // 约定地址兜底：首选名缺校验值时继续试下一个候选名（例如 lan-sync.exe 缺失
-    // 但 LanSync.exe 有 SHA256），全部候选都缺才报拒绝原因。
-    let mut found_without_digest = false;
-    for name in preferred {
-        let url = format!("https://github.com/{repo}/releases/download/v{version}/{name}");
-        if !is_download_host(&url) {
-            continue;
+    // 2) Gitee Release API（GitHub API 不可用/限流时的备用通道）
+    if let Some(g) = gitee.as_deref() {
+        if let Ok(data) = fetch_gitee_release_by_tag(g, version, Duration::from_secs(10)) {
+            if let Some(assets) = assets_from_gitee_release(g, version, &data, &checksums) {
+                match pick_assets(&assets, &preferred, version) {
+                    Ok(resolved) => return Ok(resolved),
+                    Err(err) => missing_digest |= err.to_string().contains("SHA256"),
+                }
+            }
         }
-        let digest = checksums
-            .get(&name.to_ascii_lowercase())
-            .cloned()
-            .unwrap_or_default();
-        if !valid_digest(&digest) {
-            found_without_digest = true;
-            continue;
-        }
-        let loader = {
-            let url = format!("https://github.com/{repo}/releases/download/v{version}/{LOADER_DLL}");
+    }
+    // 3) 约定地址兜底：GitHub → Gitee；首选名缺校验值时继续试下一个候选名
+    //    （例如 lan-sync.exe 缺失但 LanSync.exe 有 SHA256），全部候选都缺才报拒绝原因。
+    let mut bases: Vec<String> = vec![format!("https://github.com/{repo}")];
+    if let Some(g) = gitee.as_deref() {
+        bases.push(format!("https://gitee.com/{g}"));
+    }
+    for base in bases {
+        for name in &preferred {
+            let url = format!("{base}/releases/download/v{version}/{name}");
+            if !is_download_host(&url) {
+                continue;
+            }
             let digest = checksums
-                .get(&LOADER_DLL.to_ascii_lowercase())
+                .get(&name.to_ascii_lowercase())
                 .cloned()
                 .unwrap_or_default();
-            if is_download_host(&url) && valid_digest(&digest) {
-                Some(Asset {
-                    name: LOADER_DLL.to_string(),
+            if !valid_digest(&digest) {
+                missing_digest = true;
+                continue;
+            }
+            let loader = {
+                let url = format!("{base}/releases/download/v{version}/{LOADER_DLL}");
+                let digest = checksums
+                    .get(&LOADER_DLL.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_default();
+                if is_download_host(&url) && valid_digest(&digest) {
+                    Some(Asset {
+                        name: LOADER_DLL.to_string(),
+                        url,
+                        digest,
+                        size: 0,
+                    })
+                } else {
+                    None
+                }
+            };
+            return Ok(ResolvedAssets {
+                version: version.to_string(),
+                exe: Asset {
+                    name: name.clone(),
                     url,
                     digest,
                     size: 0,
-                })
-            } else {
-                None
-            }
-        };
-        return Ok(ResolvedAssets {
-            version: version.to_string(),
-            exe: Asset {
-                name: name.clone(),
-                url,
-                digest,
-                size: 0,
-            },
-            loader,
-        });
+                },
+                loader,
+            });
+        }
     }
-    if found_without_digest {
+    if missing_digest {
         return Err(anyhow!(
             "发布包缺少官方 SHA256 校验值，已拒绝自动更新（请手动下载发布页文件）"
         ));
@@ -945,17 +1271,20 @@ fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// 整理候选下载源：直连 → 环境变量代理 → 系统代理 → 本机探测到的代理端口 → 公共镜像。
-/// 镜像只在拿到官方 SHA256 且目标是 github.com 时启用，避免第三方投毒。
+/// 整理候选下载源：直连 → 环境变量代理 → 系统代理 → 本机探测到的代理端口 → 公共镜像 / Gitee 备用镜像。
+/// 镜像只在拿到官方 SHA256 时启用（下载后必须校验一致），避免第三方投毒；
+/// GitHub 发布附件地址会额外映射一份同版本同文件名的 Gitee 备用仓地址参与测速。
 fn download_sources(
     url: &str,
     expected_sha256: &str,
     proxies: &[Option<String>],
 ) -> Vec<DownloadSource> {
+    let gitee_direct = url.starts_with("https://gitee.com/");
     let mut out = Vec::new();
     for proxy in proxies {
         out.push(DownloadSource {
             label: match proxy {
+                None if gitee_direct => "Gitee 直连".to_string(),
                 None => "GitHub 直连".to_string(),
                 Some(p) => format!("代理 {}", mask_proxy(p)),
             },
@@ -972,6 +1301,16 @@ fn download_sources(
                 proxy: None,
                 trusted: false,
             });
+        }
+        if let Some(gitee) = gitee_repo() {
+            if let Some(mirror) = gitee_mirror_url(&gitee, url) {
+                out.push(DownloadSource {
+                    label: "Gitee 国内镜像".to_string(),
+                    url: mirror,
+                    proxy: None,
+                    trusted: true,
+                });
+            }
         }
     }
     out
@@ -1233,7 +1572,7 @@ pub fn download(
     mut notify: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String> {
     if !is_download_host(url) {
-        return Err(anyhow!("下载地址不是受信任的 GitHub 域名"));
+        return Err(anyhow!("下载地址不是受信任的更新域名（GitHub / Gitee）"));
     }
     // 失败关闭：没有官方 64 位十六进制 SHA256 就拒绝下载安装包。
     if !valid_digest(expected_sha256) {
@@ -1355,6 +1694,20 @@ mod tests {
     }
 
     #[test]
+    fn github_accept_header_only_sent_to_github() {
+        let api = curl_args("https://api.github.com/repos/x/y", None, 10);
+        assert!(api.iter().any(|a| a == "Accept: application/vnd.github+json"));
+        let page = curl_args("https://github.com/realiven/lan-sync/releases/latest", None, 10);
+        assert!(page.iter().any(|a| a == "Accept: application/vnd.github+json"));
+        // 回归：带 GitHub Accept 头请求 Gitee 页面会被 Gitee 返回 404，Gitee 请求只带通用 UA。
+        let gitee = curl_args("https://gitee.com/realiven/lan-sync/releases/latest", None, 10);
+        assert!(!gitee
+            .iter()
+            .any(|a| a.contains("application/vnd.github+json")));
+        assert!(gitee.iter().any(|a| a == "User-Agent: LanSync-updater"));
+    }
+
+    #[test]
     fn all_download_paths_ignore_environment_proxy_when_direct() {
         // 回归：检查更新、并行测速、整包下载三处共用 push_proxy_args，
         // 直连/镜像通道（proxy=None）必须显式 --noproxy '*' 绕开残留环境变量，
@@ -1464,8 +1817,9 @@ mod tests {
             .iter()
             .all(|src| src.trusted && !src.label.starts_with("镜像")));
         let digest = "a".repeat(64);
+        let gitee_extra = usize::from(gitee_repo().is_some());
         let with_digest = download_sources(url, &digest, &proxies);
-        assert_eq!(with_digest.len(), 2 + MIRRORS.len());
+        assert_eq!(with_digest.len(), 2 + MIRRORS.len() + gitee_extra);
         let mirrors: Vec<_> = with_digest.iter().filter(|src| !src.trusted).collect();
         assert_eq!(mirrors.len(), MIRRORS.len());
         for mirror in mirrors {
@@ -1473,8 +1827,162 @@ mod tests {
             assert!(mirror.url.starts_with("https://"));
             assert!(mirror.proxy.is_none());
         }
+        if let Some(gitee) = gitee_repo() {
+            let backup = with_digest
+                .iter()
+                .find(|src| src.label == "Gitee 国内镜像")
+                .expect("有官方 SHA256 时应加入 Gitee 备用下载源");
+            assert_eq!(
+                backup.url,
+                format!("https://gitee.com/{gitee}/releases/download/v1.0.1/lan-sync.exe")
+            );
+            assert!(backup.proxy.is_none());
+            assert!(backup.trusted);
+        }
         let other = download_sources("https://objects.githubusercontent.com/x", &digest, &proxies);
         assert_eq!(other.len(), 2);
+        // Gitee 地址下载源：直连标签用 Gitee，不再挂 GitHub 公共镜像。
+        let gitee_url = "https://gitee.com/realiven/lan-sync/releases/download/v1.0.1/lan-sync.exe";
+        let from_gitee = download_sources(gitee_url, &digest, &proxies);
+        assert_eq!(from_gitee.len(), 2);
+        assert!(from_gitee.iter().any(|src| src.label == "Gitee 直连"));
+        assert!(from_gitee.iter().all(|src| src.url == gitee_url));
+        assert!(from_gitee.iter().all(|src| !src.label.contains("镜像")));
+    }
+
+    #[test]
+    fn gitee_repo_and_mirror_url_parsing() {
+        assert_eq!(
+            parse_gitee_repo_text("realiven/lan-sync").as_deref(),
+            Some("realiven/lan-sync")
+        );
+        assert_eq!(
+            parse_gitee_repo_text("https://gitee.com/realiven/lan-sync").as_deref(),
+            Some("realiven/lan-sync")
+        );
+        assert_eq!(
+            parse_gitee_repo_text("https://gitee.com/realiven/lan-sync.git").as_deref(),
+            Some("realiven/lan-sync")
+        );
+        assert_eq!(
+            parse_gitee_repo_text("gitee.com/realiven/lan-sync/").as_deref(),
+            Some("realiven/lan-sync")
+        );
+        assert_eq!(parse_gitee_repo_text("realiven/lan-sync/releases"), None);
+        assert_eq!(parse_gitee_repo_text("bad"), None);
+        assert_eq!(parse_gitee_repo_text(""), None);
+
+        assert_eq!(
+            gitee_mirror_url(
+                "realiven/lan-sync",
+                "https://github.com/realiven/lan-sync/releases/download/v1.0.13/lan-sync.exe"
+            )
+            .as_deref(),
+            Some("https://gitee.com/realiven/lan-sync/releases/download/v1.0.13/lan-sync.exe")
+        );
+        // 非发布附件（源码归档、别的路径、已带镜像前缀的地址）不映射。
+        assert!(gitee_mirror_url(
+            "realiven/lan-sync",
+            "https://github.com/realiven/lan-sync/archive/refs/tags/v1.0.13.zip"
+        )
+        .is_none());
+        assert!(gitee_mirror_url(
+            "realiven/lan-sync",
+            "https://github.com/realiven/lan-sync/releases/latest"
+        )
+        .is_none());
+        assert!(gitee_mirror_url(
+            "realiven/lan-sync",
+            "https://ghfast.top/https://github.com/realiven/lan-sync/releases/download/v1.0.13/lan-sync.exe"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn gitee_tag_parses_from_redirect_urls() {
+        assert_eq!(
+            gitee_tag_from_url("https://gitee.com/realiven/lan-sync/releases/tag/v1.0.13")
+                .as_deref(),
+            Some("v1.0.13")
+        );
+        assert_eq!(
+            gitee_tag_from_url("https://gitee.com/realiven/lan-sync/repository/archive/v1.0.13")
+                .as_deref(),
+            Some("v1.0.13")
+        );
+        // 实测 /releases/latest 最终会跳到 blazearchive 的 zip 地址（带签名查询串）。
+        assert_eq!(
+            gitee_tag_from_url(
+                "https://gitee.com/realiven/lan-sync/repository/blazearchive/v1.0.13.zip?Expires=1&Signature=x"
+            )
+            .as_deref(),
+            Some("v1.0.13")
+        );
+        assert!(gitee_tag_from_url("https://gitee.com/realiven/lan-sync/releases/latest").is_none());
+        assert!(gitee_tag_from_url("https://gitee.com/realiven/lan-sync").is_none());
+    }
+
+    #[test]
+    fn gitee_hosts_trusted_and_scoped_to_configured_repo() {
+        assert!(is_download_host(
+            "https://gitee.com/realiven/lan-sync/releases/download/v1.0.13/lan-sync.exe"
+        ));
+        assert!(!is_download_host("https://gitee.com.evil.example/lan-sync.exe"));
+        assert!(!is_download_host("http://gitee.com/realiven/lan-sync/releases/x.exe"));
+        assert!(safe_url("https://gitee.com/realiven/lan-sync/releases/tag/v1.0.13")
+            .starts_with("https://gitee.com/"));
+        let Some(gitee) = gitee_repo() else {
+            return;
+        };
+        let ours = format!("https://gitee.com/{gitee}/releases/download/v1.0.13/lan-sync.exe");
+        assert_eq!(asset_url_for_repo("realiven/lan-sync", &ours), ours);
+        let other = "https://gitee.com/someone-else/lan-sync/releases/download/v1.0.13/lan-sync.exe";
+        assert!(asset_url_for_repo("realiven/lan-sync", other).is_empty());
+        // 仓库归档链接不是发布附件地址。
+        assert!(asset_url_for_repo(
+            "realiven/lan-sync",
+            &format!("https://gitee.com/{gitee}/archive/refs/tags/v1.0.13.zip")
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn gitee_assets_use_checksums_and_skip_archives() {
+        let data = serde_json::json!({
+            "tag_name": "v1.0.13",
+            "assets": [
+                {"name": "lan-sync.exe", "browser_download_url": "https://gitee.com/realiven/lan-sync/releases/download/v1.0.13/lan-sync.exe"},
+                {"name": "WebView2Loader.dll", "browser_download_url": "https://gitee.com/realiven/lan-sync/releases/download/v1.0.13/WebView2Loader.dll"},
+                {"name": "v1.0.13.zip", "browser_download_url": "https://gitee.com/realiven/lan-sync/archive/refs/tags/v1.0.13.zip"},
+                {"name": "other.exe", "browser_download_url": "https://gitee.com/someone-else/lan-sync/releases/download/v1.0.13/other.exe"}
+            ]
+        });
+        let mut sums = HashMap::new();
+        sums.insert("lan-sync.exe".to_string(), "a".repeat(64));
+        sums.insert("webview2loader.dll".to_string(), "b".repeat(64));
+        let assets = assets_from_gitee_release("realiven/lan-sync", "1.0.13", &data, &sums)
+            .expect("Gitee 资产解析失败");
+        assert_eq!(assets.len(), 2, "归档与别的仓库资产必须被过滤：{assets:?}");
+        let preferred = exe_name_candidates("lan-sync.exe");
+        let resolved = pick_assets(&assets, &preferred, "1.0.13").expect("应挑出 exe 与 loader");
+        assert_eq!(
+            resolved.exe.url,
+            "https://gitee.com/realiven/lan-sync/releases/download/v1.0.13/lan-sync.exe"
+        );
+        assert_eq!(resolved.exe.digest, "a".repeat(64));
+        assert_eq!(resolved.exe.size, 0);
+        let loader = resolved.loader.expect("有校验值的 loader 应一并更新");
+        assert_eq!(loader.digest, "b".repeat(64));
+        // 版本不一致的发行版不采用。
+        assert!(
+            assets_from_gitee_release("realiven/lan-sync", "1.0.14", &data, &sums).is_none()
+        );
+        // 没有 SHA256SUMS 校验值时拒绝自动更新。
+        let empty = HashMap::new();
+        let no_digest =
+            assets_from_gitee_release("realiven/lan-sync", "1.0.13", &data, &empty).unwrap();
+        let err = pick_assets(&no_digest, &preferred, "1.0.13").expect_err("缺校验值必须拒绝");
+        assert!(err.to_string().contains("SHA256"), "{err}");
     }
 
     #[test]
@@ -1598,6 +2106,112 @@ mod tests {
         assert!(
             log.iter().any(|m| m.contains("已获取最新版本信息")),
             "没有上报「已获取最新版本信息」：{log:?}"
+        );
+    }
+
+    /// 真实网络验证：Gitee 备用通道查最新版本 → 取发行版资产与 SHA256SUMS → 下载 exe → 校验 SHA256。
+    /// 手动跑：
+    ///   cargo test updater::tests::real_gitee_channel_download_works -- --ignored --nocapture
+    #[test]
+    #[ignore = "需要真实网络"]
+    fn real_gitee_channel_download_works() {
+        let gitee = gitee_repo().expect("未配置 Gitee 备用仓库");
+        let (data, channel) = fetch_gitee_release(&gitee, Duration::from_secs(15), None)
+            .expect("Gitee 查最新版本失败");
+        let tag = data.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(valid_version_label(tag), "Gitee 最新版本 tag 无效：{tag}");
+        let version = tag.trim_start_matches(['v', 'V']).to_string();
+        println!("Gitee 通道 {channel}：最新版本 v{version}");
+        let checksums = fetch_gitee_checksums(&gitee, &version);
+        assert!(
+            valid_digest(
+                checksums
+                    .get("lan-sync.exe")
+                    .map(String::as_str)
+                    .unwrap_or("")
+            ),
+            "Gitee 缺 SHA256SUMS.txt 或其中没有 lan-sync.exe"
+        );
+        let by_tag = fetch_gitee_release_by_tag(&gitee, &version, Duration::from_secs(15))
+            .expect("Gitee 按版本取发行版失败");
+        let assets = assets_from_gitee_release(&gitee, &version, &by_tag, &checksums)
+            .expect("Gitee 发行版资产解析失败");
+        let preferred = exe_name_candidates("lan-sync.exe");
+        let resolved = pick_assets(&assets, &preferred, &version).expect("Gitee 资产选择失败");
+        assert!(resolved
+            .exe
+            .url
+            .starts_with(&format!("https://gitee.com/{gitee}/releases/download/")));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.runtime/tmp/updater-gitee");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join(format!("lan-sync-{version}-gitee.exe"));
+        let digest = download(
+            &resolved.exe.url,
+            &dest,
+            &resolved.exe.digest,
+            1024 * 1024,
+            true,
+            resolved.exe.size,
+            None,
+            None,
+        )
+        .expect("Gitee 下载失败");
+        assert_eq!(digest, resolved.exe.digest.to_ascii_lowercase());
+        println!(
+            "Gitee 通道端到端下载校验通过：v{version}（{} 字节）",
+            std::fs::metadata(&dest).unwrap().len()
+        );
+        let _ = std::fs::remove_file(&dest);
+        // 网页 /releases/latest 跳转兜底：最终地址要能解析出同一个 tag。
+        let page = format!("https://gitee.com/{gitee}/releases/latest");
+        let (_, final_url) =
+            http_text(&page, Duration::from_secs(15)).expect("Gitee 网页跳转请求失败");
+        assert_eq!(
+            gitee_tag_from_url(&final_url).as_deref(),
+            Some(tag),
+            "Gitee /releases/latest 跳转地址解析失败：{final_url}"
+        );
+        println!("Gitee 网页跳转兜底解析通过：{final_url}");
+    }
+
+    /// 真实网络验证：默认通道（GitHub 优先）检查更新仍正常，解析资产后下载源里同时带 Gitee 备用镜像。
+    /// 手动跑：
+    ///   cargo test updater::tests::real_default_check_sees_gitee_backup_source -- --ignored --nocapture
+    #[test]
+    #[ignore = "需要真实网络"]
+    fn real_default_check_sees_gitee_backup_source() {
+        let info = check_for_update_with("realiven/lan-sync", "1.0.0", true, None);
+        assert!(info.error.is_empty(), "检查更新失败：{}", info.error);
+        assert!(info.available, "1.0.0 应能看到更新：{info:?}");
+        assert!(valid_version_label(&info.latest), "最新版本号无效：{}", info.latest);
+        assert!(
+            matches!(info.channel.as_str(), "api" | "gitee-api"),
+            "通道标记异常：{}",
+            info.channel
+        );
+        let assets = resolve_assets("realiven/lan-sync", &info.latest, "lan-sync.exe")
+            .expect("解析资产失败");
+        assert!(valid_digest(&assets.exe.digest));
+        let sources = download_sources(&assets.exe.url, &assets.exe.digest, &[None]);
+        if info.channel == "api" {
+            // GitHub 主通道拿到资产地址时，下载源里必须同时挂上同版本的 Gitee 备用镜像。
+            assert!(assets.exe.url.starts_with("https://github.com/"));
+            if let Some(gitee) = gitee_repo() {
+                assert!(
+                    sources.iter().any(|src| {
+                        src.label == "Gitee 国内镜像"
+                            && src.url.contains(&format!("gitee.com/{gitee}/releases/download/"))
+                    }),
+                    "默认下载源里应有 Gitee 备用镜像：{sources:?}"
+                );
+            }
+        }
+        println!(
+            "默认通道：latest={} channel={} exe={} 下载源={:?}",
+            info.latest,
+            info.channel,
+            assets.exe.url,
+            sources.iter().map(|s| s.label.clone()).collect::<Vec<_>>()
         );
     }
 }

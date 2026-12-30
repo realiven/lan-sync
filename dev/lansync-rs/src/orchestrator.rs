@@ -3308,7 +3308,13 @@ impl Orchestrator {
                     cfg.ui_port,
                 )
             };
-            self.job_set("正在查询安装包", 3.0, "正在连接 GitHub 查询版本", true, "");
+            self.job_set(
+                "正在查询安装包",
+                3.0,
+                "正在查询更新版本（GitHub 优先，Gitee 备用）",
+                true,
+                "",
+            );
             let exe_name = updater::current_exe_name();
             let assets = updater::resolve_assets(&repo, &version, &exe_name)?;
             self.job_set(

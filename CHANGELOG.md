@@ -2,6 +2,13 @@
 
 本项目遵循语义化版本：`主版本.次版本.修订号`。
 
+## v1.0.14 · 图标换成 ITM 同款橙红渐变、新增 Gitee 备用更新通道（2026-12-30）
+
+- **图标**：LanSync 图标底色由纯蓝 `#2f6fe4` 改为与 ITM 工作台同款的橙红垂直渐变（顶部 `rgb(252,120,83)` → 底部 `rgb(227,65,31)`，同一组色值同一公式）；白色双层文件夹、圆角与透明边缘逐像素保留，ICO 10 个尺寸（16/20/24/32/40/48/64/96/128/256）同步重生成。新增 `dev/lansync-rs/scripts/make_icon.py`（只换底色，重复运行逐字节不变）。网页侧栏 logo 与 favicon 的地址加 `?v=2` 版本参数（服务端 `max-age=86400`，不升版本号会缓存旧图一天）；桌面快捷方式引用的 `data/lansync-shortcut.ico` 启动时会刷新成当前版本（`shortcut::refresh_icon`，即使快捷方式标记命中、不重建快捷方式也会更新，解决升级后桌面仍显示旧图标）。
+- **Gitee 备用更新通道**：更新器改为 GitHub 为主、Gitee 备用（`realiven/lan-sync`，可用环境变量 `LANSYNC_GITEE_REPO` 覆盖，设为 `off` 关闭）。GitHub 查版本失败时自动改用 Gitee 国内镜像：先 Gitee API `/releases/latest`，失败再跟随网页 `/releases/latest` 跳转解析版本；取资产在 GitHub API 不可用/限流时用 Gitee 发行版 API 与同版本 `SHA256SUMS.txt`（Gitee 接口不带 digest/size，且混有源码归档，按仓库 releases 路径过滤）。下载阶段只要拿到官方 SHA256，GitHub 附件地址会额外挂上同版本的 Gitee 镜像一起测速（Gitee 地址只走 Gitee 直连/代理，不套 GitHub 公共镜像）；下载后必须 SHA256 一致才采用。修复更新器把 GitHub 的 `Accept: application/vnd.github+json` 头也发给 Gitee 导致页面 404 的问题（该头现在只对 GitHub 域名发送）。
+- **Gitee 发布同步脚本**：新增 `dev/lansync-rs/scripts/sync_gitee_release.py`，一条命令把 `dist/` 的四个发布文件同步到 Gitee 发行版并做匿名公网下载 SHA-256 核验（默认保留最新 10 个版本附件，只删附件不删 Release/tag；不执行 git、不碰 GitHub Release）。Gitee 仓库 `https://gitee.com/realiven/lan-sync` 已建好并镜像 `main` 与全部标签。
+- **验证**：单测 `cargo test` **244 通过（lib 242 + bin 2）/ 0 失败 / 5 ignored**（其中 2 项 Gitee 相关联网 ignored 单独跑通：Gitee 通道查最新 v1.0.14 并下载 exe SHA256 校验一致、网页跳转兜底解析成功、默认 GitHub 通道正常且下载源含 Gitee 镜像；本地更新 E2E ignored 单独跑通；其余 2 项旧联网 ignored 未跑）；`selftest` **69/69**；`cargo clippy --release` **0 error**（lib 60 项既有风格 warning）；`demo --duration 45` 双向与 24MB 文件同步通过；`dist/` 与 zip 冒烟 **23/23**；离屏 WebView2 `PrintWindow` UI **19/19**（18 张全尺寸截图，含新图标）；报告与原始日志 `.runtime/runs/20261230-1822-v1014-release/`。
+
 ## v1.0.13 · 一键配对多机组群与安全加固、服务权限和稳定性全修（2026-12-29）
 
 **升级必读**：一键配对协议升级为 `pv=2`，**与旧版本的一键配对不互通**（旧版无 `pv` 配对帧会明确拒绝并提示升级），请几台电脑一起升到 v1.0.13（程序内「检查更新」或便携包覆盖）。已经互配且口令相同的设备升级后原群组口令与公钥绑定保留，无需重新配对。新版会自动刷新本地 `SHA256SUMS.txt` 校验文件。
