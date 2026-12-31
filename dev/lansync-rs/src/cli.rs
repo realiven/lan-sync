@@ -115,11 +115,8 @@ pub fn run(args: &[String]) -> Result<i32> {
     logging::info("lansync", &format!("数据目录：{}（日志：{}）", cfg.data_dir.display(), cfg.log_dir().join("lansync.log").display()));
 
     let enable_ui = !flags.no_ui;
-    let interactive = enable_ui && !flags.no_browser && !flags.no_window && !flags.background;
-    // 更新失败提示不在同步核心/主窗口启动前用 owner=NULL 弹框（会阻塞启动且
-    // 此时二次启动也唤不回界面），而是先记日志并返回文案，等主窗口建好后再
-    // 以主窗口为 owner 提示。
-    let update_notice = report_last_update_result(&cfg, interactive);
+    // 上次更新终态读取后写入 host.update_job，由 WebView2 界面展示（不在启动前弹窗阻塞）。
+    let last_update = report_last_update_result(&cfg);
     let host = Orchestrator::new(
         cfg.clone(),
         if flags.background { "background" } else { "console" },
@@ -134,6 +131,9 @@ pub fn run(args: &[String]) -> Result<i32> {
         );
         err
     })?;
+    if let Some((ok, phase, detail)) = &last_update {
+        host.restore_last_update_result(phase, detail, *ok);
+    }
     host.start().map_err(|err| {
         logging::bootstrap(&cfg.log_dir(), &format!("启动同步服务失败：{err:#}"));
         err
@@ -205,11 +205,6 @@ pub fn run(args: &[String]) -> Result<i32> {
         && !flags.background
         && !url.is_empty(); // WebUI 启动失败时 URL 为空，不建空白 WebView 窗口
     if want_window {
-        // 更新失败提示：原生 MessageBox 已随界面移除，先记日志， WebView2 前端
-        // 启动后通过 /api/state 的 update 字段自行提示（见前端更新面板）。
-        if let Some(notice) = &update_notice {
-            logging::warn("lansync.ui", &format!("上次更新提示：{notice}"));
-        }
         // 轻量模式（照 Agent2API）：默认开启，关窗销毁 WebView2 释放常驻内存；
         // 配置 lightweight_mode=false 可退回「关窗仅隐藏」的旧行为。
         let lightweight = cfg
@@ -233,9 +228,6 @@ pub fn run(args: &[String]) -> Result<i32> {
             wait_headless(&host);
         }
     } else {
-        if let Some(notice) = &update_notice {
-            logging::warn("lansync.ui", &format!("上次更新提示：{notice}"));
-        }
         if !url.is_empty() && !flags.no_browser && !flags.background {
             open_url(&url);
         }
@@ -259,14 +251,12 @@ fn wait_headless(host: &Arc<Orchestrator>) {
     }
 }
 
-/// 替换脚本在旧进程退出后才写入最终结果；重启后的实例负责记录日志并把失败原因
-/// 告知用户（成功只记 INFO）。只处理 done=true 且未消费的结果，脚本运行中的中间
-/// 状态（done=false）不能被新启动的进程误报为失败。
-fn report_last_update_result(cfg: &Config, interactive: bool) -> Option<String> {
+/// 替换脚本在旧进程退出后才写入最终结果；重启后的实例读取后写入 `Orchestrator::restore_last_update_result`
+/// 交付给前端展示。只处理 done=true 且未消费的结果（脚本运行中间态不能被误报为失败），
+/// 消费标记只落一次，同时把 (ok, phase, detail) 返回给调用方。
+pub(crate) fn report_last_update_result(cfg: &Config) -> Option<(bool, String, String)> {
     let path = crate::appupdate::status_path(&cfg.data_dir);
-    let Some(mut status) = crate::appupdate::read_status(&cfg.data_dir) else {
-        return None;
-    };
+    let mut status = crate::appupdate::read_status(&cfg.data_dir)?;
     if status.get("done").and_then(|v| v.as_bool()) != Some(true) {
         return None;
     }
@@ -276,7 +266,6 @@ fn report_last_update_result(cfg: &Config, interactive: bool) -> Option<String> 
     let ok = status.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let phase = status.get("phase").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let detail = status.get("detail").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let mut notice = None;
     if ok {
         logging::info(
             "lansync.update",
@@ -287,17 +276,6 @@ fn report_last_update_result(cfg: &Config, interactive: bool) -> Option<String> 
             "lansync.update",
             &format!("上次自动更新未完成：{phase} - {detail}"),
         );
-        if interactive {
-            notice = Some(if phase.is_empty() && detail.is_empty() {
-                "上次自动更新没有完成，程序已恢复运行，可以稍后重试更新。".to_string()
-            } else {
-                format!(
-                    "上次自动更新没有完成：\n\n{}：{}\n\n程序已恢复运行，可以稍后重试更新。",
-                    if phase.is_empty() { "更新" } else { &phase },
-                    detail
-                )
-            });
-        }
     }
     if let Some(obj) = status.as_object_mut() {
         obj.insert("consumed".into(), serde_json::Value::Bool(true));
@@ -305,11 +283,12 @@ fn report_last_update_result(cfg: &Config, interactive: bool) -> Option<String> 
             let _ = std::fs::write(&path, text);
         }
     }
-    notice
+    Some((ok, phase, detail))
 }
 
 /// 第二个实例：优先让已有窗口回前台；既有实例（无该接口）则打开其浏览器界面。
-/// 先调用无令牌的 /api/hello 校验确实是同一设备（device_id 一致）的 LanSync，
+/// 先调用无令牌的 /api/hello 粗筛 LanSync（device_id 由机器 GUID 派生，同机不同
+/// 数据目录的实例 device_id 相同，真正的实例归属由 ui_token 鉴权区分），
 /// 再携带令牌请求，避免把 ui_token 发给端口区间里的无关本机服务。
 fn focus_existing(cfg: &Config) -> bool {
     let token = &cfg.ui_token;
@@ -343,7 +322,6 @@ fn focus_existing(cfg: &Config) -> bool {
             continue;
         }
         let body: serde_json::Value = response.into_json().unwrap_or(serde_json::Value::Null);
-        // device_id 是本数据目录随机生成并持久化的，足以确认是同一实例。
         if body.get("app").and_then(|v| v.as_str()) != Some("LanSync")
             || body.get("device_id").and_then(|v| v.as_str()) != Some(cfg.device_id.as_str())
         {
@@ -352,19 +330,23 @@ fn focus_existing(cfg: &Config) -> bool {
         let show_url = format!("{base}/api/window/show?t={token}");
         match agent.post(&show_url).call() {
             Ok(response) if response.status() == 200 => {
-                if let Ok(json) = response.into_json::<serde_json::Value>() {
-                    if json.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                        return true;
-                    }
+                let ok = response
+                    .into_json::<serde_json::Value>()
+                    .ok()
+                    .and_then(|json| json.get("ok").and_then(|v| v.as_bool()));
+                if ok == Some(true) {
+                    return true;
+                }
+                // 200 说明令牌已被接受（确为本数据目录实例），只是当前为无窗口模式。
+                if ok == Some(false) {
+                    return false;
                 }
             }
-            Ok(_) => {}
-            Err(_) => {}
+            _ => {
+                // 401/403（令牌不符）或请求失败：端口上可能是同机另一个数据目录的
+                // 实例（device_id 与本机相同但 ui_token 不同），继续探测后续端口。
+            }
         }
-        // 身份已匹配（同 app/device_id/data_dir）：已经找到正在运行的实例。
-        // 无窗口/后台/服务模式下唤不回界面属正常，直接结束即可；不能再继续
-        // 探测后续端口（10 多个关闭端口会把二次启动拖慢近 20 秒）。
-        return false;
     }
     false
 }
@@ -429,11 +411,18 @@ fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|arg| arg == name)
 }
 
-fn data_dir_arg(args: &[String]) -> Option<String> {
-    args.iter()
-        .position(|arg| arg == "--data-dir")
-        .and_then(|pos| args.get(pos + 1))
-        .cloned()
+fn data_dir_arg(args: &[String]) -> Result<Option<String>> {
+    match args.iter().position(|arg| arg == "--data-dir") {
+        None => Ok(None),
+        Some(pos) => match args.get(pos + 1) {
+            Some(value) if !value.starts_with("--") && !value.trim().is_empty() => {
+                Ok(Some(value.clone()))
+            }
+            _ => Err(anyhow!(
+                "参数 --data-dir 缺少有效目录路径（值不能为空或以 -- 开头）"
+            )),
+        },
+    }
 }
 
 fn release_exe() -> Result<PathBuf> {
@@ -461,13 +450,13 @@ fn release_exe() -> Result<PathBuf> {
 }
 
 pub fn install(args: &[String]) -> Result<i32> {
+    let exe = release_exe()?;
     let user_scope = has_flag(args, "--user");
-    let data_dir = match data_dir_arg(args) {
+    let data_dir = match data_dir_arg(args)? {
         Some(value) => crate::util::resolve_path(Path::new(&value)),
         None => crate::util::portable_data_dir(),
     };
     std::fs::create_dir_all(&data_dir)?;
-    let exe = release_exe()?;
     if user_scope {
         crate::service_windows::set_user_autostart(&exe, &data_dir)?;
         println!("已设置登录自启：LanSync");
@@ -496,11 +485,11 @@ pub fn uninstall(args: &[String]) -> Result<i32> {
     // 破坏性系统集成命令必须先确认当前是正式发布程序，防止测试/开发副本误删真实服务与自启。
     let _ = release_exe()?;
     let user_scope = has_flag(args, "--user");
-    crate::service_windows::remove_user_autostart();
     if !user_scope {
         crate::service_windows::uninstall()?;
         println!("已删除 Windows 服务：LanSync");
     } else {
+        crate::service_windows::remove_user_autostart();
         println!("已移除登录自启：LanSync");
     }
     if crate::shortcut::remove() {
@@ -528,7 +517,7 @@ pub fn service_status_command() -> Result<i32> {
 }
 
 pub fn run_as_service(args: &[String]) -> Result<i32> {
-    let explicit = data_dir_arg(args);
+    let explicit = data_dir_arg(args)?;
     let data_dir = match &explicit {
         Some(value) => crate::util::resolve_path(Path::new(value)),
         None => crate::util::portable_data_dir(),
@@ -548,7 +537,7 @@ pub fn shortcut_command(args: &[String]) -> Result<i32> {
         }
         return Ok(0);
     }
-    let data_dir = match data_dir_arg(args) {
+    let data_dir = match data_dir_arg(args)? {
         Some(value) => crate::util::resolve_path(Path::new(&value)),
         None => crate::util::portable_data_dir(),
     };
@@ -588,7 +577,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        report_last_update_result(&cfg, false);
+        report_last_update_result(&cfg);
         let status = crate::appupdate::read_status(&cfg.data_dir).unwrap();
         assert!(status.get("consumed").is_none(), "中间状态不应被消费");
         // 最终失败结果只消费一次，保留原始字段供排查。
@@ -603,7 +592,12 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        report_last_update_result(&cfg, false);
+        let reported = report_last_update_result(&cfg);
+        assert_eq!(
+            reported.map(|(ok, phase, _)| (ok, phase)),
+            Some((false, "启动失败".to_string())),
+            "应把失败结果返回给调用方交付前端"
+        );
         let status = crate::appupdate::read_status(&cfg.data_dir).unwrap();
         assert_eq!(status.get("consumed").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(
@@ -611,6 +605,20 @@ mod tests {
             Some("新版本未能自动启动，已恢复旧版本"),
             "消费标记不应破坏原始状态字段"
         );
+        assert!(report_last_update_result(&cfg).is_none(), "已消费结果不能重复返回");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_dir_arg_rejects_missing_or_flag_like_values() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(data_dir_arg(&args(&["--user"])).unwrap(), None);
+        assert_eq!(
+            data_dir_arg(&args(&["--data-dir", "D:/data"])).unwrap(),
+            Some("D:/data".to_string())
+        );
+        assert!(data_dir_arg(&args(&["--data-dir"])).is_err());
+        assert!(data_dir_arg(&args(&["--data-dir", "--user"])).is_err());
+        assert!(data_dir_arg(&args(&["--data-dir", "  "])).is_err());
     }
 }

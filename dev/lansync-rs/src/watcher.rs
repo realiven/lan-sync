@@ -269,6 +269,7 @@ mod imp {
                         close(watch);
                     }
                     last_refresh = Instant::now() - REFRESH_EVERY - Duration::from_millis(1);
+                    wake.notify();
                     std::thread::sleep(Duration::from_millis(200));
                 } else if wait != WAIT_TIMEOUT
                     && wait != WAIT_FAILED
@@ -287,8 +288,12 @@ mod imp {
                         };
                         let overflow =
                             ok == 0 && unsafe { GetLastError() } == ERROR_NOTIFY_ENUM_DIR;
-                        // 任何完成（含缓冲区溢出）都唤醒扫描；失败则关闭句柄，
-                        // 由下一轮 refresh 重新打开（失败期间扫描兜底）。
+                        // 溢出（ERROR_NOTIFY_ENUM_DIR）意味着内核已经丢了事件：
+                        // 立即唤醒补扫（不等 300ms 防抖），并立刻进入重开流程，
+                        // 把「监听空窗期」压到一轮循环内，而不是留到 2 秒后才重开。
+                        if overflow {
+                            wake.notify();
+                        }
                         last_change = Some(Instant::now());
                         let rearmed = if ok != 0 && !overflow {
                             arm(&mut watches[idx])
@@ -297,6 +302,8 @@ mod imp {
                         };
                         if !rearmed {
                             close(watches.remove(idx));
+                            last_refresh =
+                                Instant::now() - REFRESH_EVERY - Duration::from_millis(1);
                         }
                     }
                 }

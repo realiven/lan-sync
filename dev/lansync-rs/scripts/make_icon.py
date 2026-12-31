@@ -22,7 +22,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
 
-# 与 itm-workben-dev/scripts/make_icon.py 完全一致的底色渐变（橙红）
+# 与 dev-itm-workben/scripts/make_icon.py 完全一致的底色渐变（橙红）
 TOP = (252, 120, 83)
 BOTTOM = (227, 65, 31)
 WHITE = (255, 255, 255)

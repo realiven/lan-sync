@@ -42,7 +42,7 @@ fn main() {
             }
         },
         "selftest" => {
-            let workdir = option_value(&command_args, "--workdir")
+            let workdir = required_opt_if_present(&command_args, "--workdir")
                 .unwrap_or_else(|| ".selftest".to_string());
             match lansync::cli::run_selftest(&workdir) {
                 Ok(code) => std::process::exit(code),
@@ -53,11 +53,11 @@ fn main() {
             }
         }
         "run-headless" => {
-            let Some(data_dir) = option_value(&command_args, "--data-dir") else {
+            let Some(data_dir) = required_opt_if_present(&command_args, "--data-dir") else {
                 eprintln!("缺少 --data-dir");
                 std::process::exit(2);
             };
-            let duration = option_value(&command_args, "--duration")
+            let duration = required_opt_if_present(&command_args, "--duration")
                 .and_then(|value| value.parse::<f64>().ok())
                 .unwrap_or(300.0);
             match lansync::cli::run_headless(&data_dir, duration) {
@@ -69,9 +69,9 @@ fn main() {
             }
         }
         "demo" => {
-            let workdir = option_value(&command_args, "--workdir")
+            let workdir = required_opt_if_present(&command_args, "--workdir")
                 .unwrap_or_else(|| ".demo".to_string());
-            let duration = option_value(&command_args, "--duration")
+            let duration = required_opt_if_present(&command_args, "--duration")
                 .and_then(|value| value.parse::<f64>().ok())
                 .unwrap_or(45.0);
             match lansync::demo::run(Path::new(&workdir), duration) {
@@ -160,10 +160,24 @@ fn split_command(tail: &[String]) -> (String, Vec<String>) {
 }
 
 fn option_value(args: &[String], name: &str) -> Option<String> {
+    // 值缺失或下一个 token 是 `--` 参数时视为未提供有效值（不能把 `--duration` 当目录名）。
     args.iter()
         .position(|value| value == name)
         .and_then(|pos| args.get(pos + 1))
+        .filter(|value| !value.starts_with("--") && !value.trim().is_empty())
         .cloned()
+}
+
+/// 当命令行里显式写了 `name` 却未给出有效值时直接报错退出码 2，不静默回退默认路径。
+fn required_opt_if_present(args: &[String], name: &str) -> Option<String> {
+    let present = args.iter().any(|value| value == name);
+    match (present, option_value(args, name)) {
+        (true, None) => {
+            eprintln!("参数 {name} 缺少有效值");
+            std::process::exit(2);
+        }
+        (_, value) => value,
+    }
 }
 
 fn compat_check(dir: &Path) -> anyhow::Result<()> {
@@ -199,7 +213,7 @@ fn compat_check(dir: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_command;
+    use super::{option_value, split_command};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -226,5 +240,13 @@ mod tests {
         let (cmd, rest) = split_command(&args(&["--service"]));
         assert_eq!(cmd, "service");
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn option_value_rejects_flag_like_values() {
+        assert_eq!(option_value(&args(&["--duration", "10"]), "--duration"), Some("10".to_string()));
+        assert_eq!(option_value(&args(&["--data-dir", "--duration"]), "--data-dir"), None);
+        assert_eq!(option_value(&args(&["--data-dir"]), "--data-dir"), None);
+        assert_eq!(option_value(&args(&["--workdir", "--x"]), "--workdir"), None);
     }
 }

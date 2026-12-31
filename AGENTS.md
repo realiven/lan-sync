@@ -2,9 +2,9 @@
 
 ## 项目经验与历史笔记
 
-- 当前版本与规则以本文件为准（现 v1.0.14）。项目专属记忆已统一迁到 `D:\Backup\Documents\agent-workspace\记忆总库\03-项目记忆\02-lan-sync-dev\`：先按 `目录.md` 定位，再搜索 `01-笔记/` 并现读命中正文；DSH 不会自动把记忆目录注入上下文。
-- 跨项目通用规则在全局 `C:\Users\impc\.dsh\AGENTS.md` 与记忆总库 `02-全局记忆/目录.md`；本项目目录只放项目专属笔记，不放全局副本。ZCode 原目录是只读迁移来源，不再作为日常入口。
-- 2026-12-18 从 Claude Code 迁入的旧快照已归档到 `D:\Backup\Documents\agent-workspace\记忆总库\03-项目记忆\02-lan-sync-dev\02-归档\旧版资料-20261228.zip`（仅查历史，不作当前依据）。
+- 当前版本与规则以本文件为准（现 v1.0.15）。项目专属记忆统一在 `D:\Backup\Documents\ai-workspace\space-memory\03-项目记忆\02-dev-lan-sync\`（2026-12-31 起由 ZCode 接管）：查记忆优先跑 `python "D:\Backup\Documents\ai-workspace\space-memory\08-工具\02-混合检索\记忆检索.py" "问题" --scope dev-lan-sync --top 5`，再按 `目录.md` 定位并现读命中 1–3 篇正文。
+- 跨项目通用规则在 ZCode 全局 `C:\Users\impc\.zcode\AGENTS.md` 与长期记忆库 `02-全局记忆/目录.md`；本项目目录只放项目专属笔记，不放全局副本，也不依赖 DSH 插件自动注入。发版后会话改名用 ZCode 内置 `RenameSession`（`sessionId` 传环境变量 `ZCODE_SESSION_ID`）。
+- 2026-12-18 从 Claude Code 迁入的旧快照已归档到 `D:\Backup\Documents\ai-workspace\space-memory\03-项目记忆\02-dev-lan-sync\02-归档\旧版资料-20261228.zip`（仅查历史，不作当前依据）。
 - 接手进行中任务先看最新 `.runtime/runs/<最新>/HANDOFF.md`（若存在）；历史审计报告均在 `.runtime/runs/` 下。
 
 ## 项目身份
@@ -50,7 +50,7 @@
 | 轻量模式 | 默认开启：关窗 drop WebView2（6 子进程退出、释放约 390MB），点托盘经 `EventLoopProxy` 重建；设置页 `lightweight_mode=false` 可关掉退回「关窗仅隐藏」。实测开窗 435MB→关窗 48MB→唤回 456MB（2026-12-20 历史实测；旧报告/脚本已清理）。离屏验证用 debug 钩子 `LANSYNC_TEST_KEEP_TRAY=1` 模拟托盘驻留，因隐藏桌面无 explorer 托盘会创建失败；按隐藏桌面 + 进程树采样验证 |
 | 最小回归 | `cd dev/lansync-rs && cargo test`；`./target/debug/lan-sync.exe selftest --workdir <项目根>/.runtime/tmp/selftest` |
 | 重点用例 | P0-01…P0-27（每次必覆盖，见下表）；发版前加 P1；界面专项加 P2 |
-| 项目基线 | 版本 `1.0.14`（2026-12-30 发布，tag `v1.0.14`，Release 标题 `LanSync v1.0.14`，四资产：便携 zip + 裸 `lan-sync.exe` + `WebView2Loader.dll` + `SHA256SUMS.txt`）。主要变更：图标底色由纯蓝 `#2f6fe4` 改为 ITM 同款橙红垂直渐变（顶部 `rgb(252,120,83)` → 底部 `rgb(227,65,31)`，白色双层文件夹/圆角/透明边缘保留；新增 `scripts/make_icon.py` 幂等生成；favicon/logo 加 `?v=2` 版本参数；快捷方式图标启动时刷新）；更新器加 Gitee 备用通道（`DEFAULT_GITEE_REPO = "realiven/lan-sync"`，`LANSYNC_GITEE_REPO` 可覆盖/`off` 关闭；GitHub 优先，失败走 Gitee API→网页跳转兜底；`resolve_assets` 用 Gitee API 与同版本 `SHA256SUMS.txt`；下载源在拿到官方 SHA256 时追加同版本 Gitee 镜像并参与测速；GitHub Accept 头只对 GitHub 发）；新增 `scripts/sync_gitee_release.py`。发布产物（`dist/` 实测）：裸 `lan-sync.exe` 4,027,392 字节 SHA256 `23224d99cdeab7059073e9fef5807f04601494d3db90cc0d4ff9bc1a2206af81`；DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`；便携 zip `lan-sync-portable-1.0.14.zip` 1,953,684 字节 SHA256 `2be134eada3e0353295ba2bf6b5371a958189a38ddff89968afdff878633c492`；`SHA256SUMS.txt` 164 字节 SHA256 `6e48b76a371478007621a9664bef2808a4eaefc08c93987ae1c0c13cd20471ea`。发版实测：单测 **244 通过（lib 242 + bin 2）/ 0 失败 / 5 ignored**（2 项 Gitee 联网 ignored 单独跑通、本地 PowerShell 更新 E2E ignored 单独跑通；其余 2 项旧联网 ignored 未跑）、`selftest` **69/69**、`clippy --release` **0 error**（lib 60 项既有风格 warning）、`demo --duration 45` 双向与 24MB 通过、`dist/` 与 zip 冒烟 **23/23**、v1.0.14 离屏 `PrintWindow` UI **19/19**（18 张全尺寸截图）；报告与原始日志 `.runtime/runs/20261230-1822-v1014-release/`。上一正式版 v1.0.13 报告：`.runtime/runs/20261229-v1013-release/`（全修前期回归 `.runtime/runs/20261229-audit-fixes/`）；旧版原生界面归档 `D:\Backup\lan-sync-archive-20261221\` |
+| 项目基线 | 版本 `1.0.15`（2026-12-31 发布，tag `v1.0.15`，Release 标题 `LanSync v1.0.15`，四资产：便携 zip + 裸 `lan-sync.exe` + `WebView2Loader.dll` + `SHA256SUMS.txt`）。主要变更：文件与配置防丢防崩（junction 重解析点跳过且云占位文件豁免、`validate_windows_relpath` 限长限层、`config.json` I/O 失败不 `.broken` 重建、原子保存、回收区同秒碰撞 `-N` 保原名与新版在前、跨卷回滚）；同步与配对加固（单文件夹故障不拖垮整轮、断连如实报错、业务活动时间看门狗不被心跳架空、P0-23 忽略与超限旧墓碑不外发、pull cancel 闭环、配对 `pair_inflight` 覆盖在途防忽略/错码作废与 300s TTL、口令与公钥同锁保存、直连核公钥、LS2 不误判公钥冲突、LS3 防洪）；HTTP 前置防护层（超大 CL 413、慢滴 10s 硬期限、走私拦截、Expect: 100-continue 正确处理）与 SSE（overflow 保留任务终态+前端对账、断开约 2s 释放名额、超限 429）；更新与 Gitee 加固（解析全程进度回调、loader 原哈希回滚核对、新实例 PID 核验、Gitee 隐藏态核验后发布）；桌面图标 `SHChangeNotify` 刷新、日志 2MB 轮转。发布产物（`dist/` 实测）：裸 `lan-sync.exe` 4,099,072 字节 SHA256 `53171efd8d9a22dd2276d67deab93228dce8ad1f6543663dc653e84442a180eb`；DLL 162,264 字节 SHA256 `28b898e4433291c969cd4f3bc46377b195527ad9138df2fa57243ceb6717a6b9`；便携 zip `lan-sync-portable-1.0.15.zip` 1,987,180 字节 SHA256 `8349626f6f5cbd29aff4e48bc0ad7f96cdd03584a972fd4825a188c9f6a8475f`；`SHA256SUMS.txt` 164 字节 SHA256 `f2bab6bf37b9e6120a9839d49abf2c07d418ea5eea063b86fcc827e195790e5e`。本地发版实测：单测 **279 通过（lib 276 + bin 3）/ 0 失败 / 5 ignored**、`selftest` **69/69**、`clippy --release` **0 error**（lib 59 warning）、`demo --duration 45` 通过、`dist/` 与 zip 冒烟 **23/23**、离屏 UI **18/18**；报告与原始日志 `.runtime/runs/20261231-1038-v1015-release/`。上一正式版 v1.0.14 报告 `.runtime/runs/20261230-1822-v1014-release/`；线上 Release 下载回算哈希与线上包冒烟结果见会话发版记录。
 
 ### 项目事实
 
@@ -79,7 +79,7 @@
 ### 专属命令
 
 ```bash
-cd /d/Backup/Documents/agent-workspace/lan-sync-dev
+cd /d/Backup/Documents/ai-workspace/dev-lan-sync
 git check-ignore -v .runtime/          # 应命中 .gitignore
 mkdir -p .runtime/{runs,cache,tmp}
 netstat -ano | grep -E ":(18787|18788|18789)\b" || echo "ports free"
@@ -112,7 +112,7 @@ exe 冒烟：拷贝 exe 与 `WebView2Loader.dll` → `.runtime/cache/exe-smoke/l
 |---|---|---|
 | P0-01 | 产物完整性 | `lan-sync.exe` + `SHA256SUMS.txt` 齐全且匹配；便携 zip 可解压 |
 | P0-02 | 版本一致 | `Cargo.toml` / `CHANGELOG.md` / `/api/state` 三处一致 |
-| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 244 通过 + 5 ignored：lib 242 通过 / 5 ignored + bin 2） |
+| P0-03 | 单元测试 | `cd dev/lansync-rs && cargo test`：0 失败 0 错误（当前 279 通过 + 5 ignored：lib 276 通过 / 5 ignored + bin 3） |
 | P0-04 | 端到端自检 | `selftest` 全 PASS、退出码 0（当前 69 项，在原 61 项基础上增加三台不同初始口令无预置地址的一键配对多机组群、SAS 防泄露、错码拒绝、5 次锁死与签名清等待、正确码上线、加第三台不顶掉前机、真实文件收敛、冲突分页与筛选总数） |
 | P0-05 | exe 冒烟 | 版本、`/api/state` 401/401/200、静态资源带令牌/`?t=` Cookie 200（无令牌静态 HTML/JS/CSS 401 属安全设计）、favicon 200、单实例第二实例退出码 0、真实 `/api/quit` 优雅退出码 0、副本哈希不变 |
 | P0-06 | 双节点演示 | `demo --duration 45`：A/B 双向同步；24MB 文件进度到 100% |
@@ -180,7 +180,7 @@ P2-01 托盘（需桌面会话）· P2-02 桌面图标只建一次 · P2-03 6 �
 - 构建：`dev\lansync-rs\scripts\build.ps1` → `dist\lan-sync.exe`、`dist\WebView2Loader.dll`、两行 `dist\SHA256SUMS.txt`、`dist\lan-sync-portable-<版本>.zip`（含 exe+DLL+校验）。
 - 发版（每步先经用户确认，见全局 `AGENTS.md`）：升 `Cargo.toml` 版本 → 同步 `CHANGELOG.md` / `README.md` / `AGENTS.md` → 构建 → 提交/tag/push（`origin` 与 `gitee` 两个远端）→ GitHub Release 上传产物 → 跑 `scripts/sync_gitee_release.py --version <版本> --token-file <仓库外令牌文件>` 同步 Gitee 发行版（脚本会做匿名 SHA-256 核验）。
 - Release 资产：便携 zip + **裸 `lan-sync.exe`** + **`WebView2Loader.dll`** + `SHA256SUMS.txt`（四资产）。
-- Gitee 备用仓：`https://gitee.com/realiven/lan-sync`；本地远端 `gitee = git@gitee.com:realiven/lan-sync.git`；发版时 `git push gitee main --tags`，再 `python scripts/sync_gitee_release.py --repo realiven/lan-sync --version <版本> --token-file D:\Backup\Documents\agent-workspace\gitee_token.txt`。令牌只在仓库外文件，不入库、不进日志。
+- Gitee 备用仓：`https://gitee.com/realiven/lan-sync`；本地远端 `gitee = git@gitee.com:realiven/lan-sync.git`；发版时 `git push gitee main --tags`，再 `python scripts/sync_gitee_release.py --repo realiven/lan-sync --version <版本> --token-file D:\Backup\Documents\ai-workspace\gitee_token.txt`。令牌只在仓库外文件，不入库、不进日志。
   裸 exe 是自动更新所必需（`updater::resolve_assets` 按 `.exe` 资产名查找，zip 不认）；`WebView2Loader.dll` 随 exe 一并解析/下载/替换；
   zip 供新用户下载。缺裸 exe 时老版本永远检测不到新版本。
 - 发版后把当前对话改名为 `lan-sync v<版本>`。

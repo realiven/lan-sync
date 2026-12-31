@@ -9,7 +9,10 @@ use anyhow::{anyhow, Result};
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
-use windows_sys::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_DESKTOPDIRECTORY};
+use windows_sys::Win32::UI::Shell::{
+    SHChangeNotify, SHGetFolderPathW, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST,
+    SHCNF_PATHW, CSIDL_DESKTOPDIRECTORY,
+};
 
 use windows_sys::core::GUID;
 
@@ -107,8 +110,50 @@ const SHORTCUT_ICON: &str = "lansync-shortcut.ico";
 fn refresh_icon(data_dir: &Path) -> bool {
     let path = data_dir.join(SHORTCUT_ICON);
     match std::fs::read(&path) {
-        Ok(old) if old != crate::assets::ICON_ICO => write_icon(data_dir).is_ok(),
+        Ok(old) if old != crate::assets::ICON_ICO => {
+            if write_icon(data_dir).is_err() {
+                return false;
+            }
+            // 只覆盖 ico 内容不会让 Explorer 的图标缓存失效：正式程序启动时
+            // 显式通知资源管理器重读图标；测试进程不发通知，避免影响真实桌面。
+            if packaged_exe().is_ok() {
+                if let Ok(lnk) = shortcut_path() {
+                    notify_icon_changed(&path, &lnk);
+                }
+            }
+            true
+        }
         _ => false,
+    }
+}
+
+/// 通知资源管理器重新读取某个文件（图标或快捷方式）的显示信息。
+fn notify_shell_item(path: &Path) {
+    let wide_path = wide(&path.to_string_lossy());
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM as i32,
+            SHCNF_PATHW,
+            wide_path.as_ptr() as *const core::ffi::c_void,
+            std::ptr::null(),
+        );
+    }
+}
+
+/// 图标文件或快捷方式变化后，让资源管理器重新取图并刷新桌面图标缓存。
+fn notify_icon_changed(icon: &Path, lnk: &Path) {
+    notify_shell_item(icon);
+    if lnk.is_file() {
+        notify_shell_item(lnk);
+    }
+    // 单项通知之外再广播一次关联图标变更，避免旧缓存继续按快捷方式路径命中。
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
     }
 }
 
@@ -162,6 +207,7 @@ fn create_impl(icon: Option<&Path>) -> Result<PathBuf> {
     let lnk = shortcut_path()?;
     let icon_path = icon.map(Path::to_path_buf).unwrap_or_else(|| exe.clone());
     create_lnk_at(&lnk, &exe, &icon_path)?;
+    notify_icon_changed(&icon_path, &lnk);
     Ok(lnk)
 }
 

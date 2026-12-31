@@ -92,7 +92,24 @@ impl TaskManager {
         );
         inner.order.push(id.clone());
         if inner.order.len() > 20 {
-            inner.order.remove(0);
+            // 只淘汰「已结束」的旧任务并同步从 tasks 移除；仍在运行的任务必须留在
+            // order + tasks 里，不能让它从快照消失却在 map 里永久残留。
+            while inner.order.len() > 20 {
+                let victim = inner.order.iter().position(|key| {
+                    inner
+                        .tasks
+                        .get(key)
+                        .map(|t| t.state != "running")
+                        .unwrap_or(true)
+                });
+                match victim {
+                    Some(pos) => {
+                        let removed = inner.order.remove(pos);
+                        inner.tasks.remove(&removed);
+                    }
+                    None => break, // 超过 20 个全是运行中任务：全部保留显示
+                }
+            }
         }
         let value = inner.tasks[&id].public();
         drop(inner);
@@ -246,5 +263,31 @@ mod tests {
         assert_eq!(snap[0]["state"], "failed");
         assert_eq!(snap[0]["error"], "文件格式错误");
         assert_eq!(snap[0]["percent"], 40.0);
+    }
+
+    #[test]
+    fn over_20_tasks_evicts_finished_only_and_never_leaks_map_entries() {
+        let bus = Arc::new(EventBus::new());
+        let tasks = TaskManager::new(bus);
+        // 第 1 个任务一直运行，再开启 25 个快速结束的任务。
+        let running_id = tasks.begin("长任务", "运行中");
+        for i in 0..25 {
+            let id = tasks.begin(&format!("任务{i}"), "运行");
+            tasks.finish(&id, "");
+        }
+        let snap = tasks.snapshot();
+        assert!(
+            snap.iter().any(|t| t["id"] == running_id.as_str()),
+            "仍在运行的任务不能被挤出快照"
+        );
+        assert!(snap.len() <= 20, "快照条数仍受 20 上限约束：{}", snap.len());
+        {
+            let inner = tasks.inner.lock().unwrap();
+            assert_eq!(
+                inner.tasks.len(),
+                inner.order.len(),
+                "tasks 与 order 必须一致，不能残留 order 之外的孤儿任务"
+            );
+        }
     }
 }

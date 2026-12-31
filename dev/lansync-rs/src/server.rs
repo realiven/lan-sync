@@ -351,6 +351,12 @@ fn handle_connection(
     // 先判方向再绑公钥：被丢弃的反向连接不应写入 peer_keys 绑定表。
     // 同时记录对端地址，这样只有单边手动对端时，本机下一轮会主动回连。
     if peer.device_id > cfg.device_id {
+        // 方向分支虽不写入新 TOFU 绑定，但绝不能让持口令冒充已钉扎设备的人改写
+        // 受害设备的地址/名称/在线状态并落盘（与拨号侧先核验身份的顺序对齐）。
+        if let Err(message) = host.check_pinned_identity(&peer.device_id, &peer.device_pub) {
+            host.log("WARNING", &format!("反向连接设备身份核验未过：{message}"));
+            return;
+        }
         host.note_peer(&peer, Some(&address));
         // 握手已成功，只是按约定方向由本机回连；刷新在线时间，避免大 ID 一侧
         // 在回连途中被显示成离线、而小 ID 一侧显示在线。

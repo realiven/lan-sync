@@ -343,6 +343,18 @@ struct ScanState {
 
 type MatcherKey = (Vec<String>, i64, Option<i64>);
 
+/// 配对确认在途占位守卫：作用域结束（无论成功、失败还是提前 return）自动释放占位。
+struct PairInflightGuard<'a> {
+    state: &'a Mutex<State>,
+    id: String,
+}
+
+impl Drop for PairInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().pair_inflight.remove(&self.id);
+    }
+}
+
 struct State {
     peers: HashMap<String, PeerRuntime>,
     sessions: HashSet<String>,
@@ -353,6 +365,8 @@ struct State {
     sent_pair_requests: Vec<SentPair>,
     /// 已受理过的 request_id → 受理时间，防重放。
     seen_pair_requests: HashMap<String, f64>,
+    /// 正在确认中的配对 request_id：锁内原子占位，防同一请求被双击/并发帧确认两次。
+    pair_inflight: HashSet<String>,
     /// 安全类告警节流（key → 上次记录时间），防伪造包刷爆日志。
     security_notice_at: HashMap<String, f64>,
     scan_state: HashMap<String, ScanState>,
@@ -391,6 +405,8 @@ pub struct Orchestrator {
     wake: Arc<Wake>,
     server: Mutex<Option<SyncServer>>,
     discovery: Mutex<Option<DiscoveryService>>,
+    /// 串行化发现服务的停止与重启：避免两个并发配对确认交错覆盖 `self.discovery` 留下孤儿线程。
+    discovery_restart_lock: Mutex<()>,
     dialer: Mutex<Option<Dialer>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// 按需触发的扫描/立即同步线程（spawn_scan、sync_now）：停机时要等它们结束，
@@ -519,6 +535,7 @@ impl Orchestrator {
                 pair_requests: Vec::new(),
                 sent_pair_requests: Vec::new(),
                 seen_pair_requests: HashMap::new(),
+                pair_inflight: HashSet::new(),
                 security_notice_at: HashMap::new(),
                 scan_state,
                 missing_seen: HashMap::new(),
@@ -539,6 +556,7 @@ impl Orchestrator {
             wake: Arc::new(Wake::new()),
             server: Mutex::new(None),
             discovery: Mutex::new(None),
+            discovery_restart_lock: Mutex::new(()),
             dialer: Mutex::new(None),
             threads: Mutex::new(Vec::new()),
             scan_threads: Mutex::new(Vec::new()),
@@ -897,8 +915,11 @@ impl Orchestrator {
         for handle in scan_handles {
             let _ = handle.join();
         }
-        if let Some(discovery) = self.discovery.lock().unwrap().take() {
-            discovery.stop();
+        {
+            let _guard = self.discovery_restart_lock.lock().unwrap();
+            if let Some(discovery) = self.discovery.lock().unwrap().take() {
+                discovery.stop();
+            }
         }
         if let Some(server) = self.server.lock().unwrap().take() {
             server.stop();
@@ -2086,19 +2107,7 @@ impl Orchestrator {
         }
         self.wake.notify();
         if discovery_before != discovery_after {
-            if let Some(discovery) = self.discovery.lock().unwrap().take() {
-                discovery.stop();
-            }
-            if discovery_after {
-                let this: Arc<Orchestrator> = Arc::clone(self);
-                let host: Arc<dyn SyncHost> = this;
-                let discovery = DiscoveryService::new();
-                if let Err(err) = discovery.start(host) {
-                    self.log("WARNING", &format!("启动发现服务失败：{err}"));
-                } else {
-                    *self.discovery.lock().unwrap() = Some(discovery);
-                }
-            }
+            self.restart_discovery_service("设置变更切换发现服务");
             self.log(
                 "INFO",
                 &format!("发现服务已{}", if discovery_after { "启用" } else { "停用" }),
@@ -2300,19 +2309,7 @@ impl Orchestrator {
         let discovery_after = self.cfg.read().unwrap().discovery_enabled;
         self.enable_discovery.store(discovery_after, Ordering::SeqCst);
         if discovery_before != discovery_after {
-            if let Some(discovery) = self.discovery.lock().unwrap().take() {
-                discovery.stop();
-            }
-            if discovery_after {
-                let this: Arc<Orchestrator> = Arc::clone(self);
-                let host: Arc<dyn SyncHost> = this;
-                let discovery = DiscoveryService::new();
-                if let Err(err) = discovery.start(host) {
-                    self.log("WARNING", &format!("启动发现服务失败: {err}"));
-                } else {
-                    *self.discovery.lock().unwrap() = Some(discovery);
-                }
-            }
+            self.restart_discovery_service("导入配置切换发现服务");
             self.log(
                 "INFO",
                 &format!("发现服务已{}", if discovery_after { "启用" } else { "停用" }),
@@ -2358,30 +2355,45 @@ impl Orchestrator {
     pub fn remove_manual_peer(&self, entry: &str) -> Result<Vec<String>> {
         let default_port = self.cfg.read().unwrap().sync_port;
         let parsed = parse_peer_address(entry, default_port);
-        let device_ids: Vec<String> = {
-            let state = self.state.lock().unwrap();
-            state
-                .peers
-                .values()
-                .filter(|rt| {
-                    rt.address_source == AddrSource::Manual
-                        && parsed
-                            .as_ref()
-                            .map(|(addr, port)| rt.address == *addr && (rt.port <= 0 || rt.port == *port))
-                            .unwrap_or(false)
-                })
-                .map(|rt| rt.device_id.clone())
-                .collect()
+        let matches_addr = |addr: &str, port: i64| -> bool {
+            parsed
+                .as_ref()
+                .map(|(a, p)| !addr.is_empty() && addr == *a && (port <= 0 || port == *p))
+                .unwrap_or(false)
         };
+        let mut primary_ids: Vec<String> = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            let ids: Vec<String> = state.peers.keys().cloned().collect();
+            for id in ids {
+                if let Some(rt) = state.peers.get_mut(&id) {
+                    if rt.address_source == AddrSource::Manual && matches_addr(&rt.address, rt.port) {
+                        primary_ids.push(id.clone());
+                    } else if matches_addr(&rt.alt_address, rt.alt_port) {
+                        // 落在备用地址上的手动地址：清掉 alt_address/alt_port，
+                        // 否则界面删了它拨号器仍继续拨这个地址。
+                        rt.alt_address.clear();
+                        rt.alt_port = 0;
+                    }
+                }
+            }
+        }
         {
             let mut cfg = self.cfg.write().unwrap();
-            cfg.manual_peers.retain(|item| item != entry);
+            cfg.manual_peers.retain(|item| {
+                let item_matches = match (parse_peer_address(item, default_port), parsed.as_ref()) {
+                    (Some((ia, ip)), Some((pa, pp))) => ia == *pa && ip == *pp,
+                    _ => false,
+                };
+                item != entry && !item_matches
+            });
             cfg.save()?;
         }
-        // 同时移除该地址对应的手动对端运行时/绑定/授权，否则设备行仍在且继续自动连接。
-        for id in device_ids {
+        // 主地址为手动来源的对端：移除其运行时/绑定/授权，避免删了地址仍在自动重连。
+        for id in primary_ids {
             let _ = self.remove_peer_inner(&id, true);
         }
+        self.publish_peers(true);
         let peers = self.cfg.read().unwrap().manual_peers.clone();
         Ok(peers)
     }
@@ -2468,6 +2480,41 @@ impl Orchestrator {
     /// 把对端地址与公钥记进身份表/内存运行时并立刻重启发现服务。
     /// 这里绝不写 manual_peers：那份列表专放用户手动添加的远程地址，
     /// 把局域网配对地址塞进去会让局域网设备重启后被误标成「远程」。
+    /// 串行化重启/关闭发现服务：同一时刻只有一个线程能停旧实例并写入新实例，
+    /// 防止交错覆盖导致某个已启动的 DiscoveryService 失去引用（虽有 Drop 兜底，但会造成重启抖动）。
+    fn restart_discovery_service(&self, reason: &str) {
+        let _guard = self.discovery_restart_lock.lock().unwrap();
+        if let Some(discovery) = self.discovery.lock().unwrap().take() {
+            discovery.stop();
+        }
+        let want = self.enable_discovery.load(Ordering::SeqCst);
+        if want && !self.is_stopped() {
+            let host: Arc<dyn SyncHost> = unsafe { self.arc_self() };
+            let discovery = DiscoveryService::new();
+            match discovery.start(host) {
+                Ok(()) => {
+                    discovery.announce_now();
+                    *self.discovery.lock().unwrap() = Some(discovery);
+                }
+                Err(err) => self.log("WARNING", &format!("{reason}：重启发现服务失败：{err}")),
+            }
+        }
+    }
+
+    fn check_pinned_readonly(&self, device_id: &str, device_pub: &str) -> Result<(), String> {
+        let pubkey = device_pub.trim().to_lowercase();
+        if pubkey.is_empty() {
+            return Err("对端没有提供设备身份公钥".to_string());
+        }
+        let cfg = self.cfg.read().unwrap();
+        if let Some(pinned) = cfg.peer_keys.get(device_id) {
+            if !pinned.eq_ignore_ascii_case(&pubkey) {
+                return Err("身份公钥与已绑定记录不一致".to_string());
+            }
+        }
+        Ok(())
+    }
+
     fn apply_pair_secret(
         &self,
         secret: &str,
@@ -2477,32 +2524,35 @@ impl Orchestrator {
         peer_name: &str,
         device_pub: &str,
     ) -> Result<()> {
+        let pubkey = device_pub.trim().to_lowercase();
+        let bind_key = !peer_id.is_empty() && !pubkey.is_empty();
         {
+            // 口令与公钥绑定在同一次持锁内一起修改、只做一次落盘：失败整体回滚，
+            // 绝不出现“新口令已落盘生效、对端公钥却未绑定”的部分提交状态。
             let mut cfg = self.cfg.write().unwrap();
             let old_secret = cfg.cluster_secret.clone();
+            let old_key = if bind_key {
+                cfg.peer_keys.insert(peer_id.to_string(), pubkey.clone())
+            } else {
+                None
+            };
             cfg.cluster_secret = secret.to_string();
             if let Err(err) = cfg.save() {
                 cfg.cluster_secret = old_secret;
-                return Err(err);
-            }
-        }
-        let now = now_secs();
-        let pubkey = device_pub.trim().to_lowercase();
-        if !peer_id.is_empty() && !pubkey.is_empty() {
-            let mut cfg = self.cfg.write().unwrap();
-            let old = cfg.peer_keys.insert(peer_id.to_string(), pubkey.clone());
-            if let Err(err) = cfg.save() {
-                match old {
-                    Some(prev) => {
-                        cfg.peer_keys.insert(peer_id.to_string(), prev);
-                    }
-                    None => {
-                        cfg.peer_keys.remove(peer_id);
+                if bind_key {
+                    match old_key {
+                        Some(prev) => {
+                            cfg.peer_keys.insert(peer_id.to_string(), prev);
+                        }
+                        None => {
+                            cfg.peer_keys.remove(peer_id);
+                        }
                     }
                 }
                 return Err(err);
             }
         }
+        let now = now_secs();
         let default_port = self.cfg.read().unwrap().sync_port;
         let actual_port = if port > 0 { port } else { default_port };
         if !address.is_empty() && !peer_id.is_empty() {
@@ -2542,18 +2592,7 @@ impl Orchestrator {
             rt.last_seen = now;
         }
         if self.enable_discovery.load(Ordering::SeqCst) {
-            if let Some(discovery) = self.discovery.lock().unwrap().take() {
-                discovery.stop();
-            }
-            let host: Arc<dyn SyncHost> = unsafe { self.arc_self() };
-            let discovery = DiscoveryService::new();
-            match discovery.start(host) {
-                Ok(_) => {
-                    discovery.announce_now();
-                    *self.discovery.lock().unwrap() = Some(discovery);
-                }
-                Err(err) => self.log("WARNING", &format!("配对后重启发现服务失败：{err}")),
-            }
+            self.restart_discovery_service("配对成功后更新发现口令");
         }
         self.wake.notify();
         self.publish_peers(true);
@@ -2807,6 +2846,10 @@ impl Orchestrator {
                 .iter()
                 .position(|r| r.request_id == request_id)
                 .ok_or_else(|| anyhow!("配对请求不存在或已过期"))?;
+            // 在途确认（正等待对方回 pair_ack）期间禁止并发错码计数作废，防止请求已被作废但稍后 pair_ack 仍改口令。
+            if state.pair_inflight.contains(request_id) {
+                return Err(anyhow!("该配对请求正在确认中，请勿重复操作或输入其他验证码"));
+            }
             if !crate::protocol::constant_time_eq(code.trim(), &state.pair_requests[pos].sas) {
                 state.pair_requests[pos].attempts += 1;
                 let attempts = state.pair_requests[pos].attempts;
@@ -2851,7 +2894,14 @@ impl Orchestrator {
                     "配对码不正确，请核对对方屏幕上的 6 位数字（还可尝试 {left} 次）"
                 ));
             }
+            if !state.pair_inflight.insert(request_id.to_string()) {
+                return Err(anyhow!("该配对请求正在确认中，请勿重复点击"));
+            }
             state.pair_requests[pos].clone()
+        };
+        let _inflight_guard = PairInflightGuard {
+            state: &self.state,
+            id: request_id.to_string(),
         };
         if req.address.parse::<std::net::IpAddr>().is_err()
             || !(1..=65535).contains(&req.sync_port)
@@ -2910,6 +2960,10 @@ impl Orchestrator {
                 .iter()
                 .position(|r| r.request_id == request_id)
                 .ok_or_else(|| anyhow!("配对请求不存在或已过期"))?;
+            // 在途确认期间不能忽略删除请求：否则界面已显示忽略，但在途确认收到 pair_ack 后仍会改本机口令。
+            if state.pair_inflight.contains(request_id) {
+                return Err(anyhow!("该配对请求正在确认中，请稍候再试"));
+            }
             state.pair_requests.remove(pos)
         };
         let frame = pairing::build_reject(
@@ -3308,15 +3362,41 @@ impl Orchestrator {
                     cfg.ui_port,
                 )
             };
+            let prefer_gitee = self
+                .update_info
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|info| info.get("channel").and_then(|c| c.as_str()))
+                .map(|channel| channel.starts_with("gitee"))
+                .unwrap_or(false);
             self.job_set(
                 "正在查询安装包",
                 3.0,
-                "正在查询更新版本（GitHub 优先，Gitee 备用）",
+                if prefer_gitee {
+                    "正在通过 Gitee 国内镜像解析安装包"
+                } else {
+                    "正在查询更新版本（GitHub 优先，Gitee 备用）"
+                },
                 true,
                 "",
             );
             let exe_name = updater::current_exe_name();
-            let assets = updater::resolve_assets(&repo, &version, &exe_name)?;
+            let notify_host = self;
+            let resolve_notify = |msg: &str| {
+                let phase = msg
+                    .trim_start_matches("▸ ")
+                    .trim_start_matches("✓ ")
+                    .trim_start_matches("✗ ");
+                notify_host.job_note(phase, msg);
+            };
+            let assets = updater::resolve_assets_with_preference(
+                &repo,
+                &version,
+                &exe_name,
+                prefer_gitee,
+                Some(&resolve_notify),
+            )?;
             self.job_set(
                 "正在下载更新包",
                 5.0,
@@ -3606,6 +3686,31 @@ impl Orchestrator {
         self.update_job.lock().unwrap().clone().unwrap_or(Value::Null)
     }
 
+    /// 把上一次更新脚本写入 `apply-status.json` 的终态放进当前进程的 `update_job`，
+    /// 让重启后的界面（含服务模式经 API/浏览器访问时）真正展示结果与失败原因。
+    pub fn restore_last_update_result(&self, phase: &str, detail: &str, ok: bool) {
+        let title = if phase.is_empty() { "自动更新" } else { phase };
+        let details = if detail.is_empty() {
+            json!([])
+        } else {
+            json!([detail])
+        };
+        let job = json!({
+            "phase": format!("上次更新：{title}"),
+            "percent": 100.0,
+            "running": false,
+            "done": true,
+            "ok": ok,
+            "error": if ok { String::new() } else { detail.to_string() },
+            "detail": detail,
+            "details": details,
+            "restored_result": true,
+        });
+        *self.update_job.lock().unwrap() = Some(job.clone());
+        self.bus
+            .publish(json!({"type": "update_job", "job": job}));
+    }
+
     /// 只拷贝最近一次检查更新的结果。
     pub fn update_info_snapshot(&self) -> Value {
         self.update_info.lock().unwrap().clone().unwrap_or(json!({}))
@@ -3829,6 +3934,10 @@ impl SyncHost for Orchestrator {
             );
         }
         Ok(())
+    }
+
+    fn check_pinned_identity(&self, device_id: &str, device_pub: &str) -> Result<(), String> {
+        self.check_pinned_readonly(device_id, device_pub)
     }
 
     fn folder_session_active(&self, folder_id: &str) -> bool {
@@ -4159,9 +4268,14 @@ impl SyncHost for Orchestrator {
         let pinned_norm = pinned_pub.to_lowercase();
         let now = now_secs();
         let raw = address.or(Some(&peer.address)).unwrap_or("");
-        let (candidate, candidate_port) = match parse_peer_address(raw, peer.sync_port) {
-            Some((a, p)) => (a, if peer.sync_port > 0 { peer.sync_port } else { p }),
-            None => (raw.to_string(), peer.sync_port),
+        let sync_port = if (1..=65535).contains(&peer.sync_port) {
+            peer.sync_port
+        } else {
+            default_port
+        };
+        let (candidate, candidate_port) = match parse_peer_address(raw, sync_port) {
+            Some((a, p)) => (a, p),
+            None => (raw.to_string(), sync_port),
         };
         // 组播/广播发现只可能来自局域网；TCP 连接才按 manual_peers 判断是否为
         // 手动添加的远程地址。不能仅凭「IP 是否出现在 manual_peers」反推来源：
@@ -4199,10 +4313,19 @@ impl SyncHost for Orchestrator {
             let mut changed = !existed;
             // 已绑定公钥（peer_keys）与首次已记录公钥（TOFU）都不允许被未签名的发现包
             // 静默换掉：LS3 虽无签名，但绝不许把已知 device_id 的公钥覆盖成攻击者公钥。
-            let pubkey_conflict = pinned_norm.is_empty()
-                && !runtime.device_pub.is_empty()
-                && !incoming_pub.is_empty()
-                && !runtime.device_pub.eq_ignore_ascii_case(&incoming_pub);
+            // 「缺公钥即冲突」只针对免密明文发现包（LS3：from_discovery && !folders_known）；
+            // LS2 加密发现包已用群组口令 AEAD 认证且本来就不含 pub 字段，绝不能因缺 pub 误判冒充、
+            // 更不能吞掉它携带的 folders 列表更新或刷假安全告警。
+            let known_pub = if !pinned_norm.is_empty() {
+                pinned_norm.as_str()
+            } else {
+                runtime.device_pub.as_str()
+            };
+            let is_plain_discovery = peer.from_discovery && !peer.folders_known;
+            let pubkey_conflict = !known_pub.is_empty()
+                && ((!incoming_pub.is_empty()
+                    && !known_pub.eq_ignore_ascii_case(&incoming_pub))
+                    || (is_plain_discovery && incoming_pub.is_empty()));
             if pubkey_conflict {
                 runtime.last_seen = now;
                 (runtime.name.clone(), runtime.address.clone(), runtime.port, false, true)
@@ -4293,19 +4416,19 @@ impl SyncHost for Orchestrator {
             }
             return;
         }
-        let _ = self.store.upsert_peer(
-            &peer.device_id,
-            &name,
-            &address_text,
-            port,
-            None,
-        );
-        // 只有新对端/地址/文件夹发生变化时才叫醒扫描和拨号循环：
-        // 每次握手或发现广播都 notify 会把空闲退避重置成 0，扫描和拨号不停空转。
+        // 只有新对端/地址/文件夹/公钥发生变化时才写库、叫醒扫描拨号并节流广播视图：
+        // 否则每个心跳发现包都无条件写 SQLite 并 force 广播全量 peer 列表会造成无谓 IO 与 SSE 放大。
         if changed {
+            let _ = self.store.upsert_peer(
+                &peer.device_id,
+                &name,
+                &address_text,
+                port,
+                None,
+            );
             self.wake.notify();
+            self.publish_peers(false);
         }
-        self.publish_peers(true);
     }
 
     fn begin_session(&self, device_id: &str) -> bool {
@@ -4539,8 +4662,12 @@ impl SyncHost for Orchestrator {
 
     fn on_pair_accept(&self, frame: &Value, address: &str) -> bool {
         let request_id = get_str(frame, "request_id");
-        let sent = {
-            let state = self.state.lock().unwrap();
+        let (sent, inflight_guard) = {
+            let mut state = self.state.lock().unwrap();
+            let now = now_secs();
+            state
+                .sent_pair_requests
+                .retain(|r| now - r.created_at <= pairing::PAIR_REQUEST_TTL);
             let Some(sent) = state
                 .sent_pair_requests
                 .iter()
@@ -4549,8 +4676,18 @@ impl SyncHost for Orchestrator {
             else {
                 return false;
             };
-            sent
+            if !state.pair_inflight.insert(request_id.to_string()) {
+                return false;
+            }
+            (
+                sent,
+                PairInflightGuard {
+                    state: &self.state,
+                    id: request_id.to_string(),
+                },
+            )
         };
+        let _ = &inflight_guard;
         let local_id = self.cfg.read().unwrap().device_id.clone();
         // 验签公钥只用发起时存入 SentPair 的快照公钥（sent.device_pub），
         // 绝不重读可被广播/会话改写的 state.peers.device_pub，也绝不回退帧内 pub。
@@ -4605,7 +4742,11 @@ impl SyncHost for Orchestrator {
     fn on_pair_reject(&self, frame: &Value, _address: &str) -> bool {
         let request_id = get_str(frame, "request_id");
         let sent = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            let now = now_secs();
+            state
+                .sent_pair_requests
+                .retain(|r| now - r.created_at <= pairing::PAIR_REQUEST_TTL);
             state
                 .sent_pair_requests
                 .iter()
@@ -5597,4 +5738,200 @@ mod tests {
         drop(host);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn new_test_host(name: &str) -> (PathBuf, Arc<Orchestrator>) {
+        let dir = crate::testutil::test_dir(name);
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut cfg = Config::new(data.clone());
+        cfg.ensure_identity();
+        cfg.save().unwrap();
+        let host = Orchestrator::new(cfg, "test", false, Some(false), 5.0).unwrap();
+        (dir, host)
+    }
+
+    #[test]
+    fn expired_sent_pair_is_ignored_and_pruned() {
+        let (dir, host) = new_test_host("sent-pair-ttl");
+        let old_id = "expired-req-1".to_string();
+        host.state.lock().unwrap().sent_pair_requests.push(SentPair {
+            request_id: old_id.clone(),
+            device_id: "peer-old".into(),
+            device_name: "旧对端".into(),
+            created_at: now_secs() - pairing::PAIR_REQUEST_TTL - 60.0,
+            address: "127.0.0.1".into(),
+            port: 18788,
+            device_pub: "ab".repeat(32),
+            request_hash: "00".repeat(32),
+            sas: "123456".into(),
+        });
+        // 视图已隐藏过期请求；状态消费同样必须忽略并清理它。
+        let frame = json!({"type": pairing::PAIR_REJECT, "request_id": old_id});
+        assert!(!host.on_pair_reject(&frame, "127.0.0.1"));
+        assert!(host.state.lock().unwrap().sent_pair_requests.is_empty(), "过期条目应被顺手清掉");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_inflight_guard_blocks_duplicate_and_releases() {
+        let (dir, host) = new_test_host("pair-inflight");
+        let state = &host.state;
+        assert!(state.lock().unwrap().pair_inflight.insert("req-x".to_string()));
+        assert!(
+            !state.lock().unwrap().pair_inflight.insert("req-x".to_string()),
+            "同一 request_id 已在确认中时第二次占位必须失败"
+        );
+        // 模拟第一条路径提前返回 Err：守卫 Drop 释放占位，后续重试仍可占位。
+        {
+            let _g1 = PairInflightGuard { state, id: "req-x".to_string() };
+        }
+        assert!(state.lock().unwrap().pair_inflight.is_empty(), "守卫释放必须移除占位");
+        assert!(state.lock().unwrap().pair_inflight.insert("req-x".to_string()), "失败后允许重试");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn apply_pair_secret_rolls_back_secret_and_key_together_on_save_failure() {
+        let (dir, host) = new_test_host("pair-atomic-rollback");
+        let old_secret = host.cfg.read().unwrap().cluster_secret.clone();
+        let path = host.cfg.read().unwrap().config_path();
+        let mut perm = std::fs::metadata(&path).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&path, perm).unwrap();
+
+        let res = host.apply_pair_secret("brand-new-secret", "peer-new", "127.0.0.1", 18788, "新设备", "AABBCC");
+        // 恢复权限便于清理（无论断言是否触发）。
+        let mut perm2 = std::fs::metadata(&path).unwrap().permissions();
+        perm2.set_readonly(false);
+        let _ = std::fs::set_permissions(&path, perm2);
+
+        assert!(res.is_err(), "config.json 只读导致保存失败时必须返回 Err");
+        let cfg = host.cfg.read().unwrap();
+        assert_eq!(cfg.cluster_secret, old_secret, "保存失败必须回滚内存 cluster_secret");
+        assert!(!cfg.peer_keys.contains_key("peer-new"), "保存失败必须回滚内存 peer_keys");
+        drop(cfg);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_manual_peer_clears_alt_address_and_portless_entry() {
+        let (dir, host) = new_test_host("remove-manual-alt");
+        {
+            let mut cfg = host.cfg.write().unwrap();
+            cfg.sync_port = 8788;
+            cfg.manual_peers = vec!["10.26.0.5:8788".to_string()];
+            cfg.save().unwrap();
+        }
+        {
+            let mut state = host.state.lock().unwrap();
+            state.peers.insert("p1".to_string(), PeerRuntime {
+                device_id: "p1".into(),
+                name: "混合对端".into(),
+                device_pub: String::new(),
+                address: "192.168.1.20".into(),
+                port: 8788,
+                address_source: AddrSource::Discovery,
+                alt_address: "10.26.0.5".into(),
+                alt_port: 8788,
+                alt_source: AddrSource::Manual,
+                folders: Vec::new(),
+                last_seen: now_secs(),
+                connected_at: 0.0,
+                handshake_at: now_secs(),
+                protocol: crate::protocol::PROTOCOL_VERSION,
+            });
+        }
+        // 用户不带端口删除手动地址，也要清掉库存带端口的 manual_peers 与 rt.alt_address。
+        let peers = host.remove_manual_peer("10.26.0.5").unwrap();
+        assert!(peers.is_empty(), "manual_peers 中对应条目必须被移除：{peers:?}");
+        let state = host.state.lock().unwrap();
+        let rt = state.peers.get("p1").expect("手动备用地址移除不应误删整个对端");
+        assert_eq!(rt.alt_address, "");
+        assert_eq!(rt.address, "192.168.1.20");
+        drop(state);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn fix_ls2_encrypted_discovery_updates_folders_without_conflict() {
+        let (dir, host) = new_test_host("fix-ls2");
+        let priv1 = crate::device_key::generate_private_hex().unwrap();
+        let pub1 = crate::device_key::public_hex_from_private(&priv1).unwrap();
+        host.cfg.write().unwrap().peer_keys.insert("peer-ls2-ok".into(), pub1.clone());
+        let peer = "peer-ls2-ok";
+        host.note_peer(&PeerInfo {
+            device_id: peer.into(), device_name: "旧名字".into(), device_pub: pub1.clone(),
+            address: "192.168.1.10".into(), sync_port: 18788, folders: vec!["f1".into()],
+            digests: HashMap::new(), bucket_digests: HashMap::new(),
+            protocol: crate::protocol::PROTOCOL_VERSION, from_discovery: true, folders_known: false,
+        }, Some("192.168.1.10"));
+        host.state.lock().unwrap().peers.get_mut(peer).unwrap().folders = vec!["f1".into()];
+
+        host.note_peer(&PeerInfo {
+            device_id: peer.into(), device_name: "新名字".into(), device_pub: String::new(),
+            address: "192.168.1.11".into(), sync_port: 18790, folders: vec!["f2-new".into()],
+            digests: HashMap::new(), bucket_digests: HashMap::new(),
+            protocol: crate::protocol::PROTOCOL_VERSION, from_discovery: true, folders_known: true,
+        }, Some("192.168.1.11"));
+        {
+            let st = host.state.lock().unwrap();
+            let rt = st.peers.get(peer).unwrap();
+            assert_eq!(rt.folders, vec!["f2-new".to_string()], "LS2 携带的 folders 更新必须生效");
+            assert_eq!(rt.name, "新名字");
+            assert_eq!(rt.device_pub, pub1, "LS2 不含 pub 不得把已绑定公钥清空或覆盖");
+        }
+        // 对照：LS3 明文缺公钥包仍受防护拦截。
+        host.note_peer(&PeerInfo {
+            device_id: peer.into(), device_name: "攻击者改名".into(), device_pub: String::new(),
+            address: "192.168.1.99".into(), sync_port: 9999, folders: Vec::new(),
+            digests: HashMap::new(), bucket_digests: HashMap::new(),
+            protocol: crate::protocol::PROTOCOL_VERSION, from_discovery: true, folders_known: false,
+        }, Some("192.168.1.99"));
+        {
+            let st = host.state.lock().unwrap();
+            let rt = st.peers.get(peer).unwrap();
+            assert_eq!(rt.name, "新名字", "LS3 明文缺公钥包不得改写已记录设备名称");
+            assert_eq!(rt.port, 18790, "LS3 明文缺公钥包不得改写端口");
+        }
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fix_pair_inflight_blocks_reject_and_wrong_code_during_inflight() {
+        let (dir, host) = new_test_host("fix-inflight");
+        let mk = |req_id: &str, attempts: u32| {
+            let port = crate::util::free_tcp_port().unwrap() as i64;
+            pairing::PairRequest {
+                request_id: req_id.into(), device_id: "peer-x".into(), device_name: "X".into(),
+                secret: "s".into(), created_at: now_secs(), address: "127.0.0.1".into(),
+                sync_port: port, device_pub: "ab".repeat(32), request_hash: "00".repeat(32),
+                sas: "123456".into(), attempts,
+            }
+        };
+        host.state.lock().unwrap().pair_requests.push(mk("in-r1", 0));
+        host.state.lock().unwrap().pair_inflight.insert("in-r1".into());
+        assert!(host.reject_pair("in-r1").is_err(), "在途确认期间忽略必须拒绝");
+        assert!(host.state.lock().unwrap().pair_requests.iter().any(|r| r.request_id == "in-r1"));
+        assert!(host.accept_pair("in-r1", "123456").is_err());
+        assert!(host.state.lock().unwrap().pair_requests.iter().any(|r| r.request_id == "in-r1"));
+        host.state.lock().unwrap().pair_requests.push(mk("in-r2", pairing::PAIR_CODE_MAX_ATTEMPTS - 1));
+        host.state.lock().unwrap().pair_inflight.insert("in-r2".into());
+        assert!(host.accept_pair("in-r2", "000000").is_err());
+        {
+            let st = host.state.lock().unwrap();
+            let r = st.pair_requests.iter().find(|r| r.request_id == "in-r2").unwrap();
+            assert_eq!(r.attempts, pairing::PAIR_CODE_MAX_ATTEMPTS - 1, "在途期间错码不得累加作废");
+        }
+        host.state.lock().unwrap().pair_inflight.remove("in-r1");
+        assert!(host.reject_pair("in-r1").is_ok(), "确认结束释放后正常忽略应恢复可用");
+        assert!(!host.state.lock().unwrap().pair_requests.iter().any(|r| r.request_id == "in-r1"));
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

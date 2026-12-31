@@ -276,103 +276,154 @@ fn walk(
     cached_rows: &HashMap<String, FileRecord>,
     state: &mut WalkState,
 ) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(anyhow!("扫描已取消"));
-    }
-    let dir_path = if rel_dir.is_empty() {
+    // 显式栈迭代遍历，不用递归：极深目录树（本地解压或异常对端）不会撑爆线程栈。
+    // 栈底是根目录；子目录按名字反序压栈，弹出顺序仍是名字升序。
+    let root_rel = rel_dir.to_string();
+    let root_path = if root_rel.is_empty() {
         root.to_path_buf()
     } else {
-        root.join(rel_dir)
+        root.join(&root_rel)
     };
-    let entries = match std::fs::read_dir(&dir_path) {
-        Ok(entries) => entries,
-        Err(err) => {
-            // 读不到的目录整棵子树都不能当作“已删除”。
-            // 根目录读不到必须记入 errors，界面和日志才能显示错误而不是空清单。
-            if rel_dir.is_empty() {
-                state
-                    .errors
-                    .push((String::new(), format!("无法读取共享文件夹根目录: {err}")));
-            }
-            state.unreadable.insert(rel_dir.to_string());
-            return Ok(());
+    let mut stack: Vec<(String, PathBuf)> = vec![(root_rel, root_path)];
+    while let Some((rel_dir, dir_path)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("扫描已取消"));
         }
-    };
-    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
+        let entries = match std::fs::read_dir(&dir_path) {
+            Ok(entries) => entries,
             Err(err) => {
-                state.unreadable.insert(rel_dir.to_string());
-                state.errors.push((rel_dir.to_string(), err.to_string()));
+                // 读不到的目录整棵子树都不能当作“已删除”。
+                // 根目录读不到必须记入 errors，界面和日志才能显示错误而不是空清单。
+                if rel_dir.is_empty() {
+                    state
+                        .errors
+                        .push((String::new(), format!("无法读取共享文件夹根目录: {err}")));
+                }
+                state.unreadable.insert(rel_dir.clone());
                 continue;
             }
         };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let rel = if rel_dir.is_empty() {
-            name.clone()
-        } else {
-            format!("{rel_dir}/{name}")
-        };
-        let path = entry.path();
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) => {
-                state.unreadable.insert(rel.clone());
-                state.errors.push((rel, err.to_string()));
-                continue;
-            }
-        };
-        let file_type = meta.file_type();
-        if file_type.is_symlink() {
-            state.excluded.insert(rel);
-            state.skipped_symlinks += 1;
-            continue;
-        }
-        if file_type.is_dir() {
-            if matcher.ignored_dir(&name, &rel) {
-                state.excluded.insert(rel);
+        let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    state.unreadable.insert(rel_dir.clone());
+                    state.errors.push((rel_dir.clone(), err.to_string()));
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel_dir.is_empty() {
+                name.clone()
             } else {
-                // v2：记录可读目录本身与 mtime，供对端创建空目录/传播目录删除。
-                state.dirs.insert(rel.clone(), mtime_ns(&meta));
-                dirs.push((name, path));
+                format!("{rel_dir}/{name}")
+            };
+            let path = entry.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    state.unreadable.insert(rel.clone());
+                    state.errors.push((rel, err.to_string()));
+                    continue;
+                }
+            };
+            let file_type = meta.file_type();
+            // 除了符号链接，Windows 目录联接（junction）等重解析点的 file_type().is_symlink()
+            // 也是 false：必须按 FILE_ATTRIBUTE_REPARSE_POINT 一并跳过，否则会把共享目录外的
+            // 内容当普通子目录同步出去；自指联接还会形成 loop/loop/... 无限递归。
+            // 例外：OneDrive 等「文件随选」云占位文件（普通文件 + RECALL 标志）不是链接，
+            // 应当正常同步（哈希时触发系统按需下载），不能一刀切当链接跳过导致云端文件静默不同步。
+            if file_type.is_symlink() || (is_reparse_point(&meta) && !is_cloud_placeholder(&meta)) {
+                state.excluded.insert(rel);
+                state.skipped_symlinks += 1;
+                continue;
             }
-            continue;
-        }
-        if !file_type.is_file() {
-            state.excluded.insert(rel);
-            continue;
-        }
-        let size = meta.len() as i64;
-        let mtime = mtime_ns(&meta);
-        if matcher.ignored_file(&name, &rel, size as u64) {
-            if matcher.max_bytes() > 0 && size as u64 > matcher.max_bytes() {
-                state.skipped_large += 1;
+            if file_type.is_dir() {
+                if matcher.ignored_dir(&name, &rel) {
+                    state.excluded.insert(rel);
+                } else {
+                    // v2：记录可读目录本身与 mtime，供对端创建空目录/传播目录删除。
+                    state.dirs.insert(rel.clone(), mtime_ns(&meta));
+                    let child_rel = if rel_dir.is_empty() {
+                        name
+                    } else {
+                        format!("{rel_dir}/{name}")
+                    };
+                    dirs.push((child_rel, path));
+                }
+                continue;
             }
-            state.excluded.insert(rel);
-            continue;
+            if !file_type.is_file() {
+                state.excluded.insert(rel);
+                continue;
+            }
+            let size = meta.len() as i64;
+            let mtime = mtime_ns(&meta);
+            if matcher.ignored_file(&name, &rel, size as u64) {
+                if matcher.max_bytes() > 0 && size as u64 > matcher.max_bytes() {
+                    state.skipped_large += 1;
+                }
+                state.excluded.insert(rel);
+                continue;
+            }
+            let cached = cached_rows
+                .get(&rel)
+                .filter(|row| row.size == size && row.mtime_ns == mtime)
+                .map(|row| row.hash.clone());
+            state.candidates.push(Candidate {
+                relpath: rel,
+                size,
+                mtime_ns: mtime,
+                cached,
+            });
         }
-        let cached = cached_rows
-            .get(&rel)
-            .filter(|row| row.size == size && row.mtime_ns == mtime)
-            .map(|row| row.hash.clone());
-        state.candidates.push(Candidate {
-            relpath: rel,
-            size,
-            mtime_ns: mtime,
-            cached,
-        });
-    }
-    dirs.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, _path) in dirs {
-        let child_rel = if rel_dir.is_empty() {
-            name
-        } else {
-            format!("{rel_dir}/{name}")
-        };
-        walk(root, &child_rel, matcher, cancel, cached_rows, state)?;
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for item in dirs.into_iter().rev() {
+            stack.push(item);
+        }
     }
     Ok(())
+}
+
+/// 纯逻辑判定是否为云按需占位文件（普通文件、非链接，且带微软公开 RECALL 属性位）。
+/// OneDrive Files On-Demand 云端占位文件同时带 0x0400 重解析属性与下面的 RECALL 位；
+/// 而目录联接/挂载点即使属性位相似也因是目录被排除，绝不穿透遍历目录外内容。
+fn cloud_placeholder_attrs(is_file: bool, is_symlink: bool, attrs: u32) -> bool {
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    is_file
+        && !is_symlink
+        && (attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0
+}
+
+pub(crate) fn is_cloud_placeholder(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let ft = meta.file_type();
+        cloud_placeholder_attrs(ft.is_file(), ft.is_symlink(), meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// 是否为重解析点（符号链接、junction、卷挂载点等）。Windows 上 junction 的
+/// `FileType::is_symlink()` 为 false，但 `FILE_ATTRIBUTE_REPARSE_POINT`（0x400）一定置位。
+pub(crate) fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 pub fn manifest_as_records(manifest: &BTreeMap<String, FileEntry>) -> Vec<FileRecord> {
@@ -565,4 +616,72 @@ mod tests {
         assert!(result.dirs.contains_key("keep"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn junction_reparse_points_are_excluded_not_followed() {
+        let (dir, shared, store, folder) = setup("scanner-junction");
+        std::fs::write(shared.join("a.txt"), b"aaa").unwrap();
+        // 外部目录（共享范围外）：不能被 junction 带进同步清单。
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        let jlink = shared.join("jlink");
+        let loop_link = shared.join("loop");
+        let ok1 = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&jlink)
+            .arg(&outside)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let ok2 = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&loop_link)
+            .arg(&shared)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !(ok1 && ok2) {
+            // 极少数不支持创建 junction 的文件系统（如 FAT32）跳过。
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let matcher = IgnoreMatcher::new(&[], 0);
+        let cancel = AtomicBool::new(false);
+        let result = scan_folder(&store, &folder, &matcher, &cancel, 2, None).unwrap();
+        assert!(result.manifest.contains_key("a.txt"));
+        assert!(result.excluded.contains("jlink"));
+        assert!(result.excluded.contains("loop"));
+        assert!(!result.dirs.contains_key("jlink"));
+        assert!(!result.dirs.contains_key("loop"));
+        assert!(result.missing.is_empty(), "跳过 junction 不应产生缺失墓碑");
+        assert!(
+            result.manifest.keys().all(|k| !k.starts_with("jlink/")
+                && !k.starts_with("loop/")),
+            "junction 指向的共享外文件不能被同步"
+        );
+        // 用 remove_dir 只摘除 junction 本身，不碰目标目录内容。
+        assert!(std::fs::remove_dir(&jlink).is_ok());
+        assert!(std::fs::remove_dir(&loop_link).is_ok());
+        assert!(outside.join("secret.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn fix_cloud_placeholder_attrs_exempts_only_cloud_files() {
+        const REPARSE: u32 = 0x0400;
+        const RECALL_DATA: u32 = 0x0040_0000;
+        const RECALL_OPEN: u32 = 0x0004_0000;
+        assert!(cloud_placeholder_attrs(true, false, REPARSE | RECALL_DATA));
+        assert!(cloud_placeholder_attrs(true, false, REPARSE | RECALL_OPEN));
+        assert!(!cloud_placeholder_attrs(false, false, REPARSE | RECALL_DATA), "junction 目录绝不豁免");
+        assert!(!cloud_placeholder_attrs(true, true, REPARSE | RECALL_DATA), "符号链接绝不豁免");
+        assert!(!cloud_placeholder_attrs(true, false, REPARSE), "无 recall 标志的普通重解析文件仍跳过");
+    }
+
 }

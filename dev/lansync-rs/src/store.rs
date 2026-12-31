@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS tombstones (
     relpath       TEXT NOT NULL,
     deleted_at_ns INTEGER NOT NULL,
     last_hash     TEXT NOT NULL,
+    size          INTEGER NOT NULL DEFAULT -1,
     PRIMARY KEY (folder_id, relpath)
 );
 
@@ -131,6 +132,8 @@ pub struct Tombstone {
     pub relpath: String,
     pub deleted_at_ns: i64,
     pub last_hash: String,
+    /// 删除前最后已知文件大小；旧库历史墓碑未知时为 -1。不进入线上 3 元素墓碑协议格式。
+    pub size: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -211,6 +214,7 @@ impl Store {
             path: path.to_path_buf(),
         };
         store.migrate_peer_sync_port()?;
+        store.migrate_tombstone_size()?;
         store.migrate_base_per_peer()?;
         Ok(store)
     }
@@ -228,6 +232,23 @@ impl Store {
         };
         if !columns.iter().any(|name| name == "sync_port") {
             db.exec("ALTER TABLE peers ADD COLUMN sync_port INTEGER NOT NULL DEFAULT 0")?;
+        }
+        Ok(())
+    }
+
+    /// 墓碑记录删除前文件大小（旧库历史墓碑为 -1 表示未知），供 P0-23 超限墓碑过滤。
+    fn migrate_tombstone_size(&self) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let columns = {
+            let mut stmt = db.prepare("PRAGMA table_info(tombstones)")?;
+            let mut names = Vec::new();
+            while stmt.step()? {
+                names.push(stmt.column_string(1));
+            }
+            names
+        };
+        if !columns.iter().any(|name| name == "size") {
+            db.exec("ALTER TABLE tombstones ADD COLUMN size INTEGER NOT NULL DEFAULT -1")?;
         }
         Ok(())
     }
@@ -432,25 +453,29 @@ impl Store {
 
     pub fn forget_folder(&self, folder_id: &str) -> Result<()> {
         let db = self.lock();
-        for table in [
-            "files",
-            "tombstones",
-            "conflicts",
-            "history",
-            "base",
-            "dirs",
-            "dir_tombstones",
-            "revived",
-            "push_skips",
-        ] {
-            let mut stmt = db.prepare(&format!("DELETE FROM {table} WHERE folder_id=?"))?;
-            stmt.bind_all(&[Value::Text(folder_id.to_string())])?;
+        db.exec("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            for table in [
+                "files",
+                "tombstones",
+                "conflicts",
+                "history",
+                "base",
+                "dirs",
+                "dir_tombstones",
+                "revived",
+                "push_skips",
+            ] {
+                let mut stmt = db.prepare(&format!("DELETE FROM {table} WHERE folder_id=?"))?;
+                stmt.bind_all(&[Value::Text(folder_id.to_string())])?;
+                stmt.step()?;
+            }
+            let mut stmt = db.prepare("DELETE FROM meta WHERE key=?")?;
+            stmt.bind_all(&[Value::Text(format!("last_sync:{folder_id}"))])?;
             stmt.step()?;
-        }
-        let mut stmt = db.prepare("DELETE FROM meta WHERE key=?")?;
-        stmt.bind_all(&[Value::Text(format!("last_sync:{folder_id}"))])?;
-        stmt.step()?;
-        Ok(())
+            Ok(())
+        })();
+        commit_or_rollback(&db, result)
     }
 
     // ------------------------------------------------------------------ 目录台账
@@ -570,17 +595,20 @@ impl Store {
         // 让后续同步误判该文件仍在磁盘而被复活，或造成状态不一致。
         db.exec("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<()> {
+            // 在删 files 台账行之前同事务从 files 带出删除前 size；台账无该文件时记 -1（未知）。
             let mut stmt = db.prepare(
-                "INSERT INTO tombstones(folder_id, relpath, deleted_at_ns, last_hash)
-                 VALUES(?,?,?,?)
+                "INSERT INTO tombstones(folder_id, relpath, deleted_at_ns, last_hash, size)
+                 VALUES(?,?,?, ?, COALESCE((SELECT size FROM files WHERE folder_id=? AND relpath=?), -1))
                  ON CONFLICT(folder_id, relpath) DO UPDATE SET
-                   deleted_at_ns=excluded.deleted_at_ns, last_hash=excluded.last_hash",
+                   deleted_at_ns=excluded.deleted_at_ns, last_hash=excluded.last_hash, size=excluded.size",
             )?;
             stmt.bind_all(&[
                 Value::Text(folder_id.to_string()),
                 Value::Text(relpath.to_string()),
                 Value::Integer(deleted_at_ns.unwrap_or_else(now_ns)),
                 Value::Text(last_hash.to_string()),
+                Value::Text(folder_id.to_string()),
+                Value::Text(relpath.to_string()),
             ])?;
             stmt.step()?;
             drop(stmt);
@@ -765,7 +793,7 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
     pub fn get_tombstone(&self, folder_id: &str, relpath: &str) -> Result<Option<Tombstone>> {
         let db = self.lock();
         let mut stmt = db.prepare(
-            "SELECT relpath, deleted_at_ns, last_hash FROM tombstones
+            "SELECT relpath, deleted_at_ns, last_hash, size FROM tombstones
              WHERE folder_id=? AND relpath=?",
         )?;
         stmt.bind_all(&[
@@ -777,6 +805,7 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
                 relpath: stmt.column_string(0),
                 deleted_at_ns: stmt.column_i64(1),
                 last_hash: stmt.column_string(2),
+                size: stmt.column_i64(3),
             }))
         } else {
             Ok(None)
@@ -786,7 +815,7 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
     pub fn list_tombstones(&self, folder_id: &str) -> Result<HashMap<String, Tombstone>> {
         let db = self.lock();
         let mut stmt = db.prepare(
-            "SELECT relpath, deleted_at_ns, last_hash FROM tombstones WHERE folder_id=?",
+            "SELECT relpath, deleted_at_ns, last_hash, size FROM tombstones WHERE folder_id=?",
         )?;
         stmt.bind_all(&[Value::Text(folder_id.to_string())])?;
         let mut out = HashMap::new();
@@ -798,6 +827,7 @@ pub fn folder_digest(&self, folder_id: &str) -> Result<String> {
                     relpath,
                     deleted_at_ns: stmt.column_i64(1),
                     last_hash: stmt.column_string(2),
+                    size: stmt.column_i64(3),
                 },
             );
         }
@@ -1769,4 +1799,25 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+
+    #[test]
+    fn fix_tombstone_records_size_for_max_bytes_filter() {
+        let (dir, store) = temp_store("store-tomb-size");
+        let big = 200 * 1024 * 1024;
+        store.upsert_file("f", "big.bin", big, 12345, "hash200").unwrap();
+        store.add_tombstone("f", "big.bin", "hash200", None).unwrap();
+        let tomb = store.get_tombstone("f", "big.bin").unwrap().unwrap();
+        assert_eq!(tomb.size, big, "墓碑应继承 files 台账里的删除前大小");
+        assert_eq!(store.list_tombstones("f").unwrap().get("big.bin").unwrap().size, big);
+        let matcher = crate::ignore::IgnoreMatcher::new(&[], 100);
+        assert!(!matcher.ignored_path("big.bin", 0), "size=0 会绕过超限判断（调用方必须传真实 size）");
+        assert!(matcher.ignored_path("big.bin", tomb.size as u64), "用墓碑真实大小后超限过滤必须命中");
+
+        store.add_tombstone("f", "unknown.txt", "h", None).unwrap();
+        assert_eq!(store.get_tombstone("f", "unknown.txt").unwrap().unwrap().size, -1, "台账无记录时 size=-1 回退不误伤");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

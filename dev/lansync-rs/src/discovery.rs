@@ -150,22 +150,24 @@ impl DiscoveryService {
                     match udp.recv_from(&mut buf) {
                         Ok((size, addr)) => {
                             let data = &buf[..size];
-                            let replay = packet_nonce(data).is_some_and(|nonce| {
-                                let now2 = now_secs();
+                            let nonce_opt = packet_nonce(data);
+                            // 先只读查重（不插入）：只有合法解析通过的报文才记入 seen_nonces。
+                            // 否则局域网内任何人发 31 字节伪造包就能免口令灌满 nonce 表并触发持续清理排序。
+                            let replay = nonce_opt.is_some_and(|nonce| {
                                 match seen_nonces.get(&nonce) {
-                                    Some((first_ip, at)) if now2 - *at <= 330.0 => {
-                                        *first_ip != addr.ip()
+                                    Some((first_ip, at)) => {
+                                        now_secs() - *at <= 330.0 && *first_ip != addr.ip()
                                     }
-                                    _ => {
-                                        seen_nonces.insert(nonce, (addr.ip(), now2));
-                                        false
-                                    }
+                                    None => false,
                                 }
                             });
                             if !replay {
                                 if let Some((device_id, peer)) =
                                     parse_announce(data, &addr, &host_for_thread)
                                 {
+                                    if let Some(nonce) = nonce_opt {
+                                        seen_nonces.entry(nonce).or_insert((addr.ip(), now_secs()));
+                                    }
                                     host_for_thread.note_peer(&peer, Some(&addr.ip().to_string()));
                                     let now2 = now_secs();
                                     let due = replied
@@ -196,9 +198,15 @@ impl DiscoveryService {
                                 let now2 = now_secs();
                                 seen_nonces.retain(|_, (_, at)| now2 - *at <= 330.0);
                             }
+                            if seen_nonces.len() > 8192 {
+                                // TTL 内仍有大量随机 nonce 时硬截断防内存膨胀：触发线 8192、回缩目标 6144，
+                                // 留出 2048 个余量，避免停在 8193 边界每来一个包就全量排序一次。
+                                cap_by_age(&mut seen_nonces, 6144, |(_, at)| *at);
+                            }
                             if replied.len() > 256 {
                                 let now2 = now_secs();
                                 replied.retain(|_, at| now2 - *at <= 3600.0);
+                                cap_by_age(&mut replied, 2048, |at| *at);
                             }
                         }
                         Err(err)
@@ -236,6 +244,51 @@ impl Default for DiscoveryService {
     fn default() -> Self {
         Self::new()
     }
+}
+
+impl Drop for DiscoveryService {
+    fn drop(&mut self) {
+        // 兜底：即使调用方忘记显式 stop 就被覆盖/释放（如并发重启竞态），
+        // 也必须置停止位并回收线程，绝不留下永久持有 UDP 端口的孤儿线程。
+        self.stop();
+    }
+}
+
+fn cap_by_age<K: std::hash::Hash + Eq + Clone, V, F: Fn(&V) -> f64>(
+    map: &mut HashMap<K, V>,
+    max: usize,
+    ts_of: F,
+) {
+    if map.len() <= max {
+        return;
+    }
+    let mut items: Vec<(K, f64)> = map.iter().map(|(k, v)| (k.clone(), ts_of(v))).collect();
+    items.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let remove_n = map.len() - max;
+    for (k, _) in items.into_iter().take(remove_n) {
+        map.remove(&k);
+    }
+}
+
+/// 校验发现报文的身份与端口字段，返回 (device_id, 合法端口)；异常字段直接丢包。
+fn validated_identity(info: &Value, local_id: &str, default_port: i64) -> Option<(String, i64)> {
+    let device_id = get_str(info, "device_id");
+    if device_id.is_empty()
+        || device_id.len() > 64
+        || device_id == local_id
+        || device_id.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let sync_port = match info.get("port").and_then(|v| v.as_i64()) {
+        Some(p) if (1..=65535).contains(&p) => p,
+        Some(_) => return None,
+        None => default_port,
+    };
+    if !(1..=65535).contains(&sync_port) {
+        return None;
+    }
+    Some((device_id, sync_port))
 }
 
 fn discovery_key(secret: &str) -> [u8; 32] {
@@ -379,27 +432,14 @@ fn parse_announce(
     if !ts_is_fresh(&info, now_secs()) {
         return None;
     }
-    let device_id = get_str(&info, "device_id");
-    if device_id.is_empty() || device_id == cfg.device_id {
-        return None;
-    }
+    let (device_id, sync_port) = validated_identity(&info, &cfg.device_id, cfg.sync_port)?;
     let peer = PeerInfo {
         device_id: device_id.clone(),
-        device_name: {
-            let name = get_str(&info, "device_name");
-            if name.is_empty() {
-                "peer".to_string()
-            } else {
-                name
-            }
-        },
+        device_name: crate::protocol::clean_remote_text(&get_str(&info, "device_name"), "peer", 64),
         // LS3 携带的公钥供配对请求验签；真正身份绑定仍在 TCP 握手签名校验后完成。
         device_pub: get_str(&info, "pub").to_lowercase(),
         address: addr.ip().to_string(),
-        sync_port: info
-            .get("port")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(cfg.sync_port),
+        sync_port,
         folders: get_string_list(&info, "folders"),
         digests: HashMap::new(),
         bucket_digests: HashMap::new(),
@@ -498,4 +538,43 @@ mod tests {
         assert!(open_plain_announce(&packet[..10]).is_none(), "截断报文不应崩溃");
         assert!(open_plain_announce(&serde_json::to_vec(&info).unwrap()).is_none());
     }
+
+    #[test]
+    fn announce_field_bounds_and_map_caps() {
+        let mut info = json!({"device_id": "peer-1", "port": 18788});
+        assert_eq!(validated_identity(&info, "local", 18788), Some(("peer-1".to_string(), 18788)));
+        info["port"] = json!(0);
+        assert!(validated_identity(&info, "local", 18788).is_none(), "端口 0 必须拒绝");
+        info["port"] = json!(70000);
+        assert!(validated_identity(&info, "local", 18788).is_none(), "超过 65535 的端口必须拒绝");
+        info["port"] = json!(18788);
+        info["device_id"] = json!("x".repeat(65));
+        assert!(validated_identity(&info, "local", 18788).is_none(), "超长 device_id 必须拒绝");
+        info["device_id"] = json!("local");
+        assert!(validated_identity(&info, "local", 18788).is_none(), "本机 device_id 必须忽略");
+
+        let mut m: HashMap<u32, f64> = (0..100).map(|i| (i, i as f64)).collect();
+        cap_by_age(&mut m, 20, |v| *v);
+        assert_eq!(m.len(), 20);
+        assert!(m.contains_key(&99) && !m.contains_key(&0), "应保留最新条目、淘汰最旧条目");
+    }
+
+
+    #[test]
+    fn fix_cap_by_age_leaves_headroom_to_avoid_per_packet_sort() {
+        // 模拟发现循环的「触发阈值 8192 / 回缩目标 6144」调用规则：连续注入 20000 个新 nonce，
+        // 全排序截断次数应约等于 (20000 - 8192) / 2048 ≈ 6 次，而不是旧实现的 11808 次。
+        let mut sim: std::collections::HashMap<u64, f64> = (0..8192u64).map(|i| (i, i as f64)).collect();
+        let mut trims = 0usize;
+        for k in 10000u64..30000u64 {
+            sim.insert(k, k as f64);
+            if sim.len() > 8192 {
+                cap_by_age(&mut sim, 6144, |v| *v);
+                trims += 1;
+            }
+            assert!(sim.len() <= 8192, "任何时刻容量不得突破硬上限 8192");
+        }
+        assert!(trims <= 12, "20000 次注入只应触发约 6 次排序（留 2048 余量），实际 {trims} 次");
+    }
+
 }

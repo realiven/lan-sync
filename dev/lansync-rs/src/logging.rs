@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 const BACKUPS: usize = 3;
+/// panic.log / bootstrap.log 兜底日志的单文件上限（各自最多 2MB + 1 份 .old）。
+const AUX_MAX_BYTES: u64 = 2 * 1024 * 1024;
+static AUX_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug)]
 pub enum Level {
@@ -88,32 +91,49 @@ pub fn init(log_dir: &Path, console: bool) {
                 .to_string();
             let message = format!("PANIC [{thread}] {info}");
             eprintln!("{message}");
-            let _ = fs::create_dir_all(&panic_dir);
-            if let Ok(mut file) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(panic_dir.join("panic.log"))
-            {
-                let _ = writeln!(
-                    file,
-                    "{} {message}",
-                    Local::now().format("%Y-%m-%d %H:%M:%S%.3f")
-                );
-            }
+            let line = format!(
+                "{} {message}",
+                Local::now().format("%Y-%m-%d %H:%M:%S%.3f")
+            );
+            append_aux_log(&panic_dir.join("panic.log"), &line);
         }));
     });
 }
 
 /// 配置/日志系统就绪前的启动诊断。
 pub fn bootstrap(log_dir: &Path, message: &str) {
-    let _ = fs::create_dir_all(log_dir);
-    let path = log_dir.join("bootstrap.log");
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(
-            file,
-            "{} BOOTSTRAP: {message}",
-            Local::now().format("%Y-%m-%d %H:%M:%S%.3f")
+    let line = format!(
+        "{} BOOTSTRAP: {message}",
+        Local::now().format("%Y-%m-%d %H:%M:%S%.3f")
+    );
+    append_aux_log(&log_dir.join("bootstrap.log"), &line);
+}
+
+/// 写入带容量上限的兜底日志：多线程加锁，超过 2MB 轮转为 `.old`（只留一份旧日志）。
+/// panic hook 内使用：全程不 panic（锁中毒用 into_inner 恢复，绝不 double panic）。
+fn append_aux_log(path: &Path, line: &str) {
+    let _guard = AUX_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    append_aux_log_inner(path, line, AUX_MAX_BYTES);
+}
+
+fn append_aux_log_inner(path: &Path, line: &str, max_bytes: u64) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let cur_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if cur_len > max_bytes {
+        let old_name = format!(
+            "{}.old",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "aux.log".to_string())
         );
+        let old_path = path.with_file_name(old_name);
+        let _ = fs::remove_file(&old_path);
+        let _ = fs::rename(path, &old_path);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
     }
 }
 
@@ -312,6 +332,23 @@ mod tests {
             "oldest-generation",
             "没有更老代际可递推时不能删除现存最旧备份"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aux_log_rotates_and_bounds_total_size() {
+        let dir = crate::testutil::test_dir("logging-aux");
+        let path = dir.join("bootstrap.log");
+        for _ in 0..20 {
+            append_aux_log_inner(&path, &"y".repeat(100), 500);
+        }
+        let main_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let old_len = fs::metadata(dir.join("bootstrap.log.old"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(main_len <= 700 && main_len > 0, "主兜底日志必须有界：{main_len}");
+        assert!(old_len <= 600 && old_len > 0, "旧兜底日志只保留一份：{old_len}");
+        assert!(!dir.join("bootstrap.log.old.old").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

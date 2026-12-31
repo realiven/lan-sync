@@ -110,6 +110,38 @@
     if (tasks.length > 6) tasks.splice(0, tasks.length - 6);
     renderTaskOverlay();
   }
+  // 快照任务对账纯函数（无 DOM 依赖，便于独立测试）：
+  // 1) 补本地没有的任务；2) 本地仍 running 而快照已是终态时用快照收尾（兜底 overflow/断连丢的 task 事件）；
+  // 3) 运行中的任务绝不拿快照覆盖进度（防回跳）；4) 检查更新页内嵌卡片同样做终态对账。返回检查更新卡是否变更。
+  function mergeTaskSnapshots(tasks, stateTasks, dismissedTasks, updateUi) {
+    var checkChanged = false;
+    (stateTasks || []).forEach(function (st) {
+      if (!st || !st.id) return;
+      if (st.name === '检查更新') {
+        var cur = updateUi.checkTask;
+        if (cur && cur.id === st.id) {
+          if (cur.state === 'running' && st.state !== 'running') {
+            updateUi.checkTask = st;
+            checkChanged = true;
+          }
+        } else if (st.state === 'running' && !cur) {
+          updateUi.checkTask = st;
+          checkChanged = true;
+        }
+        return;
+      }
+      if (dismissedTasks && dismissedTasks[st.id]) return;
+      var idx = -1;
+      for (var i = 0; i < tasks.length; i++) { if (tasks[i].id === st.id) { idx = i; break; } }
+      if (idx < 0) {
+        tasks.push(st);
+      } else if (tasks[idx].state === 'running' && st.state !== 'running') {
+        tasks[idx] = st;
+      }
+    });
+    return checkChanged;
+  }
+
   // 增量更新：卡片按 id 复用，收到进度事件只改文字与进度条宽度；
   // 整块 innerHTML 重建会让每张卡片重播滑入动画，表现为「一直闪」。
   // 下载/安装更新的进度不进这里：它内嵌在「检查更新」页里（jobHtml），由
@@ -706,10 +738,15 @@
       if (!listEl) return;
       var rows = j.entries || [];
       if (!rows.length) { listEl.innerHTML = empty('回收区是空的', '被删除的文件会在这里保留一段时间，可恢复'); return; }
+      var relTotals = {}, relSeen = {};
+      rows.forEach(function (r) { relTotals[r.relpath] = (relTotals[r.relpath] || 0) + 1; });
       listEl.innerHTML = '<div class="list">' + rows.map(function (t) {
         var key = encodeURIComponent(t.folder_id) + '|' + encodeURIComponent(String(t.stamp)) + '|' + encodeURIComponent(t.relpath);
+        relSeen[t.relpath] = (relSeen[t.relpath] || 0) + 1;
+        // 同秒同名多份时明确标出序号并说明最新删除的排最前，避免用户误恢复成旧版本。
+        var dupNote = relTotals[t.relpath] > 1 ? ' · 同名第 ' + relSeen[t.relpath] + '/' + relTotals[t.relpath] + ' 份（新的在前）' : '';
         return '<div class="row"><div class="row-main"><div class="row-title">' + esc(t.relpath) + '</div>' +
-          '<div class="row-meta">' + esc(t.folder_name || '') + ' · ' + fmtSize(t.size) + ' · 删除于 ' + fmtTime(t.deleted_at) + '</div></div>' +
+          '<div class="row-meta">' + esc(t.folder_name || '') + ' · ' + fmtSize(t.size) + ' · 删除于 ' + fmtTime(t.deleted_at) + dupNote + '</div></div>' +
           '<button class="btn btn-sm btn-primary" data-restore="' + key + '">恢复</button>' +
           '<button class="btn btn-sm btn-danger" data-deltrash="' + key + '">删除</button></div>';
       }).join('') + '</div>';
@@ -739,22 +776,26 @@
   }
 
   // ---------- 冲突副本 ----------
-  var confState = { rows: [], total: 0, loaded: false, loading: false, seq: 0 };
-  function loadConflicts(append) {
-    if (confState.loading) return Promise.resolve();
+  var confState = { rows: [], total: 0, loaded: false, loading: false, seq: 0, promise: null };
+  function loadConflicts(append, force) {
+    if (confState.loading && !force) return confState.promise || Promise.resolve();
     confState.loading = true;
     var limit = append ? 100 : Math.min(5000, Math.max(100, confState.rows.length || 100));
     var offset = append ? confState.rows.length : 0;
     var seq = ++confState.seq;
-    return api('/api/conflicts?limit=' + limit + '&offset=' + offset).then(function (j) {
+    confState.promise = api('/api/conflicts?limit=' + limit + '&offset=' + offset).then(function (j) {
       if (seq !== confState.seq) return;
       var batch = j.conflicts || [];
       confState.rows = append ? confState.rows.concat(batch) : batch;
       confState.total = j.total != null ? Number(j.total) : confState.rows.length;
       confState.loaded = true;
     }).finally(function () {
-      if (seq === confState.seq) confState.loading = false;
+      if (seq === confState.seq) {
+        confState.loading = false;
+        confState.promise = null;
+      }
     });
+    return confState.promise;
   }
   function confListHtml() {
     var rows = confState.rows || [];
@@ -784,12 +825,19 @@
       var btn = more; btn.disabled = true; btn.textContent = '加载中…';
       loadConflicts(true).then(function () { if (page === 'conflicts') renderConflicts(); })
         .catch(function (e) { showToast('加载失败：' + e.message, 'err'); })
-        .finally(function () { btn.disabled = false; });
+        .finally(function () {
+          var cur = $('#btnConfMore');
+          if (cur) cur.disabled = false;
+          btn.disabled = false;
+          if (cur && cur.textContent === '加载中…') cur.textContent = '加载更多';
+          btn.textContent = btn.textContent === '加载中…' ? '加载更多' : btn.textContent;
+        });
     };
     $$('[data-resolve]').forEach(function (b) { b.onclick = run(function () {
       return api('/api/conflicts/resolve', { id: parseInt(b.dataset.resolve, 10) }).then(function () {
         showToast('已标记处理', 'ok'); loadState();
-        return loadConflicts(false).then(function () { if (page === 'conflicts') renderConflicts(); });
+        // force=true：不能被在途的「加载更多」请求吞掉这次刷新（旧响应也会被 seq 丢弃）。
+        return loadConflicts(false, true).then(function () { if (page === 'conflicts') renderConflicts(); });
       });
     }); });
   }
@@ -1274,20 +1322,24 @@
   }
 
   // ---------- 数据加载 ----------
+  var stateReqSeq = 0;
+  var stateAppliedSeq = 0;
+  var shownRestoredUpdateResult = false;
   async function loadState() {
+    var reqSeq = ++stateReqSeq;
     try {
       var j = await api('/api/state');
+      // 并发请求乱序返回时丢弃过期快照，防止旧状态覆盖刚操作后的新状态。
+      if (reqSeq < stateAppliedSeq) return;
+      stateAppliedSeq = reqSeq;
       state = j.state;
-      // 任务进度：SSE 事件负责实时推送；快照只补齐本地没有的任务，
-      // 不用滞后的快照覆盖本地已收到的新进度（否则进度条会往回跳）。
+      // 任务进度：SSE 事件负责实时推送；快照由纯函数 mergeTaskSnapshots 补齐并只对账收敛终态，
+      // 不覆盖正在增长的运行中进度（overflow 清队列或断连漏掉终态事件时也能靠快照收尾）。
       if (state.tasks) {
-        state.tasks.forEach(function (st) {
-          // 检查更新的进度内嵌在「检查更新」页里，不进右下角浮层。
-          if (st.name === '检查更新') return;
-          if (!dismissedTasks[st.id] && !tasks.some(function (t) { return t.id === st.id; })) tasks.push(st);
-        });
+        var checkUpdated = mergeTaskSnapshots(tasks, state.tasks, dismissedTasks, updateUi);
         if (tasks.length > 6) tasks.splice(0, tasks.length - 6);
         renderTaskOverlay();
+        if (checkUpdated && page === 'update') renderUpdate();
       }
       // 后端 config.theme 是持久化的主题设置：启动时以它为准（仅当用户本会话
       // 没手动切过主题），修复「后端存深色但界面显示系统浅色」的不一致。
@@ -1298,6 +1350,12 @@
       }
       $('#bootMask').classList.add('hidden');
       $('#appRoot').hidden = false;
+      if (!shownRestoredUpdateResult && state.update_job && state.update_job.restored_result) {
+        shownRestoredUpdateResult = true;
+        if (state.update_job.ok === false) {
+          showToast('上次自动更新未完成：' + (state.update_job.error || state.update_job.detail || '已恢复旧版本'), 'err');
+        }
+      }
       refreshChrome();
       if (page === 'history' || page === 'home') await loadHistory(false, true);
       render();
@@ -1315,6 +1373,13 @@
       ['folders', 'peers', 'stats', 'items', 'items_remove', 'shares', 'share_offer', 'update', 'update_job', 'overflow',
        'pair_request', 'pair_request_sent', 'pair_rejected', 'paired', 'folder_synced'].forEach(function (name) {
         events.addEventListener(name, scheduleRefresh);
+      });
+      // 每次 SSE 连接建立服务端都会先发 hello：首次连接启动时已拉过状态，
+      // 断线自动重连后的 hello 必须触发全量重拉，补齐断连期间漏掉的状态变化。
+      var firstHello = true;
+      events.addEventListener('hello', function () {
+        if (firstHello) { firstHello = false; return; }
+        scheduleRefresh();
       });
       // task 事件只更新右下角进度浮层，不重建页面（避免打断正在填写的表单/弹窗）。
       events.addEventListener('task', function (e) {

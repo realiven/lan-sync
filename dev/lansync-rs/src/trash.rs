@@ -43,30 +43,22 @@ impl Trash {
         // 先建好回收区根目录，再校验 folder_id 不能借 .. / 绝对路径 / 符号链接逃出回收区。
         fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
         let folder_dir = safe_join(&self.root, folder_id)?;
-        let base = folder_dir.join(stamp);
-        fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-        let mut dest = safe_join(&base, relpath)?;
+        // 同一秒内同名文件再次进入回收区时，另开一个带 -2/-3 后缀的时间戳目录，
+        // 保留原始 relpath 不变：否则文件名变成 a-2.txt 后，list/restore 会把
+        // 它恢复到错误的文件名 a-2.txt、清错墓碑，甚至与正常文件 a-2.txt 撞车。
+        let mut stamp_name = stamp.clone();
+        let mut counter = 2;
+        let mut dest = safe_join(&folder_dir.join(&stamp_name), relpath)?;
+        while dest.exists() || fs::symlink_metadata(&dest).is_ok() {
+            stamp_name = format!("{stamp}-{counter}");
+            counter += 1;
+            dest = safe_join(&folder_dir.join(&stamp_name), relpath)?;
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let mut counter = 2;
-        while dest.exists() {
-            let name = dest
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let (stem, suffix) = split_name_suffix(&name);
-            dest = dest.with_file_name(format!("{stem}-{counter}{suffix}"));
-            counter += 1;
-        }
-        match fs::rename(src, &dest) {
-            Ok(()) => Ok(dest),
-            Err(_) => {
-                fs::copy(src, &dest).map_err(|e| e.to_string())?;
-                fs::remove_file(src).map_err(|e| e.to_string())?;
-                Ok(dest)
-            }
-        }
+        move_file(src, &dest)?;
+        Ok(dest)
     }
 
     /// 列出回收区条目（按删除时间倒序），供界面展示与恢复。
@@ -154,13 +146,9 @@ impl Trash {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        match fs::rename(&src, &dest) {
-            Ok(()) => {}
-            Err(_) => {
-                fs::copy(&src, &dest).map_err(|e| e.to_string())?;
-                fs::remove_file(&src).map_err(|e| e.to_string())?;
-            }
-        }
+        // 只有完整落盘且源回收文件已删除后才算成功；跨卷 copy 失败或源删除失败
+        // 都会回滚 dest，不会留下“文件已出现在目标处但墓碑没清、且永远无法重试”的状态。
+        move_file(&src, &dest)?;
         if let Err(err) = refresh_mtime(&dest) {
             crate::logging::warn(
                 "lansync.trash",
@@ -168,7 +156,7 @@ impl Trash {
             );
         }
         // 时间戳目录空了就顺手清掉，避免界面里出现空条目。
-        let _ = fs::remove_dir(&stamp_dir);
+        prune_empty_up(&src, &self.root);
         Ok(dest)
     }
 
@@ -182,7 +170,7 @@ impl Trash {
         if !target.is_file() {
             return Err("回收区里找不到这个文件".to_string());
         }
-        fs::remove_file(&target).map_err(|e| e.to_string())?;
+        remove_file_force(&target).map_err(|e| e.to_string())?;
         prune_empty_up(&target, &self.root);
         Ok(())
     }
@@ -273,11 +261,25 @@ impl Trash {
     }
 }
 
-/// 解析回收区时间戳目录名 `YYYYMMDD-HHMMSS`（本地时间）为秒。
+/// 解析回收区时间戳目录名 `YYYYMMDD-HHMMSS`（或冲突后缀 `-2`）为本地时间秒。
+/// 带 `-N` 后缀表示同秒内更晚进入回收区的碰撞项：附加毫秒级小数偏移，
+/// 使按 deleted_at 倒序列表中后删除的新版本排在先删除的旧版本前面，且两条 deleted_at 不撞同值。
 fn stamp_time(stamp: &str) -> Option<f64> {
-    let naive = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?;
+    let head = stamp.get(..15)?;
+    let naive = chrono::NaiveDateTime::parse_from_str(head, "%Y%m%d-%H%M%S").ok()?;
     let local = naive.and_local_timezone(Local).single()?;
-    Some(local.timestamp() as f64)
+    let seq_offset_sec = if stamp.len() > 15 {
+        let suffix = stamp.get(15..)?;
+        let digits = suffix.strip_prefix('-')?;
+        if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: f64 = digits.parse::<f64>().ok()?;
+        (n - 1.0).max(0.0) * 0.001
+    } else {
+        0.0
+    };
+    Some(local.timestamp() as f64 + seq_offset_sec)
 }
 
 /// 刷新恢复文件的 mtime。只读文件不能以 write 模式打开，Windows 上用
@@ -313,28 +315,35 @@ fn prune_empty_up(target: &Path, root: &Path) {
 
 fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_dir() && !meta.file_type().is_symlink())
+        .map(|meta| {
+            meta.file_type().is_dir()
+                && !meta.file_type().is_symlink()
+                && !crate::scanner::is_reparse_point(&meta)
+        })
         .unwrap_or(false)
 }
 
 /// 统计目录树里的文件数（只读、不跟随符号链接），用于清空回收区时给出百分比分母。
 fn count_files(dir: &Path) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
+    let mut stack = vec![dir.to_path_buf()];
     let mut count = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.file_type().is_dir() {
-            count += count_files(&path);
-        } else {
-            count += 1;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || crate::scanner::is_reparse_point(&meta) {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else {
+                count += 1;
+            }
         }
     }
     count
@@ -342,73 +351,135 @@ fn count_files(dir: &Path) -> usize {
 
 /// 删除目录下所有文件并清掉空子目录，返回删除的文件数（不跟随符号链接/重解析点）。
 fn clear_dir(dir: &Path) -> usize {
+    // 后序迭代遍历（先收集子项再删文件、最后自底向上 remove_dir），不递归也不跟随重解析点。
+    let mut stack: Vec<(PathBuf, bool)> = vec![(dir.to_path_buf(), false)];
     let mut removed = 0;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+    while let Some((path, visited)) = stack.pop() {
+        if visited {
+            let _ = fs::remove_dir(&path);
+            continue;
+        }
+        if path != dir && !is_real_dir(&path) {
+            continue;
+        }
+        stack.push((path.clone(), true));
+        let Ok(entries) = fs::read_dir(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.file_type().is_dir() {
-            removed += clear_dir(&path);
-        } else if fs::remove_file(&path).is_ok() {
-            removed += 1;
+        for entry in entries.flatten() {
+            let child = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || crate::scanner::is_reparse_point(&meta) {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                stack.push((child, false));
+            } else if remove_file_force(&child).is_ok() {
+                removed += 1;
+            }
         }
     }
-    let _ = fs::remove_dir(dir);
     removed
 }
 
-fn split_name_suffix(name: &str) -> (&str, &str) {
-    match name.rfind('.') {
-        Some(idx) if idx > 0 && idx + 1 < name.len() => (&name[..idx], &name[idx..]),
-        _ => (name, ""),
+/// 同卷优先 rename；跨卷或只读文件回退 copy + remove。
+/// copy 或删除源文件失败时会清掉目标副本并返回 Err，绝不留下半截文件/幽灵副本。
+fn move_file(src: &Path, dest: &Path) -> Result<(), String> {
+    match fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => copy_remove(src, dest).map_err(|copy_err| {
+            format!("移动文件失败（rename: {rename_err}；copy: {copy_err}）")
+        }),
+    }
+}
+
+fn copy_remove(src: &Path, dest: &Path) -> Result<(), String> {
+    if let Err(err) = fs::copy(src, dest) {
+        let _ = remove_file_force(dest);
+        return Err(err.to_string());
+    }
+    if let Err(err) = remove_file_force(src) {
+        let _ = remove_file_force(dest);
+        return Err(format!("删除源文件失败（已回滚目标副本）：{err}"));
+    }
+    Ok(())
+}
+
+/// Windows 下只读文件 `remove_file` 会报 Access Denied：先清只读属性再重试一次。
+/// （本函数目的就是删除文件，清只读属性是有意为之，不是误改权限。）
+#[allow(clippy::permissions_set_readonly_false)]
+fn remove_file_force(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if let Ok(meta) = fs::metadata(path) {
+                let mut perm = meta.permissions();
+                if perm.readonly() {
+                    perm.set_readonly(false);
+                    let _ = fs::set_permissions(path, perm);
+                }
+            }
+            fs::remove_file(path).map_err(|_| first_err)
+        }
     }
 }
 
 fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.file_type().is_dir() {
-            collect_files(base, &path, out);
-        } else if meta.file_type().is_file() {
-            let Ok(rel) = path.strip_prefix(base) else {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            let rel = rel
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            if !rel.is_empty() {
-                out.push(rel);
+            if meta.file_type().is_symlink() || crate::scanner::is_reparse_point(&meta) {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else if meta.file_type().is_file() {
+                let Ok(rel) = path.strip_prefix(base) else {
+                    continue;
+                };
+                let rel = rel
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if !rel.is_empty() {
+                    out.push(rel);
+                }
             }
         }
     }
 }
 
+/// 回收区时间戳目录名校验：标准 `YYYYMMDD-HHMMSS` 或同秒冲突目录 `YYYYMMDD-HHMMSS-N`。
 fn valid_stamp(stamp: &str) -> bool {
     let bytes = stamp.as_bytes();
-    bytes.len() == 15
-        && bytes[8] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(idx, byte)| idx == 8 || byte.is_ascii_digit())
+    if bytes.len() < 15 || bytes[8] != b'-' {
+        return false;
+    }
+    if !bytes[..15]
+        .iter()
+        .enumerate()
+        .all(|(idx, byte)| idx == 8 || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    if bytes.len() == 15 {
+        return true;
+    }
+    // 后缀必须是 -<1..=6 位数字>
+    bytes.len() >= 17
+        && bytes.len() <= 22
+        && bytes[15] == b'-'
+        && bytes[16..].iter().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -450,11 +521,95 @@ mod tests {
         let a = shared.join("a.txt");
         fs::write(&a, b"1").unwrap();
         let first = trash.move_to("f", "a.txt", &a).unwrap();
+        // 共享目录里本来就有一个无关的正常文件 a-2.txt，不应阻挡恢复第二条 a.txt。
+        fs::write(shared.join("a-2.txt"), b"unrelated").unwrap();
         fs::write(&a, b"2").unwrap();
         let second = trash.move_to("f", "a.txt", &a).unwrap();
         assert_ne!(first, second);
-        assert!(second.to_string_lossy().contains("-2"));
+        let rows = trash.list();
+        assert_eq!(rows.len(), 2, "两条同名记录都应在回收区列出");
+        assert!(
+            rows.iter().all(|r| r.relpath == "a.txt" && r.stamp.starts_with("2")),
+            "回收记录必须保留原始 relpath=a.txt，不能被改成 a-2.txt：{:?}",
+            rows.iter().map(|r| (&r.stamp, &r.relpath)).collect::<Vec<_>>()
+        );
+        // 恢复第二条（内容是 b"2"）到它的原始名字 a.txt，时间戳目录同时清空移除。
+        let second_stamp = second
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        let second_row = rows
+            .iter()
+            .find(|r| r.stamp == second_stamp)
+            .expect("第二条记录应有独立时间戳目录")
+            .clone();
+        let restored = trash
+            .restore("f", &second_row.stamp, &second_row.relpath, &shared)
+            .unwrap();
+        assert_eq!(restored, shared.join("a.txt"));
+        assert_eq!(fs::read(&restored).unwrap(), b"2");
+        assert_eq!(fs::read(shared.join("a-2.txt")).unwrap(), b"unrelated");
+        assert_eq!(trash.list().len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_copy_remove_handles_readonly_and_rolls_back_on_locked_source() {
+        let dir = crate::testutil::test_dir("trash-copy-remove");
+        fs::create_dir_all(&dir).unwrap();
+        // 1) 只读源文件：copy 会复制只读属性，删除源前需清只读属性才能成功移走。
+        let ro_src = dir.join("ro.txt");
+        fs::write(&ro_src, b"readonly-body").unwrap();
+        let mut perm = fs::metadata(&ro_src).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&ro_src, perm).unwrap();
+        let ro_dst = dir.join("ro-dst.txt");
+        copy_remove(&ro_src, &ro_dst).unwrap();
+        assert_eq!(fs::read(&ro_dst).unwrap(), b"readonly-body");
+        assert!(!ro_src.exists(), "只读源文件也应被移走");
+        assert!(remove_file_force(&ro_dst).is_ok());
+
+        // 2) 源文件被不带 FILE_SHARE_DELETE 的句柄占用（显式指定 share_mode 不含删除共享）：
+        //    必须返回 Err 且清理已复制的 dest，不能留下半截/幽灵副本。
+        let locked_src = dir.join("locked.txt");
+        fs::write(&locked_src, b"locked-body").unwrap();
+        #[cfg(windows)]
+        let guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x1;
+            const FILE_SHARE_WRITE: u32 = 0x2;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&locked_src)
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let guard = fs::OpenOptions::new().read(true).open(&locked_src).unwrap();
+        let locked_dst = dir.join("locked-dst.txt");
+        let res = copy_remove(&locked_src, &locked_dst);
+        drop(guard);
+        if cfg!(windows) {
+            assert!(res.is_err(), "源句柄未释放删除权限时应失败");
+            assert!(!locked_dst.exists(), "失败时必须回滚已复制的目标文件");
+        }
+        assert!(locked_src.exists(), "源文件始终保留未被误删");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suffix_stamp_is_valid_and_orders_newer_first() {
+        assert!(valid_stamp("20261231-123045"));
+        assert!(valid_stamp("20261231-123045-2"));
+        assert!(!valid_stamp("20261231-123045-"));
+        assert!(!valid_stamp("20261231-123045-ab"));
+        assert!(!valid_stamp("../escape"));
+        let t1 = stamp_time("20261231-123045").unwrap();
+        let t2 = stamp_time("20261231-123045-2").unwrap();
+        assert!(t2 > t1, "-2 后缀表示同秒内更晚删除，排序时间必须晚于无后缀项");
+        assert_eq!(t1 as i64, t2 as i64, "整秒删除时间仍相同，不影响按天过期清理");
     }
 
     #[test]
@@ -610,4 +765,39 @@ mod tests {
         assert_eq!(trash.clear(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
+
+
+    #[test]
+    fn fix_collision_orders_newest_first_and_restores_latest() {
+        let dir = crate::testutil::test_dir("trash-order");
+        let trash = Trash::new(&dir.join("data"));
+        let src_a = dir.join("src-a.txt");
+        let src_b = dir.join("src-b.txt");
+        let mut ok = false;
+        for _ in 0..10 {
+            let _ = trash.clear();
+            fs::write(&src_a, b"V1_OLD").unwrap();
+            fs::write(&src_b, b"V2_NEW").unwrap();
+            let sec = chrono::Local::now().timestamp();
+            while chrono::Local::now().timestamp() == sec {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let a = trash.move_to("f1", "a.txt", &src_a).unwrap();
+            let b = trash.move_to("f1", "a.txt", &src_b).unwrap();
+            let sa = a.parent().unwrap().file_name().unwrap().to_string_lossy().to_string();
+            let sb = b.parent().unwrap().file_name().unwrap().to_string_lossy().to_string();
+            if sb.starts_with(&(sa + "-")) { ok = true; break; }
+        }
+        assert!(ok, "应构造出同秒 -2 碰撞");
+        let rows: Vec<_> = trash.list().into_iter().filter(|e| e.relpath == "a.txt").collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].deleted_at > rows[1].deleted_at, "列表首条应是后删除的新版本");
+        assert!(rows[0].stamp.len() > 15, "首条应是带 -2 后缀的新目录");
+        let dest = dir.join("restore");
+        fs::create_dir_all(&dest).unwrap();
+        let out = trash.restore("f1", &rows[0].stamp, "a.txt", &dest).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"V2_NEW", "恢复列表第一条应得到最新版本 V2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

@@ -55,7 +55,15 @@ class GiteeError(RuntimeError):
         self.path = path
 
 
-def http_json(method: str, path: str, token: str | None = None, fields: dict | None = None, timeout: int = 30):
+RETRIABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+def is_retriable_status(status: int) -> bool:
+    return status in RETRIABLE_STATUS
+
+
+def http_json(method: str, path: str, token: str | None = None, fields: dict | None = None, timeout: int = 30, retries: int = 3):
+    """带有限重试的 JSON 请求：429/5xx/网络超时自动退避重试；401/403/404 等确定性错误立即返回。"""
     url = f"{API_ROOT}{path}"
     body = None
     headers = {"User-Agent": UA}
@@ -64,25 +72,36 @@ def http_json(method: str, path: str, token: str | None = None, fields: dict | N
     if fields is not None:
         body = urllib.parse.urlencode(fields).encode("utf-8")
         headers["Content-Type"] = "application/x-www-form-urlencoded"
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read()
-            if not raw:
-                return None
-            return json.loads(raw.decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        raw = e.read(8192)
-        msg = raw.decode("utf-8", errors="replace")[:300]
+    last_err: Exception | None = None
+    for attempt in range(1, max(1, retries) + 1):
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            j = json.loads(raw.decode("utf-8"))
-            if isinstance(j, dict) and j.get("message"):
-                msg = str(j["message"])[:300]
-        except Exception:
-            pass
-        raise GiteeError(e.code, msg, path) from None
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"无法连接 Gitee（{e.reason}），请检查本机网络") from None
+            with OPENER.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                if not raw:
+                    return None
+                return json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raw = e.read(8192)
+            msg = raw.decode("utf-8", errors="replace")[:300]
+            try:
+                j = json.loads(raw.decode("utf-8"))
+                if isinstance(j, dict) and j.get("message"):
+                    msg = str(j["message"])[:300]
+            except Exception:
+                pass
+            err = GiteeError(e.code, msg, path)
+            if not is_retriable_status(e.code) or attempt >= retries:
+                raise err from None
+            last_err = err
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = RuntimeError(f"无法连接 Gitee（{e}），请检查本机网络")
+            if attempt >= retries:
+                raise last_err from None
+        wait = min(8.0, 1.5 * attempt)
+        print(f"  [重试] Gitee API {method} {path} 第 {attempt}/{retries} 次未成功，{wait:.1f}s 后重试…", file=sys.stderr, flush=True)
+        time.sleep(wait)
+    raise last_err if last_err else RuntimeError(f"请求失败：{path}")
 
 
 def upload_multipart(path: str, token: str, file_path: Path, timeout: int = 600) -> dict:
@@ -123,6 +142,8 @@ def upload_multipart(path: str, token: str, file_path: Path, timeout: int = 600)
             j = json.loads(raw.decode("utf-8"))
             if isinstance(j, dict) and j.get("message"):
                 msg = str(j["message"])[:300]
+            else:
+                pass
         except Exception:
             pass
         raise GiteeError(e.code, msg, path) from None
@@ -273,11 +294,14 @@ def find_or_create_release(
             raise
     if dry_run:
         return -1, True
+    # 先建为 prerelease（预览版），避免上传中途 /releases/latest 已指向这个还不完整的发行版；
+    # 等 4 个附件全部上传并匿名核验通过后再 PATCH 为正式版。
     payload = {
         "tag_name": tag,
         "name": f"LanSync v{version}",
         "body": body_text or f"LanSync v{version}（Gitee 备用更新源，与 GitHub Release 同一份产物）",
         "target_commitish": target_branch,
+        "prerelease": "true",
     }
     try:
         rel = http_json("POST", f"/repos/{repo}/releases", token, fields=payload, timeout=60)
@@ -294,6 +318,87 @@ def find_or_create_release(
     if not rel or not rel.get("id"):
         raise RuntimeError(f"Gitee 创建发行版未返回有效 id：{rel}")
     return int(rel["id"]), True
+
+
+def set_release_prerelease(repo: str, release_id: int, tag: str, version: str, prerelease: bool, token: str) -> None:
+    want = "true" if prerelease else "false"
+    fields = {
+        "tag_name": tag,
+        "name": f"LanSync v{version}",
+        "prerelease": want,
+    }
+    http_json("PATCH", f"/repos/{repo}/releases/{release_id}", token, fields=fields, timeout=60)
+    # 回读确认状态确实生效，绝不假称已隐藏/已发布。
+    rel = http_json("GET", f"/repos/{repo}/releases/{release_id}", token, timeout=30)
+    if isinstance(rel, dict) and "prerelease" in rel:
+        actual = bool(rel.get("prerelease"))
+        if actual != prerelease:
+            raise RuntimeError(f"Gitee Release 预览状态设置未生效（期望 {want}，实际 {rel.get('prerelease')}）")
+
+
+def upload_and_verify_one(
+    repo: str,
+    release_id: int,
+    tag: str,
+    f: Path,
+    token: str,
+    keep: int,
+) -> int:
+    """确保单个文件上传到指定 Release 且公网匿名下载 SHA-256 一致。返回核验到的字节数。
+
+    - 超时/断连后重试前先查已有同名附件并匿名核验：若服务端其实已经传成功了，直接复用，不重复上传。
+    - 重传失败不会把本地半成品视为完成；配额不足时自动回收更老版本附件。
+    """
+    local_sha = sha256_bytes(f.read_bytes())
+    pub_url = (
+        f"https://gitee.com/{repo}/releases/download/"
+        f"{urllib.parse.quote(tag)}/{urllib.parse.quote(f.name)}"
+    )
+    last_err: Exception | None = None
+    max_attempts = 4
+    for attempt in range(1, max_attempts + 1):
+        try:
+            existing = list_attachments(repo, release_id, token)
+            same = [a for a in existing if a.get("name") == f.name]
+            if same and attempt > 1:
+                try:
+                    dl_len, _ = anon_download_verify(pub_url, local_sha, retries=1, total_secs=90)
+                    print(f"  [OK] 重试前发现服务端已存在完整同名附件，直接复用：{f.name}（{dl_len:,} B）")
+                    return dl_len
+                except Exception:
+                    pass  # 线上同名附件不完整或与本地不符，清掉重传
+            for a in same:
+                http_json(
+                    "DELETE",
+                    f"/repos/{repo}/releases/{release_id}/attach_files/{int(a['id'])}",
+                    token,
+                    timeout=60,
+                )
+            print(f"正在上传到 Gitee：{f.name}（第 {attempt}/{max_attempts} 次尝试）…", flush=True)
+            upload_multipart(f"/repos/{repo}/releases/{release_id}/attach_files", token, f)
+            dl_len, _ = anon_download_verify(pub_url, local_sha, retries=3, total_secs=240)
+            print(f"  [OK] 匿名公网下载核验通过：{f.name}（{dl_len:,} B，SHA-256 一致）")
+            return dl_len
+        except GiteeError as e:
+            last_err = e
+            if is_quota_error(e) and attempt <= 3:
+                print("遇到 Gitee 附件配额限制，自动回收更老版本二进制附件后重试…")
+                prune_old_attachments(
+                    repo, token, keep, protect_release_id=release_id,
+                    dry_run=False, extra_aggressive=True,
+                )
+                time.sleep(2)
+                continue
+            if not is_retriable_status(e.status) or attempt >= max_attempts:
+                raise
+        except Exception as e:  # noqa: BLE001 - 超时/断连统一进入有限重试
+            last_err = e
+            if attempt >= max_attempts:
+                break
+        wait = min(10.0, 2.0 * attempt)
+        print(f"  [重试] {f.name} 上传/核验第 {attempt} 次未成功：{last_err}；{wait:.0f}s 后重试…", file=sys.stderr, flush=True)
+        time.sleep(wait)
+    raise RuntimeError(f"{f.name} 连续 {max_attempts} 次上传/核验失败，最后错误：{last_err}")
 
 
 def parse_checksums(text: str) -> dict[str, str]:
@@ -356,7 +461,9 @@ def main() -> int:
         return 2
 
     tag = args.tag.strip() or f"v{args.version}"
-    upload_files = [exe, dll, sums_file, zip_path]
+    # 二进制先传、SHA256SUMS.txt 最后传：保证任何时刻对外可见的清单都不会落后于二进制；
+    # 且全程处于 prerelease 隐藏态，全部核验通过才转正式版。
+    upload_files = [exe, dll, zip_path, sums_file]
 
     print(f"目标 Gitee 仓库：{args.repo}，tag：{tag}，版本：v{args.version}，keep={args.keep}")
     for f in upload_files:
@@ -396,47 +503,15 @@ def main() -> int:
     )
     print(f"{'已创建' if is_new else '复用已有'} Gitee 发行版：id={release_id}（{tag}）")
 
-    # 4) 逐个上传（同名旧附件先删再传；遇配额错自动回收更老附件后重试）
+    # 4) 上传期间锁定为 prerelease（新建时已带 prerelease=true，复用已有 Release 时也先隐藏），
+    #    确保 /releases/latest 不会在附件半新半旧时就把客户端导到这个发行版。
+    set_release_prerelease(args.repo, release_id, tag, args.version, True, token)
     for f in upload_files:
-        local_bytes = f.read_bytes()
-        local_sha = sha256_bytes(local_bytes)
-        existing = list_attachments(args.repo, release_id, token)
-        for a in existing:
-            if a.get("name") == f.name:
-                http_json(
-                    "DELETE",
-                    f"/repos/{args.repo}/releases/{release_id}/attach_files/{int(a['id'])}",
-                    token,
-                    timeout=60,
-                )
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                print(f"正在上传到 Gitee：{f.name}（第 {attempt} 次尝试）…", flush=True)
-                upload_multipart(
-                    f"/repos/{args.repo}/releases/{release_id}/attach_files",
-                    token,
-                    f,
-                )
-                break
-            except GiteeError as e:
-                if is_quota_error(e) and attempt <= 3:
-                    print("遇到 Gitee 附件配额限制，自动回收更老版本二进制附件后重试…")
-                    prune_old_attachments(
-                        args.repo, token, args.keep, protect_release_id=release_id,
-                        dry_run=False, extra_aggressive=True,
-                    )
-                    time.sleep(2)
-                    continue
-                raise
-        # 5) 匿名下载核验（不带令牌，证明公网用户真的能下到且字节完全一致）
-        pub_url = (
-            f"https://gitee.com/{args.repo}/releases/download/"
-            f"{urllib.parse.quote(tag)}/{urllib.parse.quote(f.name)}"
-        )
-        dl_len, _ = anon_download_verify(pub_url, local_sha, retries=3, total_secs=240)
-        print(f"  [OK] 匿名公网下载核验通过：{f.name}（{dl_len:,} B，SHA-256 一致）")
+        upload_and_verify_one(args.repo, release_id, tag, f, token, args.keep)
+
+    # 5) 全部附件上传并匿名核验通过后才转为正式版，让客户端一次看到完整一致的发布。
+    set_release_prerelease(args.repo, release_id, tag, args.version, False, token)
+    print(f"已发布为正式版（prerelease=false）：{tag}，4/4 附件匿名 SHA-256 核验通过。")
 
     # 6) 收尾配额整理（确保只保留最新 keep 个发行版的附件）
     if args.keep > 0:

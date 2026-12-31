@@ -428,15 +428,24 @@ pub fn run(
             }
             Event::UserEvent(WebuiEvent::Show) => {
                 // 轻量模式：WebView 已销毁，重建并重新显示。
+                // 只在最小化时 SW_RESTORE：无条件 SW_RESTORE 会把已最大化的窗口还原成普通窗口，
+                // 接着 is_maximized() 变 false 又把窗口强行挪回主屏居中。
+                let was_visible = window.is_visible();
+                let was_iconic = unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd_ptr()) != 0
+                };
                 unsafe {
                     use windows_sys::Win32::UI::WindowsAndMessaging::{
                         ShowWindow, SW_RESTORE, SW_SHOW,
                     };
-                    ShowWindow(hwnd_ptr(), SW_SHOW);
-                    ShowWindow(hwnd_ptr(), SW_RESTORE);
+                    if was_iconic {
+                        ShowWindow(hwnd_ptr(), SW_RESTORE);
+                    } else if !was_visible {
+                        ShowWindow(hwnd_ptr(), SW_SHOW);
+                    }
                 }
-                // 从托盘唤回也算「新打开」：默认居中到工作区（最大化时保持不动）。
-                if !window.is_maximized() {
+                // 从托盘唤回原本隐藏的窗口时居中到工作区；最大化保持最大化，最小化还原回原位置。
+                if !was_visible && !was_iconic && !window.is_maximized() {
                     center_window(&window);
                 }
                 if webview.is_none() {
@@ -461,6 +470,19 @@ pub fn run(
                                 crate::cli::open_url(&load_url);
                             }
                         }
+                    }
+                }
+                // 走事件代理唤回时也把窗口切到前台（此前 request_show 发事件成功即 return，
+                // 跳过了后备分支里的 SetForegroundWindow，被其他窗口挡住时唤不到最前）。
+                unsafe {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        AllowSetForegroundWindow, BringWindowToTop, SetForegroundWindow,
+                        ShowWindow, SW_SHOW,
+                    };
+                    AllowSetForegroundWindow(u32::MAX);
+                    if SetForegroundWindow(hwnd_ptr()) == 0 {
+                        BringWindowToTop(hwnd_ptr());
+                        ShowWindow(hwnd_ptr(), SW_SHOW);
                     }
                 }
             }

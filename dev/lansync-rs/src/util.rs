@@ -82,9 +82,21 @@ pub fn validate_windows_relpath(relpath: &str) -> Result<(), String> {
     if !is_windows() {
         return Ok(());
     }
-    for part in relpath.replace('\\', "/").split('/') {
+    // 限制总长度与目录层级：Windows \\?\ 路径上限约 32,767 字符，但万层目录会在
+    // 后续目录操作/重解析/工具遍历时引发栈溢出或系统限制异常；1024 个 UTF-16 单元、
+    // 64 层目录对真实使用已非常宽裕。
+    if relpath.encode_utf16().count() > 1024 {
+        return Err("相对路径过长（超过 1024 字符）".to_string());
+    }
+    let normalized = relpath.replace('\\', "/");
+    let mut depth = 0usize;
+    for part in normalized.split('/') {
         if part.is_empty() {
             continue;
+        }
+        depth += 1;
+        if depth > 64 {
+            return Err("目录层级过深（超过 64 层）".to_string());
         }
         if let Some(ch) = invalid_win_chars(part) {
             return Err(format!(

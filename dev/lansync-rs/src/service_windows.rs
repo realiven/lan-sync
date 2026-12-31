@@ -594,6 +594,7 @@ pub fn install(data_dir: &Path) -> Result<()> {
     let bin_wide = wide(&bin_path);
     let name = wide(SERVICE_NAME);
     let display = wide(SERVICE_DISPLAY_NAME);
+    let mut service_existed = false;
     unsafe {
         let scm = OpenSCManagerW(
             std::ptr::null(),
@@ -630,6 +631,7 @@ pub fn install(data_dir: &Path) -> Result<()> {
                     &snapshots,
                 ));
             }
+            service_existed = true;
             service = OpenServiceW(scm, name.as_ptr(), SERVICE_ALL_ACCESS);
             if service.is_null() {
                 let code = GetLastError();
@@ -638,6 +640,31 @@ pub fn install(data_dir: &Path) -> Result<()> {
                     anyhow!("打开已存在服务失败（错误码 {code}）"),
                     &snapshots,
                 ));
+            }
+            // 重装已存在且正在运行的服务：必须先停止旧实例，否则改完 binPath 后 start_service
+            // 遇到“服务已在运行”直接报成功，实际仍在跑旧进程与旧数据目录。
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            if QueryServiceStatus(service, &mut status) != 0
+                && status.dwCurrentState != SERVICE_STOPPED
+            {
+                ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while std::time::Instant::now() < deadline {
+                    if QueryServiceStatus(service, &mut status) != 0
+                        && status.dwCurrentState == SERVICE_STOPPED
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                if status.dwCurrentState != SERVICE_STOPPED {
+                    CloseServiceHandle(service);
+                    CloseServiceHandle(scm);
+                    return Err(rollback_acl_error(
+                        anyhow!("已存在的服务停止超时，已取消重装（请先手动停止 LanSync 服务后重试）"),
+                        &snapshots,
+                    ));
+                }
             }
             if ChangeServiceConfigW(
                 service,
@@ -728,10 +755,18 @@ pub fn install(data_dir: &Path) -> Result<()> {
     // 失败时它自己返回 Err（含中文状态码说明），这里不能再拿中文状态串去比对
     // "RUNNING"——那必然对不上，会把“安装成功且正在运行”误报成“启动失败”。
     if let Err(err) = start_service() {
-        // 服务注册成功但启动失败：删除刚注册的服务并恢复原目录权限，
-        // 避免留下半安装状态和权限被改过的目录。
-        let _ = uninstall_quiet();
-        return Err(rollback_acl_error(err, &snapshots));
+        // 全新注册失败：删除刚创建的服务并恢复原目录权限；
+        // 若服务在本次安装前就已存在，绝不把用户原有服务整条删掉。
+        let base_err = rollback_acl_error(err, &snapshots);
+        if service_existed {
+            return Err(anyhow!(
+                "{base_err:#}（原服务仍保留注册，可修正配置后手动启动 LanSync 服务）"
+            ));
+        }
+        return Err(match uninstall_quiet().err() {
+            Some(cerr) => anyhow!("{base_err:#}；同时清理未启动成功的新服务条目失败：{cerr:#}"),
+            None => base_err,
+        });
     }
     Ok(())
 }
@@ -767,8 +802,21 @@ fn uninstall_quiet() -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
+            if status.dwCurrentState != SERVICE_STOPPED {
+                CloseServiceHandle(service);
+                CloseServiceHandle(scm);
+                return Err(anyhow!("服务停止超时，未能删除服务"));
+            }
         }
-        DeleteService(service);
+        if DeleteService(service) == 0 {
+            let code = GetLastError();
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            if code != 1072 {
+                // 1072 = ERROR_SERVICE_MARKED_FOR_DELETE（已被标记删除，无需视为失败）
+                return Err(anyhow!("删除服务失败（错误码 {code}）"));
+            }
+        }
         CloseServiceHandle(service);
         CloseServiceHandle(scm);
     }
@@ -1057,6 +1105,16 @@ fn restore_one_tree(root: &Path) -> Result<()> {
     items.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.components().count()));
     let mut errors = Vec::new();
     for (p, sddl, protected) in &items {
+        // 备份之后被正常生命周期删除的文件（轮转掉的旧日志、已清理的更新包/临时文件）
+        // 没有权限需要恢复：跳过即可，不能让卸载/重装永远卡在这些已消失的路径上。
+        match std::fs::symlink_metadata(p) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                errors.push(format!("检查待恢复路径失败（{}）：{err}", p.display()));
+                continue;
+            }
+            Ok(_) => {}
+        }
         if let Err(err) = apply_one_dacl(p, sddl, *protected) {
             errors.push(format!("{err:#}"));
         }
@@ -1424,7 +1482,11 @@ fn run_service_worker(
             err
         })?;
         logging::init(&cfg.log_dir(), false);
+        let last_update = crate::cli::report_last_update_result(&cfg);
         let host = Orchestrator::new(cfg, "service", true, None, 5.0)?;
+        if let Some((ok, phase, detail)) = &last_update {
+            host.restore_last_update_result(phase, detail, *ok);
+        }
         host.start()?;
         crate::memguard::start(std::sync::Arc::clone(&host));
         let web = match WebUI::start(std::sync::Arc::clone(&host)) {
@@ -1882,12 +1944,12 @@ mod tests {
         let good_text = std::fs::read_to_string(&backup).unwrap();
         let good_json: serde_json::Value = serde_json::from_str(&good_text).unwrap();
 
-        // 场景 1：合法相对路径但目标不存在 → SetNamedSecurityInfoW 必须返回非 0 并被我们捕获。
-        let mut missing_target = good_json.clone();
-        let arr = missing_target["entries"].as_array_mut().unwrap();
+        // 场景 1：真实恢复失败（损坏的 SDDL）必须报错并保留备份；已不存在的文件另由专门用例验证跳过。
+        let mut bad_sddl = good_json.clone();
+        let arr = bad_sddl["entries"].as_array_mut().unwrap();
         let child_entry = arr.iter_mut().find(|e| e["rel"] == "a.txt").unwrap();
-        child_entry["rel"] = serde_json::json!("missing-subdir/nonexistent.txt");
-        std::fs::write(&backup, serde_json::to_string(&missing_target).unwrap()).unwrap();
+        child_entry["sddl"] = serde_json::json!("NOT_A_VALID_SDDL");
+        std::fs::write(&backup, serde_json::to_string(&bad_sddl).unwrap()).unwrap();
         let err = restore_install_acls(&[canon.clone()]).unwrap_err();
         assert!(!err.to_string().is_empty());
         assert!(backup.exists(), "部分恢复失败时必须保留备份文件，不能假装成功");
@@ -1911,6 +1973,25 @@ mod tests {
         restore_install_acls(&[canon.clone()]).unwrap();
         assert!(!backup.exists());
         std::fs::remove_dir_all(&dir).expect("清理测试目录");
+    }
+
+    #[test]
+    fn restore_acl_skips_items_deleted_since_backup_and_consumes_backup() {
+        let dir = crate::testutil::test_dir("acl-restore-missing-ok");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(dir.join("old-rotated.log"), b"old").unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        prepare_and_tighten_tree(&canon, SERVICE_DATA_DIR_SDDL, None).unwrap();
+        let backup = canon.join(ACL_BACKUP_FILE);
+        assert!(backup.exists());
+        // 模拟服务运行期间日志轮转删掉了 old-rotated.log。
+        std::fs::remove_file(canon.join("old-rotated.log")).unwrap();
+        restore_install_acls(&[canon.clone()])
+            .expect("备份后已被删除的文件应跳过，不能卡死卸载/重装");
+        assert!(!backup.exists(), "现存项恢复完成后备份应正常消费");
+        assert!(canon.join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

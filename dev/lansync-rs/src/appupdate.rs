@@ -107,18 +107,44 @@ $loaderDst = Join-Path $workdir 'WebView2Loader.dll'
 $loaderDstL = LongPath $loaderDst
 $loaderBak = $loaderDst + '.old'
 $loaderBakL = LongPath $loaderBak
+$script:loaderExisted = Test-Path -LiteralPath $loaderDstL
+$script:loaderOrigHash = ''
+if ($script:loaderExisted) {{ try {{ $script:loaderOrigHash = (Get-FileHash -LiteralPath $loaderDstL -Algorithm SHA256 -ErrorAction Stop).Hash }} catch {{ $script:loaderOrigHash = '' }} }}
 
 function Restore-Loader {{
   if (-not $newLoader) {{ return $true }}
-  if (-not (Test-Path -LiteralPath $loaderBakL)) {{ return $true }}
-  try {{
-    Copy-Item -LiteralPath $loaderBakL -Destination $loaderDstL -Force -ErrorAction Stop
-    Remove-Item -LiteralPath $loaderBakL -Force -ErrorAction Stop
-    return $true
-  }} catch {{
-    Log ('restore loader failed: ' + $_.Exception.Message)
-    return $false
+  if (-not (Test-Path -LiteralPath $loaderBakL)) {{
+    # 无 .old 备份时先看目标是否仍是脚本启动时的原文件（如 Move-Item 备份失败根本没移走）：
+    # 原文件哈希一致说明 loader 完好未动，必须判恢复成功而不是谎报恢复失败让用户手动覆盖。
+    $origOk = $false
+    if ($script:loaderExisted -and $script:loaderOrigHash -and (Test-Path -LiteralPath $loaderDstL)) {{
+      try {{ $origOk = ((Get-FileHash -LiteralPath $loaderDstL -Algorithm SHA256 -ErrorAction Stop).Hash -eq $script:loaderOrigHash) }} catch {{ $origOk = $false }}
+    }}
+    if ($origOk) {{ return $true }}
+    if ($script:loaderExisted) {{ return $false }}
+    for ($i = 0; $i -lt 10; $i++) {{
+      try {{
+        if (Test-Path -LiteralPath $loaderDstL) {{ Remove-Item -LiteralPath $loaderDstL -Force -ErrorAction Stop }}
+        return (-not (Test-Path -LiteralPath $loaderDstL))
+      }} catch {{ Start-Sleep -Milliseconds 500 }}
+    }}
+    return (-not (Test-Path -LiteralPath $loaderDstL))
   }}
+  try {{ $bakHash = (Get-FileHash -LiteralPath $loaderBakL -Algorithm SHA256 -ErrorAction Stop).Hash }} catch {{ return $false }}
+  for ($i = 0; $i -lt 10; $i++) {{
+    try {{
+      Copy-Item -LiteralPath $loaderBakL -Destination $loaderDstL -Force -ErrorAction Stop
+      $dstHash = (Get-FileHash -LiteralPath $loaderDstL -Algorithm SHA256 -ErrorAction Stop).Hash
+      if ($dstHash -eq $bakHash) {{
+        Remove-Item -LiteralPath $loaderBakL -Force -ErrorAction SilentlyContinue
+        return $true
+      }}
+    }} catch {{
+      Log ('restore loader retry ' + $i + ': ' + $_.Exception.Message)
+    }}
+    Start-Sleep -Milliseconds 500
+  }}
+  return $false
 }}
 
 function Restore-Exe {{
@@ -190,13 +216,32 @@ function Get-Hello($port) {{
 # 校验端口上跑的是「本次更新后的新版本、同一设备」的 LanSync。
 # 只探测 TCP 端口不够：旧进程可能还活着并占着界面端口，会被误当成新版本已启动。
 # device_id 是本数据目录随机生成并持久化的，配合 version 足以确认是新版本同一实例。
+function Get-ServicePid {{
+  try {{
+    $out = sc.exe queryex {service} 2>&1 | Out-String
+    if ($out -match 'PID\s*:\s*(\d+)') {{ return [int]$Matches[1] }}
+  }} catch {{ }}
+  return 0
+}}
+
 function Test-NewApp {{
+  # 同机不同数据目录的 device_id 相同；必须额外核对响应进程 pid 确实是本次拉起的进程，
+  # 否则同机另一个同版本实例占着更前面的端口时会被误判为“新版本已启动”。
   for ($p = $uiPort; $p -lt ($uiPort + 12); $p++) {{
     $h = Get-Hello $p
     if ($null -eq $h) {{ continue }}
     if ($h.app -ne 'LanSync') {{ continue }}
     if ($h.version -ne $version) {{ continue }}
     if ($h.device_id -ne $deviceId) {{ continue }}
+    $hpid = 0
+    try {{ $hpid = [int]$h.pid }} catch {{ $hpid = 0 }}
+    if ($hpid -le 0) {{ continue }}
+    if ($mode -eq 'service') {{
+      $spid = Get-ServicePid
+      if ($spid -le 0 -or $hpid -ne $spid) {{ continue }}
+    }} elseif (-not ($script:startedIds -contains $hpid)) {{
+      continue
+    }}
     return $true
   }}
   return $false
@@ -241,7 +286,10 @@ for ($i = 0; $i -lt ($waitSeconds * 2); $i++) {{
 }}
 if (-not $oldGone) {{
   Log ('old process still running after ' + $waitSeconds + 's, abort without touching files')
-  Finish $false '更新取消' '旧程序没有退出（可能卡在弹窗或后台），已取消替换、程序文件未改动；请重启 LanSync 后重试'
+  Finish $false '更新取消' '旧程序没有退出（可能卡在弹窗或后台），已取消替换、程序文件未改动'
+  # 仅服务模式前面执行过 sc stop 才需要重拉服务；非服务模式旧进程本来就没退出，
+  # 绝不能 Start-App 再拉起一个抢锁空等的第二实例。
+  if ($mode -eq 'service') {{ Restart-Old }}
   exit 1
 }}
 Log 'old process gone'
@@ -286,9 +334,31 @@ if ($sibling) {{
   catch {{ Log 'sibling sync failed' }}
 }}
 if ($newLoader) {{
+  $loaderBakOk = $true
   Remove-Item -LiteralPath $loaderBakL -Force -ErrorAction SilentlyContinue
   if (Test-Path -LiteralPath $loaderDstL) {{
-    try {{ Move-Item -LiteralPath $loaderDstL -Destination $loaderBakL -Force -ErrorAction Stop }} catch {{ }}
+    try {{
+      Move-Item -LiteralPath $loaderDstL -Destination $loaderBakL -Force -ErrorAction Stop
+      if (-not (Test-Path -LiteralPath $loaderBakL)) {{ $loaderBakOk = $false }}
+    }} catch {{
+      $loaderBakOk = $false
+      Log ('loader backup failed: ' + $_.Exception.Message)
+    }}
+  }}
+  if (-not $loaderBakOk) {{
+    # 备份旧 loader 失败绝不继续覆盖目标，否则回滚拿不到旧 DLL 还会谎报「已恢复旧版本」。
+    Log 'backup loader failed, restore exe and abort'
+    $loaderOk = (Restore-Loader) -eq $true
+    $exeOk = (Restore-Exe) -eq $true
+    Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
+    Write-Sums
+    if ($loaderOk -and $exeOk) {{
+      Finish $false '更新失败' '无法备份 WebView2Loader.dll（可能被占用），未覆盖新文件，已恢复旧版本'
+    }} else {{
+      Finish $false '更新失败' '无法备份 WebView2Loader.dll，且自动恢复旧版本未完全成功；请手动用便携包覆盖'
+    }}
+    Restart-Old
+    exit 1
   }}
   $lcopied = $false
   for ($i = 0; $i -lt 20; $i++) {{
@@ -334,14 +404,16 @@ if ($mode -eq 'service') {{
     Finish $true '更新完成' ('后台服务已启动，新版本 v' + $version + ' 运行中')
   }} else {{
     Log 'service start failed, rolling back'
-    # 回滚覆盖前必须先停掉可能已启动的新服务进程，否则文件被占用导致回滚失败。
+    # 回滚覆盖前必须先确认服务在 SCM 中已 STOPPED（而不是只看 HTTP 接口是否应答），
+    # 否则服务 HTTP 未起来但进程仍在时，Test-NewApp 立即为 false 导致在文件占用中回滚。
     $stopOut = sc.exe stop {service} 2>&1 | Out-String
     Log ('sc stop before rollback -> ' + $stopOut.Trim())
-    for ($i = 0; $i -lt 20; $i++) {{
-      if (-not (Test-NewApp)) {{ break }}
+    for ($i = 0; $i -lt 40; $i++) {{
+      $q = sc.exe query {service} 2>&1 | Out-String
+      if ($q -match 'STATE\s*:\s*\d+\s+STOPPED') {{ break }}
       Start-Sleep -Milliseconds 500
     }}
-    Start-Sleep -Seconds 1
+    Start-Sleep -Milliseconds 500
     $loaderOk = (Restore-Loader) -eq $true
     $exeOk = (Restore-Exe) -eq $true
     Remove-Item -LiteralPath $newL -Force -ErrorAction SilentlyContinue
@@ -653,6 +725,26 @@ mod tests {
         assert!(script.contains("$h.device_id -ne $deviceId"));
         assert!(script.contains("$h.app -ne 'LanSync'"));
         assert!(!script.contains("-WindowStyle Hidden"), "重新启动新版本不能用隐藏窗口");
+    }
+
+    #[test]
+    fn script_service_cancel_and_loader_backup_are_safe() {
+        let mut params = sample();
+        params.mode = "service".to_string();
+        params.new_loader = Some(PathBuf::from(r"D:\data\update\WebView2Loader-2.0.1.dll"));
+        let script = build_script(&params);
+        let cancel_start = script.find("if (-not $oldGone)").unwrap();
+        let cancel_block = &script[cancel_start..script.find("Log 'old process gone'").unwrap()];
+        assert!(
+            cancel_block.contains("if ($mode -eq 'service') { Restart-Old }"),
+            "服务取消更新后必须仅在 service 模式重拉服务，非服务模式不得多拉起进程：\n{cancel_block}"
+        );
+        assert!(script.contains("$loaderBakOk = $false"));
+        assert!(script.contains("if (-not $loaderBakOk)"));
+        assert!(script.contains("restore loader retry"));
+        assert!(script.contains("$script:loaderExisted"));
+        assert!(script.contains("$script:startedIds -contains $hpid"));
+        assert!(script.contains("Get-ServicePid"));
     }
 
     #[test]
@@ -971,4 +1063,14 @@ mod tests {
             }
         }
     }
+
+
+    #[test]
+    fn fix_loader_restore_checks_original_hash_before_declaring_failure() {
+        let script = build_script(&sample());
+        assert!(script.contains("$script:loaderOrigHash ="), "脚本启动时应记录原 loader SHA256");
+        assert!(script.contains("if ($origOk) { return $true }"), "目标哈希等于原文件时必须判恢复成功");
+        assert!(script.contains("if ($script:loaderExisted) { return $false }"), "原文件真丢失且哈希不符仍不得谎报成功");
+    }
+
 }

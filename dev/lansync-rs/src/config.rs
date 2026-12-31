@@ -366,14 +366,17 @@ impl Config {
         let path = data_dir.join("config.json");
         let mut original = None;
         if path.exists() {
-            let parsed = std::fs::read_to_string(&path)
-                .with_context(|| format!("读取配置失败：{}", path.display()))
-                .and_then(|text| {
-                    let value: Value =
-                        serde_json::from_str(&text).context("解析配置失败")?;
-                    let cfg = Self::from_value(&value, &data_dir)?;
-                    Ok((cfg, value))
-                });
+            // I/O 读取失败（杀软/备份短暂独占句柄、权限抖动、磁盘瞬时错误）绝不能当成
+            // “配置损坏”改名并重建：那会把 cluster_secret、device_key 和全部共享配置洗掉。
+            let text = std::fs::read_to_string(&path).with_context(|| {
+                format!("读取配置失败（已保留原文件，未做任何改动）：{}", path.display())
+            })?;
+            let parsed = (|| -> Result<(Self, Value)> {
+                let value: Value =
+                    serde_json::from_str(&text).context("解析配置失败")?;
+                let cfg = Self::from_value(&value, &data_dir)?;
+                Ok((cfg, value))
+            })();
             match parsed {
                 Ok((loaded, value)) => {
                     cfg = loaded;
@@ -546,7 +549,7 @@ impl Config {
             file.write_all(payload.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&tmp, self.config_path())?;
+            crate::util::atomic_replace_retry(&tmp, &self.config_path(), 4)?;
             Ok(())
         })();
         if result.is_err() {
@@ -960,6 +963,21 @@ mod tests {
                 .starts_with("config.json.broken.")
         });
         assert!(has_backup);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_read_io_error_does_not_rename_or_rebuild_config() {
+        let dir = crate::testutil::test_dir("config-io-error");
+        std::fs::create_dir_all(dir.join("config.json")).unwrap();
+        // 用同名目录制造稳定的 I/O 读取失败（区别于 JSON 语法损坏）。
+        assert!(Config::load(&dir).is_err(), "I/O 读取失败必须直接报错");
+        assert!(dir.join("config.json").is_dir(), "原路径不能被移走或覆盖");
+        let broken = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("config.json.broken."));
+        assert!(!broken, "读取失败不能生成 .broken 备份");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
