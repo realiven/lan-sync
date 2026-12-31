@@ -320,11 +320,21 @@ def find_or_create_release(
     return int(rel["id"]), True
 
 
-def set_release_prerelease(repo: str, release_id: int, tag: str, version: str, prerelease: bool, token: str) -> None:
+def set_release_prerelease(
+    repo: str,
+    release_id: int,
+    tag: str,
+    version: str,
+    prerelease: bool,
+    token: str,
+    body_text: str = "",
+) -> None:
     want = "true" if prerelease else "false"
+    # Gitee PATCH /releases/{id} 要求 body 字段必填，漏传会报 400 "body is missing"。
     fields = {
         "tag_name": tag,
         "name": f"LanSync v{version}",
+        "body": body_text or f"LanSync v{version}（Gitee 备用更新源，与 GitHub Release 同一份产物）",
         "prerelease": want,
     }
     http_json("PATCH", f"/repos/{repo}/releases/{release_id}", token, fields=fields, timeout=60)
@@ -492,11 +502,12 @@ def main() -> int:
     prune_old_attachments(args.repo, token, args.keep, protect_release_id=-1, dry_run=False)
 
     # 3) 幂等查找或创建 Release
+    notes_body = Path(args.notes).read_text(encoding="utf-8") if args.notes else ""
     release_id, is_new = find_or_create_release(
         args.repo,
         tag,
         args.version,
-        Path(args.notes).read_text(encoding="utf-8") if args.notes else "",
+        notes_body,
         default_branch,
         token,
         dry_run=False,
@@ -505,12 +516,12 @@ def main() -> int:
 
     # 4) 上传期间锁定为 prerelease（新建时已带 prerelease=true，复用已有 Release 时也先隐藏），
     #    确保 /releases/latest 不会在附件半新半旧时就把客户端导到这个发行版。
-    set_release_prerelease(args.repo, release_id, tag, args.version, True, token)
+    set_release_prerelease(args.repo, release_id, tag, args.version, True, token, notes_body)
     for f in upload_files:
         upload_and_verify_one(args.repo, release_id, tag, f, token, args.keep)
 
     # 5) 全部附件上传并匿名核验通过后才转为正式版，让客户端一次看到完整一致的发布。
-    set_release_prerelease(args.repo, release_id, tag, args.version, False, token)
+    set_release_prerelease(args.repo, release_id, tag, args.version, False, token, notes_body)
     print(f"已发布为正式版（prerelease=false）：{tag}，4/4 附件匿名 SHA-256 核验通过。")
 
     # 6) 收尾配额整理（确保只保留最新 keep 个发行版的附件）
